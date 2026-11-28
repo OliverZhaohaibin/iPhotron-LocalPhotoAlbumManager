@@ -76,6 +76,7 @@ def _finish_face_scan_during_inference(root, pipe):
 @pytest.mark.parametrize("stale_result", ["asset-error", "cancelled", "runtime-error", "batch-error"])
 def test_stale_face_worker_cannot_overwrite_another_process_commit(
     tmp_path: Path, qapp, monkeypatch: pytest.MonkeyPatch, stale_result: str,
+    stub_face_model_root: Path,
 ) -> None:
     from iPhoto.bootstrap.library_people_service import create_people_service
     from iPhoto.cache.index_store import get_global_repository
@@ -132,6 +133,7 @@ def test_stale_face_worker_cannot_overwrite_another_process_commit(
 @pytest.mark.parametrize("while_busy", ["release", "cancel", "finish-asset", "fail-asset"])
 def test_face_worker_keeps_detected_batch_while_another_process_holds_lease(
     tmp_path: Path, qapp, monkeypatch: pytest.MonkeyPatch, while_busy: str,
+    stub_face_model_root: Path,
 ) -> None:
     from PySide6.QtTest import QSignalSpy
 

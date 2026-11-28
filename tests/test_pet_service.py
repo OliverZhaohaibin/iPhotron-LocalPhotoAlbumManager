@@ -958,6 +958,84 @@ def test_canonicalize_pet_identities_prefers_pet_key_vote(tmp_path: Path) -> Non
     assert pets[0].name == "Miso"
 
 
+@pytest.mark.parametrize("redirected", [False, True])
+@pytest.mark.parametrize(
+    ("pipeline_version", "generation_id", "matches"),
+    [
+        (pet_pipeline.PET_EMBEDDING_PIPELINE_VERSION, 0, True),
+        ("embedding-v2", 0, False),
+        (pet_pipeline.PET_EMBEDDING_PIPELINE_VERSION, 1, False),
+        ("embedding-v2", 1, False),
+    ],
+    ids=["compatible", "different-pipeline", "different-generation", "different-both"],
+)
+def test_snapshot_profile_matching_requires_compatible_embedding_contract(
+    tmp_path: Path,
+    pipeline_version: str,
+    generation_id: int,
+    matches: bool,
+    redirected: bool,
+) -> None:
+    index_path = tmp_path / "pet_index.db"
+    state_path = tmp_path / "pet_state.db"
+    repository = PetRepository(index_path, state_path)
+    originals = [
+        _detection(
+            detection_id=f"old-{index}",
+            asset_id=f"old-asset-{index}",
+            pet_id="pet-stable",
+            species_label="dog",
+        )
+        for index in range(2)
+    ]
+    if redirected:
+        originals.append(
+            _detection(
+                detection_id="target",
+                asset_id="target-asset",
+                pet_id="pet-target",
+                species_label="dog",
+                embedding=np.asarray([0.0, 1.0, 0.0]),
+            )
+        )
+    repository.replace_all(
+        originals, pet_pipeline.build_pet_records_from_detections(originals)
+    )
+    canonical_id = "pet-stable"
+    if redirected:
+        assert repository.merge_pets("pet-stable", "pet-target") is not None
+        canonical_id = "pet-target"
+    assert repository.rename_pet(canonical_id, "Miso")
+    state = repository.state_repository
+    assert state is not None
+    original_keys = state.get_pet_key_map(item.pet_key for item in originals)
+    redirects = state.get_merge_redirect_map()
+    current = replace(
+        _detection(detection_id="current", asset_id="current-asset", species_label="dog"),
+        embedding_pipeline_version=pipeline_version,
+        generation_id=generation_id,
+    )
+    # Identical vectors and dimensions must not bridge incompatible feature spaces.
+    np.testing.assert_array_equal(current.embedding, originals[0].embedding)
+    assert current.embedding_dim == originals[0].embedding_dim
+
+    session = PetScanSession()
+    detections, pets = session.build_snapshot_from_detections(
+        repository, detections=[current], distance_threshold=0.1
+    )
+
+    resolved_id = detections[0].pet_id
+    assert resolved_id is not None
+    assert (resolved_id == canonical_id) is matches
+    assert pets[0].name == ("Miso" if matches else None)
+    session.commit(repository, detections=detections, pets=pets)
+    reopened_state = PetRepository(index_path, state_path).state_repository
+    assert reopened_state is not None
+    assert reopened_state.get_pet_key_map([current.pet_key]) == {current.pet_key: resolved_id}
+    assert reopened_state.get_pet_key_map(original_keys) == original_keys
+    assert reopened_state.get_merge_redirect_map() == redirects
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize(
     "difference", ["species", "distance", "pipeline", "dimension", "generation"]
@@ -2183,7 +2261,11 @@ def test_pet_scan_worker_cancelled_scan_skips_consolidation(
     assert worker._consolidate_pending_clustering(SimpleNamespace(distance_threshold=0.42)) is False
 
 
-def test_pet_merge_redirect_chain_keeps_all_alias_clusters_linked(tmp_path: Path) -> None:
+@pytest.mark.parametrize("difference", ["none", "pipeline", "generation"])
+def test_pet_merge_redirect_chain_keeps_all_alias_clusters_linked(
+    tmp_path: Path,
+    difference: str,
+) -> None:
     repository = PetRepository(tmp_path / "pet_index.db", tmp_path / "pet_state.db")
     detections = [
         _detection(
@@ -2224,9 +2306,14 @@ def test_pet_merge_redirect_chain_keeps_all_alias_clusters_linked(tmp_path: Path
         "pet-b": "pet-c",
     }
 
+    rescanned = repository.get_all_detections()
+    if difference == "pipeline":
+        rescanned = [replace(item, embedding_pipeline_version="embedding-v2") for item in rescanned]
+    elif difference == "generation":
+        rescanned = [replace(item, generation_id=1) for item in rescanned]
     reclustered, pets = PetScanSession().build_snapshot_from_detections(
         repository,
-        detections=repository.get_all_detections(),
+        detections=rescanned,
         distance_threshold=0.2,
     )
 

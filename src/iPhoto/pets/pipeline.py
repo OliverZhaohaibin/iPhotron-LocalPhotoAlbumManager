@@ -46,6 +46,7 @@ from .image_utils import (
 )
 from .model_contract import PET_MODEL_MANIFEST, dinov2_metadata
 from .records import PetDetectionRecord, PetProfile, PetRecord
+from .repository import EmbeddingContract
 from .repository_utils import (
     compute_cluster_center,
     cosine_distance,
@@ -814,6 +815,9 @@ def resolve_canonical_pet_id(
             ),
         )
 
+    # Saved key assignments and redirects above remain authoritative; only
+    # automatic similarity matching requires a comparable feature space.
+    pet_contract = EmbeddingContract.from_pet(pet)
     best_profile_id: str | None = None
     best_distance = float("inf")
     pet_species = _normalize_species_label(pet.species_label)
@@ -823,6 +827,8 @@ def resolve_canonical_pet_id(
             continue
         profile_species = _normalize_species_label(profile.species_label)
         if pet_species != profile_species:
+            continue
+        if EmbeddingContract.from_profile(profile) != pet_contract:
             continue
         if profile.embedding_dim <= 0 or profile.center_embedding.size == 0:
             continue

@@ -460,6 +460,17 @@ def qtbot():
 
 
 @pytest.fixture()
+def stub_face_model_root(tmp_path: Path, monkeypatch) -> Path:
+    """Let mocked face inference run without depending on installed models."""
+    from iPhoto.library.workers import face_scan_worker
+
+    model_root = tmp_path / "models"
+    monkeypatch.delenv("IPHOTO_FACE_MODEL_DIR", raising=False)
+    monkeypatch.setattr(face_scan_worker, "resolve_face_model_dir", lambda _cache: model_root)
+    return model_root
+
+
+@pytest.fixture()
 def map_platform(monkeypatch):
     """Simulate one maps platform without changing Python/Qt's host platform."""
     from types import SimpleNamespace

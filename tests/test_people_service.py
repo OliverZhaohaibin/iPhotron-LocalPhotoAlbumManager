@@ -2396,7 +2396,9 @@ def test_face_scan_worker_skips_commit_when_cancelled_mid_batch(tmp_path: Path) 
 
 
 @pytest.mark.parametrize("reason", ["runtime", "incomplete", "invalid_override"])
-def test_face_scan_availability_error_preserves_all_pending_rows(tmp_path, monkeypatch, reason):
+def test_face_scan_availability_error_preserves_all_pending_rows(
+    tmp_path, monkeypatch, reason, stub_face_model_root
+):
     repository = get_global_repository(tmp_path)
     repository.write_rows(
         [
@@ -2417,9 +2419,10 @@ def test_face_scan_availability_error_preserves_all_pending_rows(tmp_path, monke
         if reason == "runtime"
         else FaceModelUnavailableError("incomplete model", "incomplete")
     )
-    with patch.object(worker, "_process_batch", side_effect=error):
+    with patch.object(worker, "_process_batch", side_effect=error) as process_batch:
         worker.run()
 
+    process_batch.assert_called_once()
     rows = repository.get_rows_by_ids(["asset-a", "asset-b"])
     assert rows["asset-a"]["face_status"] == "pending"
     assert rows["asset-b"]["face_status"] == "retry"
@@ -2832,6 +2835,7 @@ def test_face_scan_worker_keeps_done_when_runtime_history_pruning_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    stub_face_model_root: Path,
 ) -> None:
     global_repo = get_global_repository(tmp_path)
     global_repo.write_rows([
@@ -2870,6 +2874,7 @@ def test_face_scan_worker_keeps_done_when_runtime_history_pruning_fails(
 def test_face_scan_worker_does_not_mark_retry_after_committed_snapshot_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    stub_face_model_root: Path,
 ) -> None:
     global_repo = get_global_repository(tmp_path)
     global_repo.write_rows(
@@ -2929,6 +2934,7 @@ def test_face_scan_worker_does_not_mark_retry_after_committed_snapshot_error(
 def test_face_scan_worker_reports_unexpected_batch_error_reason(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    stub_face_model_root: Path,
 ) -> None:
     global_repo = get_global_repository(tmp_path)
     global_repo.write_rows(

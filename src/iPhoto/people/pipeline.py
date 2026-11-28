@@ -57,6 +57,21 @@ DEFAULT_FACE_SMALL_AREA_RATIO = 0.005
 DEFAULT_FACE_RELATIVE_AREA_RATIO = 0.15
 
 
+def load_face_runtime() -> tuple[type, type, type]:
+    """Import optional Face runtime classes without loading models or sessions."""
+    try:
+        _install_runtime_typing_compat()
+        _install_insightface_mask_renderer_stubs()
+        from insightface.app.face_analysis import FaceAnalysis
+        from insightface.model_zoo.arcface_onnx import ArcFaceONNX
+        from insightface.model_zoo.retinaface import RetinaFace
+    except (ImportError, OSError) as exc:
+        raise FaceRuntimeUnavailableError(
+            "Face scanning unavailable: install the optional AI dependencies and rescan."
+        ) from exc
+    return FaceAnalysis, ArcFaceONNX, RetinaFace
+
+
 @dataclass(frozen=True)
 class DetectedAssetFaces:
     asset_id: str
@@ -294,16 +309,7 @@ class FaceClusterPipeline:
         if self._analysis_app is not None:
             return self._analysis_app
 
-        try:
-            _install_runtime_typing_compat()
-            _install_insightface_mask_renderer_stubs()
-            from insightface.app.face_analysis import FaceAnalysis
-            from insightface.model_zoo.arcface_onnx import ArcFaceONNX
-            from insightface.model_zoo.retinaface import RetinaFace
-        except (ImportError, OSError) as exc:
-            raise FaceRuntimeUnavailableError(
-                "Face scanning unavailable: install the optional AI dependencies and rescan."
-            ) from exc
+        FaceAnalysis, ArcFaceONNX, RetinaFace = load_face_runtime()
 
         model_dir = self._model_root.resolve()
         pack_dir = model_dir / self._model_pack

@@ -14,7 +14,7 @@ from ...people.index_coordinator import (
     PeopleSnapshotCommittedError,
 )
 from ...people.model_paths import face_model_override_dir, resolve_face_model_dir
-from ...people.pipeline import FaceClusterPipeline
+from ...people.pipeline import FaceClusterPipeline, load_face_runtime
 from ...people.service import PeopleService, face_library_paths
 from ...people.status import (
     FACE_STATUS_FAILED,
@@ -104,6 +104,9 @@ class FaceScanWorker(QThread):
 
                 try:
                     if pipeline is None:
+                        if self._cancelled:
+                            return
+                        load_face_runtime()
                         if not self._cancelled:
                             self.modelUnavailable.emit("missing")
                         return

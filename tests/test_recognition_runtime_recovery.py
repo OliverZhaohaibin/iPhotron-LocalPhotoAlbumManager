@@ -6,6 +6,7 @@ GPU hardware qualification. All photos and library state are disposable.
 
 from __future__ import annotations
 
+import builtins
 import errno
 import sqlite3
 from types import SimpleNamespace
@@ -17,8 +18,8 @@ from PIL import Image
 from iPhoto.bootstrap.library_session import create_headless_library_session
 from iPhoto.cache.index_store import get_global_repository
 from iPhoto.library.workers import face_scan_worker, pet_scan_worker
-from iPhoto.people.pipeline import FaceClusterPipeline
 from iPhoto.people.errors import FaceModelUnavailableError, FaceRuntimeUnavailableError
+from iPhoto.people.pipeline import FaceClusterPipeline
 from iPhoto.pets import pipeline as pets
 from iPhoto.recognition import onnx_runtime as ort
 
@@ -291,9 +292,28 @@ def test_pet_pre_and_postprocessing_resource_failure_never_becomes_an_asset_erro
 
 
 @pytest.mark.parametrize("has_work", [True, False])
-def test_no_verified_official_face_model_keeps_queue_without_creating_pipeline(tmp_path, monkeypatch, has_work):
+@pytest.mark.parametrize("runtime_failure", [None, "insightface", "onnxruntime", "native"])
+def test_no_verified_official_face_model_checks_runtime_before_model_recovery(
+    tmp_path, monkeypatch, has_work, runtime_failure
+):
     from iPhoto.people import model_paths, service
 
+    import_attempts = []
+    original_import = builtins.__import__
+
+    def import_runtime(name, *args, **kwargs):
+        if name.startswith("insightface"):
+            import_attempts.append(name)
+            if runtime_failure == "native":
+                raise OSError("ONNX Runtime native library could not load")
+            if runtime_failure:
+                raise ModuleNotFoundError(
+                    f"No module named '{runtime_failure}'", name=runtime_failure
+                )
+            return SimpleNamespace(FaceAnalysis=object, ArcFaceONNX=object, RetinaFace=object)
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", import_runtime)
     monkeypatch.delenv("IPHOTO_FACE_MODEL_DIR", raising=False)
     cache = tmp_path / "models"
     for name in model_paths.BUFFALO_S_FILES:
@@ -312,16 +332,22 @@ def test_no_verified_official_face_model_keeps_queue_without_creating_pipeline(t
     repository = get_global_repository(tmp_path)
     repository.write_rows(rows)
     session = create_headless_library_session(tmp_path)
-    failures, events = [], []
+    failures, events, messages = [], [], []
     try:
         worker = face_scan_worker.FaceScanWorker(tmp_path, people_service=session.people)
         worker.modelUnavailable.connect(failures.append)
         worker.peopleIndexUpdated.connect(lambda: events.append(True))
+        worker.statusChanged.connect(messages.append)
         worker.finish_input()
         worker.run()
     finally:
         session.shutdown()
-    assert failures == (["missing"] if has_work else []) and not events
+    assert failures == (["missing"] if has_work and runtime_failure is None else [])
+    assert not events
+    assert bool(import_attempts) is has_work
+    assert messages == ([
+        "Face scanning unavailable: install the optional AI dependencies and rescan."
+    ] if has_work and runtime_failure is not None else [])
     with sqlite3.connect(tmp_path / ".iPhoto/global_index.db") as db:
         assert db.execute("SELECT face_status, pet_status FROM assets ORDER BY id").fetchall() == ([
             ("pending", "done"), ("retry", "done")

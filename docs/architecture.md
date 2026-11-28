@@ -964,9 +964,12 @@ while an interrupted promotion is recoverable. Bundled model data is a read-only
 fallback, not the installer target.
 People also reuses intact v1 `buffalo_s/` models and its recovery backup.
 Official People lookup returns only size/SHA-256-verified packs. If none is
-usable, pending work enters the existing model recovery flow; an invalid cache
-is never returned as a fallback. Explicit custom Face overrides remain separate
-from official release identity verification.
+usable, queued work first checks optional Face runtime imports before entering
+the existing model recovery flow. Missing Python or native dependencies pause
+Face scanning without requesting a model download. An empty queue performs no
+runtime import or model recovery; an invalid cache is never returned as a
+fallback. Explicit custom Face overrides remain separate from official release
+identity verification.
 The installer never modifies v1; old clients retain their v1 archive and root.
 Pets only accepts the verified ONNX contract, so an old `.pt` never makes Pets
 ready. Upgrading models does not clear or migrate library databases.

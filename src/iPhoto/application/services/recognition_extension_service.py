@@ -18,6 +18,9 @@ class RecognitionExtensionService:
     def download_url(self) -> str:
         return self._adapter.download_url
 
+    def people_only_upgrade_available(self) -> bool:
+        return self._adapter.people_only_upgrade_available()
+
     def execute(
         self,
         request: RecognitionExtensionRequest,

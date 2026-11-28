@@ -114,6 +114,7 @@ class RecognitionCoordinator(QObject):
         recognition_query_getter: Callable[..., object | None] | None = None,
         recognition_merge_getter: Callable[..., object | None] | None = None,
         recognition_edit_getter: Callable[..., object | None] | None = None,
+        recognition_activation_callback: Callable[[], None] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -126,6 +127,7 @@ class RecognitionCoordinator(QObject):
         self._recognition_query_getter = recognition_query_getter
         self._recognition_merge_getter = recognition_merge_getter
         self._recognition_edit_getter = recognition_edit_getter
+        self._recognition_activation_callback = recognition_activation_callback
         self._cluster_callback = cluster_callback
         self._group_callback = group_callback
         self._pet_callback = pet_callback
@@ -385,6 +387,8 @@ class RecognitionCoordinator(QObject):
         activate = getattr(self._context.library, "activate_recognition_scans", None)
         if callable(activate):
             activate()
+            if root is not None and self._recognition_activation_callback is not None:
+                self._recognition_activation_callback()
 
     def _apply_people_page_preferences(self, people_page: object) -> None:
         setter = getattr(people_page, "set_show_hidden_people", None)

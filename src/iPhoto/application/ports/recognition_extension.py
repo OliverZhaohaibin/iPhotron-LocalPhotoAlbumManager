@@ -35,6 +35,8 @@ class RecognitionExtensionPort(Protocol):
     @property
     def download_url(self) -> str: ...
 
+    def people_only_upgrade_available(self) -> bool: ...
+
     def execute(
         self,
         request: RecognitionExtensionRequest,

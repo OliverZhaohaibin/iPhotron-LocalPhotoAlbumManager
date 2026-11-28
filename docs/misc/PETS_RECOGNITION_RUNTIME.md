@@ -237,6 +237,13 @@ retry rows, including successful detections from the unfinished batch, remain
 eligible after restart. Native graph/input contract failures pause the worker;
 ordinary unreadable images retain the individual retry/failed transition.
 
+After the desktop activation gate, an independent background check also offers
+the silent v2 upgrade for existing People-only model installations, including
+libraries with no queued recognition work. Failure uses the Settings installation
+actions with a translated pet-recognition upgrade message. The check does not
+initialize inference runtimes and shares the existing one-attempt/prompt limit.
+Disabled Pet scanning/downloads and explicit Pet model overrides suppress it.
+
 Standard Pet scan notices carry a status code and optional technical detail.
 The dashboard translates the notice when it is shown and refreshes it on a
 language switch. Technical details retain their original text.

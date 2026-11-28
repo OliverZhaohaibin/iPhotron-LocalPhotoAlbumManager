@@ -6,6 +6,8 @@ import sys
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch
 
+import pytest
+
 from iPhoto.gui.coordinators.recognition_coordinator import (
     RecognitionCoordinator,
     _DashboardSnapshot,
@@ -194,6 +196,7 @@ def test_recognition_binds_once_and_defers_ai_until_visible_first_viewport() -> 
     people_service = MagicMock()
     pet_service = MagicMock()
     people_page = MagicMock()
+    upgrade_check = MagicMock()
     coordinator = RecognitionCoordinator(
         context=context,
         detail=detail,
@@ -204,6 +207,7 @@ def test_recognition_binds_once_and_defers_ai_until_visible_first_viewport() -> 
         cluster_callback=MagicMock(),
         group_callback=MagicMock(),
         pet_callback=MagicMock(),
+        recognition_activation_callback=upgrade_check,
     )
 
     coordinator.bind_people_page(people_page)
@@ -216,6 +220,7 @@ def test_recognition_binds_once_and_defers_ai_until_visible_first_viewport() -> 
     people_page.set_people_service.assert_not_called()
     people_page.set_pet_service.assert_not_called()
     context.library.activate_recognition_scans.assert_not_called()
+    upgrade_check.assert_not_called()
     ready_callback = people_page.firstViewportReady.connect.call_args.args[0]
     with patch(
         "iPhoto.gui.coordinators.recognition_coordinator.QTimer.singleShot",
@@ -223,9 +228,55 @@ def test_recognition_binds_once_and_defers_ai_until_visible_first_viewport() -> 
     ):
         ready_callback(1)
         context.library.activate_recognition_scans.assert_not_called()
+        upgrade_check.assert_not_called()
         coordinator.people_view_shown()
 
     context.library.activate_recognition_scans.assert_called_once_with()
+    upgrade_check.assert_called_once_with()
+
+
+@pytest.mark.parametrize("change", [None, "library", "epoch", "shutdown"])
+def test_recognition_upgrade_waits_for_quiet_gate_and_rejects_stale_activation(change) -> None:
+    context = MagicMock()
+    context.library_epoch = 1
+    roots = [Path("/library")]
+    upgrade_check = MagicMock()
+    coordinator = RecognitionCoordinator(
+        context=context,
+        detail=MagicMock(),
+        pinned_items_service=MagicMock(),
+        library_root_getter=lambda: roots[0],
+        people_service_getter=lambda **_: MagicMock(),
+        pet_service_getter=lambda **_: MagicMock(),
+        cluster_callback=MagicMock(),
+        group_callback=MagicMock(),
+        pet_callback=MagicMock(),
+        recognition_activation_callback=upgrade_check,
+    )
+    callbacks = []
+    with patch(
+        "iPhoto.gui.coordinators.recognition_coordinator.QTimer.singleShot",
+        side_effect=lambda delay, callback: callbacks.append((delay, callback)),
+    ):
+        coordinator.people_view_shown()
+        coordinator._mark_first_viewport_ready()
+    context.library.activate_recognition_scans.assert_not_called()
+    upgrade_check.assert_not_called()
+    assert len(callbacks) == 1 and callbacks[0][0] == 350
+    if change == "library":
+        roots[0] = Path("/other-library")
+    elif change == "epoch":
+        context.library_epoch += 1
+    elif change == "shutdown":
+        coordinator.shutdown()
+    callbacks[0][1]()
+
+    if change is None:
+        context.library.activate_recognition_scans.assert_called_once_with()
+        upgrade_check.assert_called_once_with()
+    else:
+        context.library.activate_recognition_scans.assert_not_called()
+        upgrade_check.assert_not_called()
 
 
 def test_recognition_page_reuses_inflight_warmup_query() -> None:

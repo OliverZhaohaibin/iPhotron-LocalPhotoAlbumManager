@@ -978,8 +978,18 @@ The desktop controller permits one automatic ZIP installation attempt per app
 run, shared by both workers and triggered only after the recognition activation
 gate. Failure offers one browser/file recovery prompt. An invalid Face override
 has a separate fix/unset warning and does not consume that download attempt.
+After the same gate, a background model check also requests the silent v2
+upgrade when usable People models exist without usable Pets models, even if
+both scan queues are empty. It discovers local models without initializing AI
+runtimes. Upgrade failure reuses the Settings installation popup and its direct
+download, browser download, file installation, and cancel actions, with a
+translated invitation to enable the new pet recognition feature. This check
+shares the automatic attempt and recovery-prompt limit with worker failures;
+stale library/epoch results and shutdown callbacks cannot open an upgrade prompt.
 `IPHOTO_PET_MODEL_AUTO_DOWNLOAD=0` suppresses automatic installation triggered
-by Pets; it does not disable installation through People or Settings.
+by Pets or the People-only upgrade check; it does not disable installation
+through People model recovery or Settings. The upgrade check also respects
+`IPHOTO_PET_SCAN_DISABLED=1` and explicit `IPHOTO_PET_MODEL_DIR` overrides.
 
 Workers load local models; the People pipeline disables InsightFace downloads.
 The v2 ZIP supplies YOLOX and verified FP32 DINOv2 ONNX (opset 17) plus its

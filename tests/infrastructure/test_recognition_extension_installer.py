@@ -247,3 +247,99 @@ def test_unpublished_release_does_not_attempt_network_or_create_fake_url(tmp_pat
     assert installer.download_url == ""
     with pytest.raises(ExtensionInstallError, match="unpublished"):
         installer.execute(RecognitionExtensionRequest(), lambda *_: None)
+
+
+@pytest.fixture
+def people_only_models(package, monkeypatch):
+    from iPhoto.people import model_paths
+    from iPhoto.pets import pipeline
+
+    _, target, files = package
+    legacy = target.parent / "v1/models"
+    for name, content in files.items():
+        if name.startswith("buffalo_s/"):
+            path = legacy / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+    contract = legacy / "contract.json"
+    contract.write_text(json.dumps({
+        "files": {
+            name: _identity(content)
+            for name, content in files.items() if name.startswith("buffalo_s/")
+        }
+    }))
+    monkeypatch.setattr(model_paths, "_FACE_CONTRACT_PATH", contract)
+    monkeypatch.setattr(model_paths, "installed_recognition_model_roots", lambda: (target,))
+    monkeypatch.setattr(model_paths, "legacy_recognition_model_roots", lambda: (legacy,))
+    monkeypatch.setattr(model_paths, "default_face_model_dir", lambda: target / "unused-cache")
+    monkeypatch.setattr(model_paths, "bundled_face_model_dir", lambda: target / "unused-bundle")
+    monkeypatch.setattr(pipeline, "pet_model_search_roots", lambda: (target / "pets",))
+    monkeypatch.setattr(pipeline, "user_pet_model_cache_dir", lambda: target / "unused-cache/pets")
+    monkeypatch.setattr(
+        pipeline, "DEFAULT_PET_DETECTOR_MODEL_SHA256",
+        module.PET_MODEL_MANIFEST["detector"]["sha256"],
+    )
+    monkeypatch.setattr(pipeline, "_EMBEDDER_MANIFEST", module.PET_MODEL_MANIFEST["embedder"])
+    monkeypatch.setattr(
+        pipeline.RecognitionOnnxRuntime, "ensure_available",
+        lambda *_: pytest.fail("upgrade checks must not initialize AI runtimes"),
+    )
+    for name in (
+        "IPHOTO_FACE_MODEL_DIR",
+        "IPHOTO_PET_MODEL_DIR",
+        "IPHOTO_PET_MODEL_AUTO_DOWNLOAD",
+        "IPHOTO_PET_SCAN_DISABLED",
+        "IPHOTO_PET_DETECTOR_MODEL_URL",
+        "IPHOTO_PET_DETECTOR_MODEL_SHA256",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    return target, legacy, files
+
+
+def test_people_only_models_offer_v2_upgrade_without_initializing_ai(people_only_models):
+    target, legacy, _ = people_only_models
+    old_pet = target / "pets/embedding/dinov2_vits14/dinov2_vits14.pt"
+    old_pet.parent.mkdir(parents=True)
+    old_pet.write_bytes(b"legacy Pets model")
+    before = {
+        item.relative_to(legacy): item.read_bytes() for item in legacy.rglob("*") if item.is_file()
+    }
+
+    assert module.RecognitionExtensionInstaller().people_only_upgrade_available() is True
+    assert before == {
+        item.relative_to(legacy): item.read_bytes() for item in legacy.rglob("*") if item.is_file()
+    }
+
+
+def test_complete_local_pets_models_need_no_upgrade(people_only_models):
+    target, _, files = people_only_models
+    for name, content in files.items():
+        if name.startswith("pets/"):
+            path = target / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+
+    assert module.RecognitionExtensionInstaller().people_only_upgrade_available() is False
+
+
+def test_without_existing_people_models_upgrade_check_does_not_download(people_only_models):
+    _, legacy, _ = people_only_models
+    shutil.rmtree(legacy / "buffalo_s")
+
+    assert module.RecognitionExtensionInstaller().people_only_upgrade_available() is False
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [
+        ("IPHOTO_PET_MODEL_AUTO_DOWNLOAD", "0"),
+        ("IPHOTO_PET_SCAN_DISABLED", "1"),
+        ("IPHOTO_PET_MODEL_DIR", "/custom-pets"),
+    ],
+)
+def test_people_upgrade_respects_disabled_pets_and_explicit_models(
+    people_only_models, monkeypatch, setting, value
+):
+    monkeypatch.setenv(setting, value)
+
+    assert module.RecognitionExtensionInstaller().people_only_upgrade_available() is False

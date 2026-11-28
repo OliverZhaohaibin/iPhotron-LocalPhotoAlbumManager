@@ -860,6 +860,7 @@ class DesktopCoordinatorRuntime(QObject):
             recognition_query_getter=self._recognition_query_service,
             recognition_merge_getter=self._recognition_merge_service,
             recognition_edit_getter=self._recognition_edit_service,
+            recognition_activation_callback=self._recognition_extension.check_people_upgrade,
             cluster_callback=self._on_people_cluster_activated,
             group_callback=self._on_people_group_activated,
             pet_callback=self._on_pet_activated,

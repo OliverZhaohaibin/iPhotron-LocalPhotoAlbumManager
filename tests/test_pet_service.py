@@ -3201,17 +3201,26 @@ def test_pet_scan_worker_consolidation_preserves_keys_beyond_automatic_distance_
 
 def test_pet_scan_worker_missing_runtime_keeps_pending(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("IPHOTO_PET_MODEL_AUTO_DOWNLOAD", "0")
+
+    def missing_runtime(_pipeline):
+        raise PetRuntimeUnavailableError("missing dependency")
+
+    monkeypatch.setattr(PetClusterPipeline, "_ensure_embedder", missing_runtime)
     repo = get_global_repository(tmp_path)
     repo.write_rows(
         [{"rel": "album/a.jpg", "id": "asset-a", "media_type": 0, "pet_status": "pending"}]
     )
     service = create_pet_service(tmp_path)
     worker = PetScanWorker(tmp_path, pet_service=service)
+    messages = []
+    worker.statusChanged.connect(messages.append)
+    worker.finish_input()
 
     worker.run()
 
     row = repo.get_rows_by_ids(["asset-a"])["asset-a"]
     assert row["pet_status"] == "pending"
+    assert messages[-1] == "missing dependency"
 
 
 @pytest.mark.parametrize(

@@ -2318,6 +2318,10 @@ Select a tile directory to switch back to the legacy backend.</source>
             <source>The new People &amp; Pets package is not available for download yet. Install a verified package from a file.</source>
             <translation>新版人物与宠物扩展包暂未开放下载。请从文件安装已验证的扩展包。</translation>
         </message>
+        <message>
+            <source>Pet recognition is now available. Upgrade the People &amp; Pets extension to recognize and organize your pets.</source>
+            <translation>新增宠物识别功能。升级 People &amp; Pets 扩展，即可识别和整理您的宠物照片。</translation>
+        </message>
     </context>
     <context>
         <name>NotificationToast</name>

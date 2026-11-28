@@ -2318,6 +2318,10 @@ Wählen Sie ein Kachelverzeichnis aus, um zurück zum alten Backend zu wechseln.
             <source>The new People &amp; Pets package is not available for download yet. Install a verified package from a file.</source>
             <translation>Das neue People-&amp;-Pets-Paket steht noch nicht zum Download bereit. Installieren Sie ein geprüftes Paket aus einer Datei.</translation>
         </message>
+        <message>
+            <source>Pet recognition is now available. Upgrade the People &amp; Pets extension to recognize and organize your pets.</source>
+            <translation>Haustiererkennung ist jetzt verfügbar. Aktualisieren Sie die People-&amp;-Pets-Erweiterung, um Ihre Haustiere zu erkennen und zu organisieren.</translation>
+        </message>
     </context>
     <context>
         <name>NotificationToast</name>

@@ -13,6 +13,34 @@ from iPhoto.utils.logging import get_logger
 _LOG = get_logger()
 
 
+class _RecognitionUpgradeCheckSignals(QObject):
+    finished = Signal(object, bool)
+
+
+class RecognitionUpgradeCheckWorker(QRunnable):
+    """Inspect existing model installations without blocking the GUI thread."""
+
+    def __init__(self, service: RecognitionExtensionService) -> None:
+        super().__init__()
+        self.signals = _RecognitionUpgradeCheckSignals()
+        self._service = service
+        self._cancelled = Event()
+
+    def cancel(self) -> None:
+        self._cancelled.set()
+
+    def run(self) -> None:
+        if self._cancelled.is_set():
+            return
+        try:
+            available = self._service.people_only_upgrade_available()
+        except Exception:  # noqa: BLE001 - never propagate a background probe failure into Qt
+            _LOG.exception("Could not check the People & Pets model upgrade")
+            available = False
+        if not self._cancelled.is_set():
+            self.signals.finished.emit(self, available)
+
+
 class RecognitionExtensionSignals(QObject):
     progress = Signal(int, int, str)
     finished = Signal(object)

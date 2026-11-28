@@ -240,3 +240,4 @@ macos-detection-report.md
 /.codex
 /src/extension/
 /src/iPhoto/extension/
+/build-onnx/

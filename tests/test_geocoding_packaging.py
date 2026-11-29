@@ -101,14 +101,30 @@ def test_shell_geocoding_preflight_with_installed_database(tmp_path: Path, drive
 @pytest.mark.skipif(
     sys.platform == "win32" or shutil.which("bash") is None, reason="requires a POSIX shell",
 )
-@pytest.mark.parametrize("packaged_database", ["missing", "empty", "present"])
-def test_linux_build_collects_database_and_rejects_incomplete_output(
-    tmp_path: Path, packaged_database: str,
+@pytest.mark.parametrize(
+    ("packaged_database", "resource_path", "resource_state"),
+    [
+        ("missing", "", ""),
+        ("empty", "", ""),
+        ("present", "", ""),
+        ("present", "iPhoto/gui/ui/icon/checkmark.svg", "missing"),
+        ("present", "iPhoto/gui/ui/icon/chevron.right.svg", "empty"),
+        ("present", "iPhoto/gui/ui/qml/BranchIndicator.qml", "missing"),
+        ("present", "iPhoto/schemas/album.schema.json", "missing"),
+    ],
+    ids=["no-database", "empty-database", "complete", "missing-icon", "empty-icon",
+         "missing-qml", "missing-schema"],
+)
+def test_linux_build_collects_required_resources_and_rejects_incomplete_output(
+    tmp_path: Path, packaged_database: str, resource_path: str, resource_state: str,
 ) -> None:
     driver = tmp_path / "scripts/build_nuitka_fast.sh"
     driver.parent.mkdir()
     shutil.copy2(ROOT / "scripts" / driver.name, driver)
     shutil.copy2(ROOT / "pyproject.toml", tmp_path / "pyproject.toml")
+    resource_directories = ("iPhoto/gui/ui/icon", "iPhoto/gui/ui/qml", "iPhoto/schemas")
+    for directory in resource_directories:
+        shutil.copytree(ROOT / "src" / directory, tmp_path / "src" / directory)
     database_path = _package(tmp_path, "lat,lon,name\n")
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
@@ -132,6 +148,17 @@ def test_linux_build_collects_database_and_rejects_incomplete_output(
         "                shutil.copy2(source, destination)\n"
         "                if os.environ['PACKAGED_DATABASE'] == 'empty':\n"
         "                    destination.write_bytes(b'')\n"
+        "        elif argument.startswith('--include-data-dir='):\n"
+        "            source, target = argument.removeprefix('--include-data-dir=').split('=')\n"
+        "            if target in ('iPhoto/gui/ui/icon', 'iPhoto/gui/ui/qml', 'iPhoto/schemas'):\n"
+        "                shutil.copytree(source, output / target,\n"
+        "                    ignore=shutil.ignore_patterns('*.py', '__pycache__'))\n"
+        "    if os.environ['PACKAGED_RESOURCE_PATH']:\n"
+        "        resource = output / os.environ['PACKAGED_RESOURCE_PATH']\n"
+        "        if os.environ['PACKAGED_RESOURCE_STATE'] == 'missing':\n"
+        "            resource.unlink()\n"
+        "        else:\n"
+        "            resource.write_bytes(b'')\n"
         "elif arguments[0] == 'tools/recognition_packaging.py':\n"
         "    pass\n"
         "elif arguments[0] == 'tools/build_manifest.py':\n"
@@ -152,6 +179,8 @@ def test_linux_build_collects_database_and_rejects_incomplete_output(
             # under nounset. Exercise its explicit-model profile on all hosts.
             "IPHOTO_RECOGNITION_BUNDLE_MODELS": str(tmp_path / "model source"),
             "PACKAGED_DATABASE": packaged_database,
+            "PACKAGED_RESOURCE_PATH": resource_path,
+            "PACKAGED_RESOURCE_STATE": resource_state,
         },
         capture_output=True,
         text=True,
@@ -163,12 +192,22 @@ def test_linux_build_collects_database_and_rejects_incomplete_output(
     assert "--include-package=reverse_geocoder" in arguments
     assert f"--include-data-files={database_path}=reverse_geocoder/{DATABASE_NAME}" in arguments
     manifest = tmp_path / "dist/build-manifest.json"
-    if packaged_database == "present":
+    if packaged_database == "present" and not resource_path:
         assert result.returncode == 0, result.stdout + result.stderr
         assert manifest.is_file()
         assert (tmp_path / "dist/entrypoint.dist/reverse_geocoder" / DATABASE_NAME).read_bytes() == (
             database_path.read_bytes()
         )
+        for directory in resource_directories:
+            for source in (tmp_path / "src" / directory).rglob("*"):
+                if source.suffix in {".svg", ".qml", ".json"}:
+                    packaged = tmp_path / "dist/entrypoint.dist" / source.relative_to(tmp_path / "src")
+                    assert packaged.read_bytes() == source.read_bytes()
+    elif resource_path:
+        assert result.returncode != 0
+        assert "Required packaged application resource is missing or empty" in result.stderr
+        assert resource_path in result.stderr
+        assert not manifest.exists()
     else:
         assert result.returncode != 0
         assert "packaged offline geocoding database is missing or empty" in result.stderr

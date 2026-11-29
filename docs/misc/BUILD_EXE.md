@@ -327,6 +327,13 @@ layout is bundled automatically. The Linux maps runtime is picked up from
 `src/maps/tiles/extension/bin`, and the native widget expects Qt's XCB desktop
 OpenGL path when it is selected at runtime.
 
+The Linux standalone also explicitly includes `src/iPhoto/gui/ui/icon`,
+`src/iPhoto/gui/ui/qml`, and `src/iPhoto/schemas`. Their data files live under
+`entrypoint.dist/iPhoto/`, without a `src/` prefix. Including the `iPhoto` Python
+package alone does not collect these SVG, QML and JSON resources. The build
+checks every required resource for missing or empty output before generating
+the build manifest; AppImage and Flatpak preserve the same package layout.
+
 Recognition models are omitted by default. Set
 `IPHOTO_RECOGNITION_BUNDLE_MODELS` to the verified v2 model root to bundle them;
 staging is explicit and copies only the release whitelist. A populated ignored

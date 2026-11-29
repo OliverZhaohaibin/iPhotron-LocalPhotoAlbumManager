@@ -76,6 +76,9 @@ python -m nuitka \
   "${optional_model_args[@]}" \
   --include-data-file=logo.png=logo.png \
   --include-data-dir=src/iPhoto/resources/i18n=iPhoto/resources/i18n \
+  --include-data-dir=src/iPhoto/gui/ui/icon=iPhoto/gui/ui/icon \
+  --include-data-dir=src/iPhoto/gui/ui/qml=iPhoto/gui/ui/qml \
+  --include-data-dir=src/iPhoto/schemas=iPhoto/schemas \
   --include-data-file=src/iPhoto/pets/model_manifest.json=iPhoto/pets/model_manifest.json \
   --include-data-file=src/iPhoto/recognition/recognition_package.json=iPhoto/recognition/recognition_package.json \
   --include-data-dir=src/maps/tiles=maps/tiles \
@@ -112,6 +115,26 @@ GEOCODING_DATABASE="$ROOT_DIR/dist/entrypoint.dist/reverse_geocoder/rg_cities100
   echo "error: packaged offline geocoding database is missing or empty: $GEOCODING_DATABASE" >&2
   exit 2
 }
+# These resources are opened relative to compiled package paths at runtime.
+python -B - <<'PY'
+from pathlib import Path
+
+source_root = Path('src/iPhoto')
+bundle_root = Path('dist/entrypoint.dist/iPhoto')
+for directory, pattern in (
+    ('gui/ui/icon', '*.svg'),
+    ('gui/ui/qml', '*.qml'),
+    ('schemas', '*.json'),
+):
+    resources = sorted((source_root / directory).rglob(pattern))
+    if not resources:
+        raise SystemExit(f'Required application resource source is empty: {source_root / directory}')
+    for source in resources:
+        packaged = bundle_root / source.relative_to(source_root)
+        if not packaged.is_file() or packaged.stat().st_size == 0:
+            raise SystemExit(f'Required packaged application resource is missing or empty: {packaged}')
+PY
+
 python tools/recognition_packaging.py artifact --profile "$ORT_PROFILE" \
   --tree dist/entrypoint.dist --nuitka-report dist/nuitka-compilation-report.xml \
   --output dist/recognition-artifact.json

@@ -28,3 +28,12 @@ def test_full_contract_workflow_covers_head_merge_ref_and_merge_push() -> None:
     assert "github.event_name" not in production_shape
     assert "os: [ubuntu-latest, macos-latest, windows-latest]" in production_shape
     assert "timeout-minutes: 30" in production_shape
+
+
+def test_map_install_job_uses_and_tests_dependency_io_recovery() -> None:
+    workflow = TEST_WORKFLOW.read_text(encoding="utf-8")
+    map_install = _job_block(workflow, "map-extension-install")
+
+    assert 'python tools/install_ci_dependencies.py -e ".[test]"' in map_install
+    assert "tests/test_ci_dependency_installer.py" in map_install
+    assert "continue-on-error" not in map_install

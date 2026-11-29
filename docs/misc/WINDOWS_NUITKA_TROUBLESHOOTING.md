@@ -127,17 +127,23 @@ After validating the standalone app, use
 [installer procedure](BUILD_EXE.md#step-4-build-the-windows-installer-inno-setup).
 The historical `v7.00.iss` filename does not select the release version.
 
+English, Simplified Chinese, and German are enabled by default. All required
+project language and license files are checked in under `scripts/Languages`;
+no additional translation download is needed. Use Inno Setup 6.5+.
+The entries below describe possible build errors, not outstanding missing files.
+
 - **Standalone executable missing:** pass `-BuildDir` pointing to the Nuitka
   output directory that contains `entrypoint.dist/entrypoint.exe`.
 - **MyAppVersion is required:** use the wrapper to read `pyproject.toml`, or
   supply `/DMyAppVersion=<project-version>` when invoking ISCC directly.
 - **Compiler not found:** install Inno Setup 6.5+ or pass `-IsccPath` with its
   full executable path.
-- **Setup language/license resource missing:** keep `scripts/Languages` in
-  the checkout, including `ChineseSimplified.isl`, `License.zh-CN.txt`, and
-  `License.de.txt`. All three Setup languages are enabled by default. The
-  Chinese catalog requires Inno Setup 6.5+. `-ChineseMessagesFile` only overrides
-  the Chinese catalog; translated licenses still come from the repository.
+- **If compilation reports a missing language or license file:** check that
+  your checkout/copy includes `scripts/Languages/ChineseSimplified.isl`,
+  `scripts/Languages/License.zh-CN.txt`, and `scripts/Languages/License.de.txt`.
+  Restore an omitted file from Git. If you explicitly use
+  `-ChineseMessagesFile`, check that override path too; it replaces only the
+  Chinese catalog, while translated licenses still come from the repository.
 - **External tools unavailable after install:** verify ExifTool and FFmpeg on
   the target user's `PATH`. The installer does not unpack tool ZIPs or edit
   PATH. PyExifTool alone does not provide the ExifTool executable.

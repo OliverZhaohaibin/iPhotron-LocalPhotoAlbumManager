@@ -4,50 +4,56 @@ All notable changes to **iPhotron** are documented in this file.
 
 ---
 
-## Unreleased — Unified ONNX Recognition Runtime
+## 🚀 v7.0.0 — People & Pets, GPU-First Rendering & Unified ONNX Runtime
 
-- Run People, YOLOX and DINOv2 through one lazy, worker-owned ONNX Runtime
-  policy with bounded CPU recovery and thread budgets; preserve InsightFace
+🐾 *A major release bringing local pet recognition to the People dashboard,
+a shared GPU-first Detail/Edit pipeline, progressive Gallery updates, and a
+unified ONNX runtime with cross-platform startup and packaging improvements.*
+
+### Key Updates
+
+#### 🐾 People & Pets Recognition
+
+- Added optional YOLOX/ONNX Runtime pet detection, DINOv2 embeddings, and
+  species-separated automatic identity clustering through the `pets-ai` extra.
+- Added tiled fallback detection for small cats/dogs, stable `pet_key`
+  canonicalization, detector/clustering pipeline versioning, and graceful
+  pending-state recovery when optional dependencies or models are unavailable.
+- Added independent `pet_status` bookkeeping to `global_index.db`, rebuildable
+  `.iPhoto/pets/pet_index.db`, and durable `.iPhoto/pets/pet_state.db` state.
+- Added durable names, covers, hidden flags, rejected detections, merges, moves,
+  identity redirects, and reference-safe cleanup of replaced pet thumbnails.
+- Added `LibrarySession.pets`, Pets application ports, bootstrap composition,
+  snapshot coordination, and background `PetScanWorker` scheduling.
+
+#### 👥 People & Pets Dashboard
+
+- Added pet cards with naming, hide, merge, pin, and detection deletion.
+- Added cover selection from a matching photo in the pet gallery. Sidebar pet
+  pins survive runtime rebuilds and show an empty gallery until matches return.
+- Saved one card order for people and pets, preserving existing hidden People
+  ranks. Drag release uses the highlighted merge target after reordering.
+- Added mixed person/pet identity groups and cross-kind redirects while keeping
+  People and Pets runtime records in separate bounded contexts.
+- Added pet bounding-box/name annotations to image playback, detail overlays,
+  and information surfaces through the shared recognition annotation transport.
+- Pet scan notices update when the app language changes.
+
+#### 🧠 Unified ONNX Recognition Runtime
+
+- Unified People, YOLOX, and DINOv2 under one lazy, worker-owned ONNX Runtime
+  policy with bounded CPU recovery and thread budgets; preserved InsightFace
   alignment and the compatible historical embedding space.
-- Remove Torch/TorchVision from production extras and distribution collection.
-  Add isolated export/equivalence tooling and measured, verified ONNX model ZIP v2.
-- Preserve v1 People model reuse and all library state. The published v2 ZIP
+- Removed Torch/TorchVision from production extras and distribution collection.
+  Added isolated export/equivalence tooling and measured, verified ONNX model ZIP v2.
+- Pinned DINOv2 production loading to a fixed ONNX artifact verified by exact
+  SHA-256 and byte size; legacy export is restricted to the release conversion
+  workflow. Optional offline model staging uses `src/extension/models/pets/`;
+  those ignored files are not fresh-clone assets.
+- Preserved v1 People model reuse and all library state. The published v2 ZIP
   supports verified direct download and offline installation.
-- Add CPU inference/packaging CI contracts for Windows, Linux and Apple Silicon
-  macOS. Actual platform release execution/size acceptance remains
-  pending; macOS Nuitka and signing are Pending Manual Validation.
 
-## Unreleased — Windows Packaging Diagnostics
-
-- Put the selected checkout's `src` first for Windows Nuitka compilation and
-  verify the startup profiler's file and callable `configure` export, including
-  under Python optimization.
-- Check required data paths and language catalogs before compilation and
-  stream unbuffered compiler progress.
-- Add a diagnostic launcher that opens the packaged app with normal window
-  behavior and saves logs and the process exit code.
-- Record the separate custom `build.py` fixes and the successful Windows
-  Nuitka build and packaged application validation.
-
-## Unreleased — Cross-Platform QRhi Startup Lifecycle
-
-- Unified Windows, macOS, and Linux startup so the hidden Detail surface shell
-  and all three QRhi widgets enter their final native parent hierarchy before
-  the top-level window is shown. Detail chrome and multimedia runtime continue
-  after first paint without post-show surface creation or reparenting.
-
-## Unreleased — Gallery Scanning and Navigation
-
-- Photos and videos appear as scan batches with ready thumbnails are committed.
-  Gallery and Filmstrip refresh together as the collection order changes.
-  Selection and scroll position follow the existing assets as rows move.
-- Editing a photo keeps its previous thumbnail drawable while the new one is
-  being prepared. Interrupted refreshes can recover on a later scan or backfill.
-- Added a pin icon to the Pinned sidebar header.
-
-## Unreleased — Gallery Detail GPU-first Rendering
-
-### Rendering pipeline
+#### 🖼️ GPU-First Detail Rendering
 
 - Unified still and video Detail presentation under one immutable render
   transaction and terminal-state coordinator; stale generations cannot publish
@@ -63,7 +69,7 @@ All notable changes to **iPhotron** are documented in this file.
   declarations now use a fixed signed 32-bit `HRESULT` ABI across supported
   CPython builds.
 
-### Detail/Edit session
+#### 🎛️ Shared Detail & Edit Session
 
 - Added `PhotoRenderSessionHandle` and immutable `EditRenderState` so static
   Detail and Edit share source texture, LODs, color statistics, live shader
@@ -80,58 +86,21 @@ All notable changes to **iPhotron** are documented in this file.
   diagnostic duplicate scheduler path, and synchronous video compatibility
   entry point. GPU-first is the sole production Detail path.
 
-### Verification and operations
+#### 🗂️ Gallery Scanning & Navigation
 
-- Added generation-safe background JSONL profiling and a packaged benchmark
-  harness covering cold/disk/memory/GPU cache groups, sidecar-only changes,
-  Detail/Edit, fullscreen, LOD, memory pressure, and rapid switching.
-- Added macOS/Windows/Linux CI contract coverage for transactions, schedulers,
-  decoders, surface caches, render sessions, residency, and benchmark
-  validation. Windows and Linux packaged/manual acceptance was completed for
-  the rollout in addition to the macOS development path.
-- Stabilized full-process Qt tests by retaining one strongly owned
-  `QApplication`; this prevents cached QIcon/QPixmap resources from surviving a
-  destroyed application and crashing later QtSvg widget construction.
+- Photos and videos appear as scan batches with ready thumbnails are committed.
+  Gallery and Filmstrip refresh together as the collection order changes.
+  Selection and scroll position follow the existing assets as rows move.
+- Editing a photo keeps its previous thumbnail drawable while the new one is
+  being prepared. Interrupted refreshes can recover on a later scan or backfill.
+- Added a pin icon to the Pinned sidebar header.
 
-## Unreleased — People & Pets Recognition
+#### 🚀 Cross-Platform Startup & Worker Lifecycle
 
-🐾 *Adds a library-scoped Pets bounded context and composes pet identities with
-the existing People dashboard, gallery, groups, pins, and media annotations.*
-
-### Key Updates
-
-#### 🐕 Pet Detection And Clustering
-- Added optional YOLOX/ONNXRuntime pet detection, DINOv2 embeddings, and
-  species-separated identity clustering through the `pets-ai` extra.
-- Added tiled fallback detection for small cats/dogs, stable `pet_key`
-  canonicalization, detector/clustering pipeline versioning, and graceful
-  pending-state recovery when optional dependencies or models are unavailable.
-- Pinned DINOv2 production loading to a fixed ONNX artifact verified
-  by exact SHA-256 and byte size; legacy export is restricted to the release
-  conversion workflow. Optional offline model staging uses
-  `src/extension/models/pets/`; those ignored files are not fresh-clone assets.
-
-#### 💾 Library-Scoped Pets State
-- Added independent `pet_status` bookkeeping to `global_index.db`, rebuildable
-  `.iPhoto/pets/pet_index.db`, and durable `.iPhoto/pets/pet_state.db` state.
-- Added durable names, covers, hidden flags, rejected detections, merges, moves,
-  identity redirects, and reference-safe cleanup of replaced pet thumbnails.
-- Added `LibrarySession.pets`, Pets application ports, bootstrap composition,
-  snapshot coordination, and background `PetScanWorker` scheduling.
-
-#### 👥 People & Pets UI
-- Added pet cards with naming, hide, merge, pin, and detection deletion.
-- Added cover selection from a matching photo in the pet gallery. Sidebar pet
-  pins survive runtime rebuilds and show an empty gallery until matches return.
-- Saved one card order for people and pets, preserving existing hidden People
-  ranks. Drag release uses the highlighted merge target after reordering.
-- Pet scan notices update when the app language changes.
-- Added mixed person/pet identity groups and cross-kind redirects while keeping
-  People and Pets runtime records in separate bounded contexts.
-- Added pet bounding-box/name annotations to image playback, detail overlays,
-  and information surfaces through the shared recognition annotation transport.
-
-#### 🚀 Startup And Worker Lifecycle
+- Unified Windows, macOS, and Linux startup so the hidden Detail surface shell
+  and all three QRhi widgets enter their final native parent hierarchy before
+  the top-level window is shown. Detail chrome and multimedia runtime continue
+  after first paint without post-show surface creation or reparenting.
 - Deferred saved-library metadata scanning until the first gallery window is
   warmed, with a bounded fallback timer.
 - Recognition services may bind and warm cached dashboard data without starting
@@ -143,7 +112,34 @@ the existing People dashboard, gallery, groups, pins, and media annotations.*
 - Hardened cancellation and shutdown waits for scanner, face, pet, thumbnail,
   map, playback, and event-bus resources.
 
-#### 📚 Documentation
+#### 📦 Windows Packaging & Diagnostics
+
+- Put the selected checkout's `src` first for Windows Nuitka compilation and
+  verified the startup profiler's file and callable `configure` export,
+  including under Python optimization.
+- Added pre-compilation checks for required data paths and language catalogs,
+  and unbuffered compiler progress output.
+- Added a diagnostic launcher that opens the packaged app with normal window
+  behavior and saves logs and the process exit code.
+- Recorded the separate custom `build.py` fixes and the successful Windows
+  Nuitka build and packaged application validation.
+
+#### 🧪 Verification & Maintenance
+
+- Added generation-safe background JSONL profiling and a packaged benchmark
+  harness covering cold/disk/memory/GPU cache groups, sidecar-only changes,
+  Detail/Edit, fullscreen, LOD, memory pressure, and rapid switching.
+- Added macOS/Windows/Linux CI contract coverage for transactions, schedulers,
+  decoders, surface caches, render sessions, residency, and benchmark
+  validation. Windows and Linux packaged/manual acceptance was completed for
+  the rendering rollout in addition to the macOS development path.
+- Added CPU inference/packaging CI contracts for Windows, Linux, and Apple
+  Silicon macOS. Actual platform release execution/size acceptance for the
+  unified ONNX runtime remains pending; macOS Nuitka and signing are Pending
+  Manual Validation.
+- Stabilized full-process Qt tests by retaining one strongly owned
+  `QApplication`; this prevents cached QIcon/QPixmap resources from surviving a
+  destroyed application and crashing later QtSvg widget construction.
 - Updated the production architecture, security, development, packaging, and
   localized README surfaces for Pets.
 - Added `docs/misc/PETS_RECOGNITION_RUNTIME.md` as the current maintenance

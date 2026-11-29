@@ -11,6 +11,95 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 DIAGNOSTIC_LAUNCHER = SCRIPTS / "run_packaged_diagnostic.ps1"
 
 
+@pytest.mark.parametrize("database", [None, "", "lat,lon,name\n"])
+def test_geocoding_preflight_rejects_missing_or_empty_database_before_query(
+    tmp_path: Path, database: str | None,
+) -> None:
+    script = (SCRIPTS / "build_nuitka_windows.ps1").read_text(encoding="utf-8")
+    probe = re.search(r"\$geocodingProbe = @'\n(.*?)\n'@", script, flags=re.DOTALL)
+    assert probe is not None
+    package = tmp_path / "reverse_geocoder"
+    package.mkdir()
+    (package / "__init__.py").write_text(
+        "def RGeocoder(**kwargs):\n"
+        "    raise RuntimeError('query reached')\n",
+        encoding="utf-8",
+    )
+    if database is not None:
+        (package / "rg_cities1000.csv").write_text(database, encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", probe[1]],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode != 0
+    if database:
+        assert "query reached" in result.stderr
+    else:
+        assert "Required offline geocoding database is missing or empty" in result.stderr
+        assert "query reached" not in result.stderr
+
+
+def test_geocoding_preflight_with_installed_database(tmp_path: Path) -> None:
+    script = (SCRIPTS / "build_nuitka_windows.ps1").read_text(encoding="utf-8")
+    probe = re.search(r"\$geocodingProbe = @'\n(.*?)\n'@", script, flags=re.DOTALL)
+    assert probe is not None
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", probe[1]],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Offline geocoding database:" in result.stdout
+
+
+def test_windows_build_collects_and_checks_offline_geocoding_database() -> None:
+    script = (SCRIPTS / "build_nuitka_windows.ps1").read_text(encoding="utf-8")
+    assert "--include-data-files=$geocodingDataSource=reverse_geocoder/rg_cities1000.csv" in script
+    assert "entrypoint.dist\\reverse_geocoder\\rg_cities1000.csv" in script
+    assert script.index("& $PythonExe @pythonPrefixArgs -B -c $geocodingProbe") < script.index(
+        "& $PythonExe @pythonArguments"
+    )
+    assert script.index("Assert-Exists $geocodingDatabase") < script.index(
+        "$manifestTool ="
+    )
+
+
+@pytest.mark.parametrize("database", [None, "", "lat,lon,name\n"])
+def test_geocoding_data_resolver_uses_selected_package(
+    tmp_path: Path, database: str | None,
+) -> None:
+    script = (SCRIPTS / "build_nuitka_windows.ps1").read_text(encoding="utf-8")
+    resolver = re.search(r"\$geocodingDataResolver = @'\n(.*?)\n'@", script, flags=re.DOTALL)
+    assert resolver is not None
+    package = tmp_path / "selected environment with spaces" / "reverse_geocoder"
+    package.mkdir(parents=True)
+    # Data discovery must not import the package or initialize its dependencies.
+    (package / "__init__.py").write_text("raise RuntimeError('must not import')\n", encoding="utf-8")
+    csv_path = package / "rg_cities1000.csv"
+    if database is not None:
+        csv_path.write_text(database, encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", resolver[1]],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(package.parent)},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if database:
+        assert result.returncode == 0, result.stderr
+        assert Path(result.stdout.strip()) == csv_path.resolve()
+    else:
+        assert result.returncode != 0
+        assert "Required offline geocoding database is missing or empty" in result.stderr
+
+
 def test_native_inspector_preflight_precedes_staging_and_compilation():
     script = (SCRIPTS / "build_nuitka_windows.ps1").read_text(encoding="utf-8")
     preflight = script.index("--require-complete --check-native-inspector")

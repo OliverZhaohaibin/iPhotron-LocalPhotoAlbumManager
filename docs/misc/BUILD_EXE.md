@@ -207,7 +207,7 @@ installation. Use `-IncludeOptionalAssets` to bundle staged assets for offline
 deployments and verify the Python runtimes required by the enabled features.
 
 When `-PythonExe` is omitted, the script selects the first Python 3.12 or newer
-interpreter that has Nuitka, PyExifTool, `pillow_heif`, and `_pillow_heif`
+interpreter that has Nuitka, PyExifTool, `pillow_heif`, `_pillow_heif`, and `reverse_geocoder`
 installed. It checks the repository `.venv`, the parent directory `.venv`,
 `py.exe -3.12`, and finally a real `python.exe` on `PATH`. The Microsoft Store
 `WindowsApps\python.exe` execution alias is rejected. To choose the interpreter
@@ -232,6 +232,19 @@ The build explicitly freezes the `exiftool` Python package and Pillow-HEIF's
 Python/native modules because Nuitka cannot reliably infer these indirect and
 lazy imports. The script does not search for, validate, or copy an
 `exiftool.exe`; it includes the Python files installed by `PyExifTool`.
+
+The base package also includes `reverse_geocoder/rg_cities1000.csv` for offline
+GPS-to-place lookup. `--include-package=reverse_geocoder` includes compiled
+Python code but does not collect this database. The script explicitly collects
+the CSV by its absolute path from the selected build interpreter using
+`--include-data-files=<source>=reverse_geocoder/rg_cities1000.csv`, runs a real
+offline lookup before compilation, and checks the database
+in the standalone output before generating the build manifest. A missing
+`reverse_geocoder` directory in older output does not mean its Python code was
+omitted: Nuitka embeds that code in the executable.
+The CSV must be inside the `reverse_geocoder` directory, not at the standalone
+root. Copying the whole installed package can restore lookups because it also
+restores that relative data path; shipping the Python source files is unnecessary.
 
 The script checks required data paths and language catalog files before
 compilation. It puts this checkout's `src` first on `PYTHONPATH` and verifies

@@ -86,7 +86,7 @@ function Resolve-BuildPython {
     # Windows PowerShell 5.1 rebuilds the native command line before invoking
     # python.exe. Keep this probe on one line and use only Python single-quoted
     # strings so embedded double quotes cannot be stripped during that step.
-    $probeScript = "import importlib.util, sys; v=sys.version.split()[0]; required=('nuitka','exiftool','pillow_heif','_pillow_heif'); missing=[name for name in required if importlib.util.find_spec(name) is None]; ok=sys.version_info >= (3, 12) and not missing; print(sys.executable); print(v); raise SystemExit(0 if ok else 'Python 3.12+ with Nuitka, PyExifTool, and pillow-heif installed is required; missing: '+','.join(missing))"
+    $probeScript = "import importlib.util, sys; v=sys.version.split()[0]; required=('nuitka','exiftool','pillow_heif','_pillow_heif','reverse_geocoder'); missing=[name for name in required if importlib.util.find_spec(name) is None]; ok=sys.version_info >= (3, 12) and not missing; print(sys.executable); print(v); raise SystemExit(0 if ok else 'Python 3.12+ with Nuitka, PyExifTool, pillow-heif, and reverse-geocoder installed is required; missing: '+','.join(missing))"
     $attempts = New-Object System.Collections.Generic.List[string]
 
     foreach ($candidate in $candidates) {
@@ -131,7 +131,7 @@ function Resolve-BuildPython {
 
     $attemptSummary = $attempts -join [Environment]::NewLine
     throw @"
-Unable to locate a usable Python 3.12+ interpreter with Nuitka, PyExifTool, and pillow-heif installed.
+Unable to locate a usable Python 3.12+ interpreter with Nuitka, PyExifTool, pillow-heif, and reverse-geocoder installed.
 $attemptSummary
 Create a virtual environment and install Nuitka, or pass an explicit interpreter, for example:
   powershell -ExecutionPolicy Bypass -File scripts\build_nuitka_windows.ps1 -PythonExe "D:\python_code\iPhoto\.venv\Scripts\python.exe"
@@ -196,6 +196,27 @@ if ($iconExtension -notin '.png', '.ico') {
 $pythonInvocation = Resolve-BuildPython -RequestedPython $PythonExe -RepositoryRoot $repoRoot
 $PythonExe = $pythonInvocation.Executable
 [string[]]$pythonPrefixArgs = $pythonInvocation.PrefixArgs
+
+# Resolve the database from the selected build interpreter, rather than relying
+# on Nuitka's package-data discovery. The runtime opens this exact relative path.
+$geocodingDataResolver = @'
+from importlib.util import find_spec
+from pathlib import Path
+
+spec = find_spec('reverse_geocoder')
+if spec is None or spec.origin is None:
+    raise SystemExit('The build interpreter cannot locate reverse_geocoder.')
+database = Path(spec.origin).parent / 'rg_cities1000.csv'
+if not database.is_file() or database.stat().st_size == 0:
+    raise SystemExit(f'Required offline geocoding database is missing or empty: {database}')
+print(database.resolve())
+'@
+$geocodingDataSource = & $PythonExe @pythonPrefixArgs -B -c $geocodingDataResolver
+if ($LASTEXITCODE -ne 0) {
+    throw 'Cannot resolve the offline geocoding database from the build interpreter.'
+}
+$geocodingDataSource = [string]$geocodingDataSource
+Assert-Exists $geocodingDataSource
 
 if (-not [IO.Path]::IsPathRooted($OutputDir)) {
     $OutputDir = Join-Path $repoRoot $OutputDir
@@ -291,6 +312,9 @@ $arguments = @(
     '--include-package=OpenGL_accelerate',
     '--include-package=cv2',
     '--include-package=reverse_geocoder',
+    # The geocoder reads this offline database relative to its package __file__.
+    # Including Python modules alone does not collect the CSV.
+    "--include-data-files=$geocodingDataSource=reverse_geocoder/rg_cities1000.csv",
     '--include-package=insightface',
     # PyExifTool is imported indirectly; freeze its Python package explicitly.
     '--include-package=exiftool',
@@ -381,6 +405,23 @@ if not callable(getattr(startup_profile, 'configure', None)):
     if ($LASTEXITCODE -ne 0) {
         throw "Build source preflight failed with exit code $LASTEXITCODE. Check the selected interpreter and editable installs."
     }
+    $geocodingProbe = @'
+from pathlib import Path
+import reverse_geocoder
+
+database = Path(reverse_geocoder.__file__).parent / 'rg_cities1000.csv'
+if not database.is_file() or database.stat().st_size == 0:
+    raise SystemExit(f'Required offline geocoding database is missing or empty: {database}')
+# Check before instantiation: the upstream library tries to download missing data.
+result = reverse_geocoder.RGeocoder(mode=1, verbose=False).query([(51.5074, -0.1278)])
+if not result or not result[0].get('name'):
+    raise SystemExit('Offline reverse geocoding preflight returned no place name.')
+print(f'Offline geocoding database: {database}')
+'@
+    & $PythonExe @pythonPrefixArgs -B -c $geocodingProbe
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Offline reverse geocoding preflight failed. Reinstall reverse-geocoder and its dependencies in the build environment.'
+    }
     # Inherit stdout/stderr so Nuitka progress is visible throughout the build.
     & $PythonExe @pythonArguments
     if ($LASTEXITCODE -ne 0) {
@@ -394,6 +435,11 @@ finally {
 
 $builtExecutable = Join-Path $OutputDir 'entrypoint.dist\entrypoint.exe'
 Assert-Exists $builtExecutable
+$geocodingDatabase = Join-Path $OutputDir 'entrypoint.dist\reverse_geocoder\rg_cities1000.csv'
+Assert-Exists $geocodingDatabase
+if ((Get-Item -LiteralPath $geocodingDatabase).Length -eq 0) {
+    throw "Packaged offline geocoding database is empty: $geocodingDatabase"
+}
 & $PythonExe @pythonPrefixArgs (Join-Path $repoRoot 'tools\recognition_packaging.py') artifact `
     --profile $OrtProfile --tree (Join-Path $OutputDir 'entrypoint.dist') `
     --nuitka-report $compilationReport --output (Join-Path $OutputDir 'recognition-artifact.json')

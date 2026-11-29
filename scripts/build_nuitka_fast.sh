@@ -43,7 +43,6 @@ python -m nuitka \
   --standalone \
   --python-flag=no_site \
   --lto=yes \
-  --clang \
   --enable-plugin=pyside6 \
   --include-qt-plugins=qml,multimedia,xcbglintegrations,platforms,tls \
   --follow-imports \
@@ -147,7 +146,7 @@ python tools/build_manifest.py \
   --build-flag "project_version=$PROJECT_VERSION" \
   --build-flag "lto=yes" \
   --build-flag "recognition_runtime=onnx-$ORT_PROFILE" \
-  --build-flag "compiler=clang" \
+  --build-flag "compiler=gcc" \
   --native-runtime "$ROOT_DIR/src/maps/tiles/extension/bin" \
   --asset "$ROOT_DIR/src/maps/tiles" \
   --asset "$ROOT_DIR/src/iPhoto/resources/i18n" \

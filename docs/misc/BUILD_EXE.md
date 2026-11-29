@@ -313,6 +313,10 @@ For Linux packaging, prefer:
 bash scripts/build_nuitka_fast.sh
 ```
 
+The Linux profile uses the system GCC toolchain through Nuitka's default
+compiler selection. Install your distribution's GCC development tools before
+building.
+
 Both the Linux and macOS build scripts resolve `reverse_geocoder/rg_cities1000.csv`
 from their selected build interpreter, verify a real offline lookup before
 compilation, explicitly include the CSV, and reject missing or empty databases

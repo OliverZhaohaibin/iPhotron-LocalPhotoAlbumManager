@@ -313,6 +313,15 @@ For Linux packaging, prefer:
 bash scripts/build_nuitka_fast.sh
 ```
 
+Both the Linux and macOS build scripts resolve `reverse_geocoder/rg_cities1000.csv`
+from their selected build interpreter, verify a real offline lookup before
+compilation, explicitly include the CSV, and reject missing or empty databases
+in the output before generating the build manifest. On Linux it lives under
+`entrypoint.dist/reverse_geocoder/`; on macOS it lives under
+`entrypoint.app/Contents/MacOS/reverse_geocoder/`. AppImage and Flatpak copy the
+Linux standalone tree, including this database. This CSV supports GPS-to-place
+labels independently of the Maps extension's `search/geonames.sqlite3`.
+
 That script already includes `src/maps/tiles`, so the offline OBF/resources
 layout is bundled automatically. The Linux maps runtime is picked up from
 `src/maps/tiles/extension/bin`, and the native widget expects Qt's XCB desktop

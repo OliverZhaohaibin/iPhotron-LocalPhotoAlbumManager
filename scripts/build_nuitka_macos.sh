@@ -315,6 +315,28 @@ fi
 "$PYTHON_BIN" -c 'import exiftool, pillow_heif, _pillow_heif' >/dev/null 2>&1 || die \
   "PyExifTool, pillow-heif, and its native extension are required; install them with: $PYTHON_BIN -m pip install pyexiftool pillow-heif"
 
+# Resolve data from the build interpreter; including Python code alone omits it.
+GEOCODING_DATA_SOURCE="$("$PYTHON_BIN" -B - <<'PY'
+from importlib.util import find_spec
+from pathlib import Path
+
+spec = find_spec('reverse_geocoder')
+if spec is None or spec.origin is None:
+    raise SystemExit('The build interpreter cannot locate reverse_geocoder.')
+database = Path(spec.origin).parent / 'rg_cities1000.csv'
+if not database.is_file() or database.stat().st_size == 0:
+    raise SystemExit(f'Required offline geocoding database is missing or empty: {database}')
+
+import reverse_geocoder
+
+# Check before instantiation: the upstream library tries to download missing data.
+result = reverse_geocoder.RGeocoder(mode=1, verbose=False).query([(51.5074, -0.1278)])
+if not result or not result[0].get('name'):
+    raise SystemExit('Offline reverse geocoding preflight returned no place name.')
+print(database.resolve())
+PY
+)"
+
 mkdir -p "$OUTPUT_DIR"
 "$PYTHON_BIN" "$ROOT_DIR/tools/recognition_packaging.py" environment \
   --require-complete --profile "$ORT_PROFILE" --output "$OUTPUT_DIR/recognition-dependencies.json"
@@ -395,6 +417,7 @@ nuitka_args=(
   "--include-package=OpenGL_accelerate"
   "--include-package=cv2"
   "--include-package=reverse_geocoder"
+  "--include-data-files=$GEOCODING_DATA_SOURCE=reverse_geocoder/rg_cities1000.csv"
   "--include-package=insightface"
   "--include-package=exiftool"
   "--include-package=pillow_heif"
@@ -455,6 +478,9 @@ echo "Building macOS app bundle with Nuitka..."
 
 APP_BUNDLE="$OUTPUT_DIR/$(basename "$ENTRY_SCRIPT" .py).app"
 require_path "$APP_BUNDLE/Contents/MacOS/iPhotron"
+GEOCODING_DATABASE="$APP_BUNDLE/Contents/MacOS/reverse_geocoder/rg_cities1000.csv"
+[[ -f "$GEOCODING_DATABASE" && -s "$GEOCODING_DATABASE" ]] || die \
+  "packaged offline geocoding database is missing or empty: $GEOCODING_DATABASE"
 stage_map_tiles_into_app "$APP_BUNDLE"
 "$PYTHON_BIN" "$ROOT_DIR/scripts/sync_macos_map_extension.py" --repair-app-bundle "$APP_BUNDLE"
 resign_staged_map_runtime "$APP_BUNDLE"

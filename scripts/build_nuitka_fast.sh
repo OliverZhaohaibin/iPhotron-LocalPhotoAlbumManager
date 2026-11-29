@@ -5,6 +5,28 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 PROJECT_VERSION="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
 
+# Resolve data from the build interpreter; including Python code alone omits it.
+GEOCODING_DATA_SOURCE="$(python -B - <<'PY'
+from importlib.util import find_spec
+from pathlib import Path
+
+spec = find_spec('reverse_geocoder')
+if spec is None or spec.origin is None:
+    raise SystemExit('The build interpreter cannot locate reverse_geocoder.')
+database = Path(spec.origin).parent / 'rg_cities1000.csv'
+if not database.is_file() or database.stat().st_size == 0:
+    raise SystemExit(f'Required offline geocoding database is missing or empty: {database}')
+
+import reverse_geocoder
+
+# Check before instantiation: the upstream library tries to download missing data.
+result = reverse_geocoder.RGeocoder(mode=1, verbose=False).query([(51.5074, -0.1278)])
+if not result or not result[0].get('name'):
+    raise SystemExit('Offline reverse geocoding preflight returned no place name.')
+print(database.resolve())
+PY
+)"
+
 ORT_PROFILE="${IPHOTO_ORT_PROFILE:-cpu}"
 mkdir -p dist
 python tools/recognition_packaging.py environment --require-complete --profile "$ORT_PROFILE" \
@@ -43,6 +65,8 @@ python -m nuitka \
   --include-package=exiftool \
   --include-package=pillow_heif \
   --include-module=_pillow_heif \
+  --include-package=reverse_geocoder \
+  "--include-data-files=$GEOCODING_DATA_SOURCE=reverse_geocoder/rg_cities1000.csv" \
   --include-package=onnxruntime \
   --nofollow-import-to=onnxruntime.tools,onnxruntime.quantization,onnxruntime.transformers,onnxruntime.training \
   --include-package=usearch \
@@ -83,6 +107,11 @@ for candidate in dist/entrypoint.dist/entrypoint.bin dist/entrypoint.dist/entryp
   fi
 done
 [[ -n "$ARTIFACT_PATH" ]] || { echo "error: built entrypoint not found" >&2; exit 2; }
+GEOCODING_DATABASE="$ROOT_DIR/dist/entrypoint.dist/reverse_geocoder/rg_cities1000.csv"
+[[ -f "$GEOCODING_DATABASE" && -s "$GEOCODING_DATABASE" ]] || {
+  echo "error: packaged offline geocoding database is missing or empty: $GEOCODING_DATABASE" >&2
+  exit 2
+}
 python tools/recognition_packaging.py artifact --profile "$ORT_PROFILE" \
   --tree dist/entrypoint.dist --nuitka-report dist/nuitka-compilation-report.xml \
   --output dist/recognition-artifact.json

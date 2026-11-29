@@ -11,7 +11,10 @@ import pytest
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="checks macOS bundle signing")
-def test_postbuild_signs_the_entrypoint_bundle_when_main_app_already_exists(tmp_path: Path) -> None:
+@pytest.mark.parametrize("database", [None, "", "lat,lon,name\n"])
+def test_postbuild_checks_geocoding_and_signs_the_entrypoint_bundle(
+    tmp_path: Path, database: str | None,
+) -> None:
     source = Path(__file__).resolve().parents[1]
     driver = tmp_path / "scripts/build_nuitka_macos.sh"
     driver.parent.mkdir()
@@ -34,6 +37,12 @@ def test_postbuild_signs_the_entrypoint_bundle_when_main_app_already_exists(tmp_
     bundle = output / "entrypoint.app"
     binary = bundle / "Contents/MacOS/iPhotron"
     binary.parent.mkdir(parents=True)
+    if database is not None:
+        geocoding_database = binary.parent / "reverse_geocoder/rg_cities1000.csv"
+        geocoding_database.parent.mkdir()
+        geocoding_database.write_text(database, encoding="utf-8")
+        # Nuitka signs copied data files before the driver's final bundle seal.
+        subprocess.run(["codesign", "--force", "--sign", "-", str(geocoding_database)], check=True)
     subprocess.run(
         ["clang", "-x", "c", "-o", str(binary), "-"],
         input=b"int main(void) { return 0; }",
@@ -72,7 +81,7 @@ def test_postbuild_signs_the_entrypoint_bundle_when_main_app_already_exists(tmp_
         encoding="utf-8",
     )
     python_driver.chmod(0o755)
-    subprocess.run(
+    result = subprocess.run(
         [
             "bash",
             str(driver),
@@ -89,10 +98,27 @@ def test_postbuild_signs_the_entrypoint_bundle_when_main_app_already_exists(tmp_
             "PACKAGING_TEST_PYTHON": sys.executable,
             "PACKAGING_TEST_NUITKA_ARGS": str(recorded_args),
         },
-        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
     )
 
-    assert f"--macos-app-icon={tmp_path / 'logo.png'}" in recorded_args.read_text().splitlines()
+    assert recorded_args.is_file(), result.stdout + result.stderr
+    arguments = recorded_args.read_text().splitlines()
+    assert f"--macos-app-icon={tmp_path / 'logo.png'}" in arguments
+    assert "--include-package=reverse_geocoder" in arguments
+    assert any(
+        argument.startswith("--include-data-files=")
+        and argument.endswith("=reverse_geocoder/rg_cities1000.csv")
+        for argument in arguments
+    )
+    if not database:
+        assert result.returncode != 0
+        assert "packaged offline geocoding database is missing or empty" in result.stderr
+        assert not (output / "build-manifest.json").exists()
+        assert not (bundle / "Contents/Resources/maps/extension.tar").exists()
+        return
+    assert result.returncode == 0, result.stdout + result.stderr
     assert list(old_bundle.iterdir()) == []
     assert (bundle / "Contents/Resources/maps/extension.tar").is_file()
     subprocess.run(["codesign", "--verify", "--strict", str(bundle)], check=True)

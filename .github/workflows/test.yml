@@ -75,6 +75,7 @@ jobs:
           tests/test_people_pipeline.py
           tests/test_recognition_packaging.py tests/test_pet_packaging_contract.py
           tests/test_windows_packaging.py tests/test_macos_packaging.py
+          tests/test_geocoding_packaging.py
           tests/infrastructure/test_recognition_extension_installer.py
           tests/gui/ui/controllers/test_recognition_extension_controller.py
           tests/gui/test_startup_import_boundary.py

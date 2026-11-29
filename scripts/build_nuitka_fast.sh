@@ -5,6 +5,28 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 PROJECT_VERSION="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
 
+# Resolve data from the build interpreter; including Python code alone omits it.
+GEOCODING_DATA_SOURCE="$(python -B - <<'PY'
+from importlib.util import find_spec
+from pathlib import Path
+
+spec = find_spec('reverse_geocoder')
+if spec is None or spec.origin is None:
+    raise SystemExit('The build interpreter cannot locate reverse_geocoder.')
+database = Path(spec.origin).parent / 'rg_cities1000.csv'
+if not database.is_file() or database.stat().st_size == 0:
+    raise SystemExit(f'Required offline geocoding database is missing or empty: {database}')
+
+import reverse_geocoder
+
+# Check before instantiation: the upstream library tries to download missing data.
+result = reverse_geocoder.RGeocoder(mode=1, verbose=False).query([(51.5074, -0.1278)])
+if not result or not result[0].get('name'):
+    raise SystemExit('Offline reverse geocoding preflight returned no place name.')
+print(database.resolve())
+PY
+)"
+
 ORT_PROFILE="${IPHOTO_ORT_PROFILE:-cpu}"
 mkdir -p dist
 python tools/recognition_packaging.py environment --require-complete --profile "$ORT_PROFILE" \
@@ -21,7 +43,6 @@ python -m nuitka \
   --standalone \
   --python-flag=no_site \
   --lto=yes \
-  --clang \
   --enable-plugin=pyside6 \
   --include-qt-plugins=qml,multimedia,xcbglintegrations,platforms,tls \
   --follow-imports \
@@ -43,6 +64,8 @@ python -m nuitka \
   --include-package=exiftool \
   --include-package=pillow_heif \
   --include-module=_pillow_heif \
+  --include-package=reverse_geocoder \
+  "--include-data-files=$GEOCODING_DATA_SOURCE=reverse_geocoder/rg_cities1000.csv" \
   --include-package=onnxruntime \
   --nofollow-import-to=onnxruntime.tools,onnxruntime.quantization,onnxruntime.transformers,onnxruntime.training \
   --include-package=usearch \
@@ -52,6 +75,9 @@ python -m nuitka \
   "${optional_model_args[@]}" \
   --include-data-file=logo.png=logo.png \
   --include-data-dir=src/iPhoto/resources/i18n=iPhoto/resources/i18n \
+  --include-data-dir=src/iPhoto/gui/ui/icon=iPhoto/gui/ui/icon \
+  --include-data-dir=src/iPhoto/gui/ui/qml=iPhoto/gui/ui/qml \
+  --include-data-dir=src/iPhoto/schemas=iPhoto/schemas \
   --include-data-file=src/iPhoto/pets/model_manifest.json=iPhoto/pets/model_manifest.json \
   --include-data-file=src/iPhoto/recognition/recognition_package.json=iPhoto/recognition/recognition_package.json \
   --include-data-dir=src/maps/tiles=maps/tiles \
@@ -83,6 +109,31 @@ for candidate in dist/entrypoint.dist/entrypoint.bin dist/entrypoint.dist/entryp
   fi
 done
 [[ -n "$ARTIFACT_PATH" ]] || { echo "error: built entrypoint not found" >&2; exit 2; }
+GEOCODING_DATABASE="$ROOT_DIR/dist/entrypoint.dist/reverse_geocoder/rg_cities1000.csv"
+[[ -f "$GEOCODING_DATABASE" && -s "$GEOCODING_DATABASE" ]] || {
+  echo "error: packaged offline geocoding database is missing or empty: $GEOCODING_DATABASE" >&2
+  exit 2
+}
+# These resources are opened relative to compiled package paths at runtime.
+python -B - <<'PY'
+from pathlib import Path
+
+source_root = Path('src/iPhoto')
+bundle_root = Path('dist/entrypoint.dist/iPhoto')
+for directory, pattern in (
+    ('gui/ui/icon', '*.svg'),
+    ('gui/ui/qml', '*.qml'),
+    ('schemas', '*.json'),
+):
+    resources = sorted((source_root / directory).rglob(pattern))
+    if not resources:
+        raise SystemExit(f'Required application resource source is empty: {source_root / directory}')
+    for source in resources:
+        packaged = bundle_root / source.relative_to(source_root)
+        if not packaged.is_file() or packaged.stat().st_size == 0:
+            raise SystemExit(f'Required packaged application resource is missing or empty: {packaged}')
+PY
+
 python tools/recognition_packaging.py artifact --profile "$ORT_PROFILE" \
   --tree dist/entrypoint.dist --nuitka-report dist/nuitka-compilation-report.xml \
   --output dist/recognition-artifact.json
@@ -95,7 +146,7 @@ python tools/build_manifest.py \
   --build-flag "project_version=$PROJECT_VERSION" \
   --build-flag "lto=yes" \
   --build-flag "recognition_runtime=onnx-$ORT_PROFILE" \
-  --build-flag "compiler=clang" \
+  --build-flag "compiler=gcc" \
   --native-runtime "$ROOT_DIR/src/maps/tiles/extension/bin" \
   --asset "$ROOT_DIR/src/maps/tiles" \
   --asset "$ROOT_DIR/src/iPhoto/resources/i18n" \

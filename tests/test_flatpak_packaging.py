@@ -51,6 +51,11 @@ def _fake_standalone(root: Path) -> Path:
     standalone = root / "entrypoint.dist"
     (standalone / "iPhoto/resources/i18n").mkdir(parents=True)
     (standalone / "iPhoto/gui/ui/widgets").mkdir(parents=True)
+    ui_icon = standalone / "iPhoto/gui/ui/icon/checkmark.svg"
+    ui_icon.parent.mkdir()
+    ui_icon.write_bytes(
+        (Path(__file__).resolve().parents[1] / "src/iPhoto/gui/ui/icon/checkmark.svg").read_bytes()
+    )
     (standalone / "maps/tiles/extension/bin").mkdir(parents=True)
     (standalone / "PySide6/Qt/plugins/platforms").mkdir(parents=True)
     (standalone / "onnxruntime/capi").mkdir(parents=True)
@@ -205,6 +210,7 @@ set -e
 for argument in "$@"; do manifest="$argument"; done
 context="$(dirname "$manifest")"
 test -x "$context/payload/entrypoint.bin"
+cmp -s "$context/payload/iPhoto/gui/ui/icon/checkmark.svg" "$FLATPAK_TEST_UI_ICON"
 cmp -s "$context/iphotron.png" "$FLATPAK_TEST_ICON"
 test -f "$context/io.github.oliverzhaohaibin.iPhotron.desktop"
 grep -q 'path: payload' "$manifest"
@@ -238,6 +244,7 @@ exit 2
     environment = os.environ.copy()
     environment["PATH"] = f"{fake_bin}:{environment['PATH']}"
     environment["FLATPAK_TEST_ICON"] = str(icon)
+    environment["FLATPAK_TEST_UI_ICON"] = str(standalone / "iPhoto/gui/ui/icon/checkmark.svg")
     environment["FLATPAK_TEST_RECORD"] = str(builder_record)
     environment["FLATPAK_TEST_BUNDLE_RECORD"] = str(bundle_record)
 

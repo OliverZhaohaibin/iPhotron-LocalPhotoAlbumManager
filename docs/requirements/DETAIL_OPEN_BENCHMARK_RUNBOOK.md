@@ -188,3 +188,19 @@ source/offscreen 数据只作回归趋势，不作为正式性能证据。门槛
 
 任何失败组必须保留原 events/summary/validation，按 queue、surface cache、decode、GPU upload、draw 定位；修正后
 先重跑失败组，再完整重跑该平台矩阵。不得用删除失败样本、合并取消事务或降低重复次数的方式通过门槛。
+
+## Source surface-cache CI microbenchmark
+
+`tools/detail_surface_cache_benchmark.py` compares the fixed v2 baseline with
+the candidate at 16, 64 and 180 MiB. `pair-fresh` collects at least 40 pairs,
+alternating baseline/candidate order. Each process measures its first hit and
+then a second hit through the same initialized store. Both fresh and warm P95
+gates therefore use paired observations over the same sampling interval, rather
+than comparing two separate bursts of warm reads on a shared runner.
+
+Results retain every paired sample and the original sequential warm measurement
+under `unpaired_warm`; checksum checks include both warm series. Memory budgets,
+nearest-rank P95, and the existing latency limits remain unchanged. A failed
+comparison writes its JSON and prints the failing metric, actual value and limit
+to the job log. Keep the uploaded `metrics/*.json` when investigating a failure;
+this source microbenchmark does not establish packaged rendering performance.

@@ -17,6 +17,9 @@ def test_appimage_builder_stages_and_validates_delivery_bundle(tmp_path, overrid
     repo_root = Path(__file__).resolve().parents[1]
     standalone = tmp_path / "entrypoint.dist"
     (standalone / "iPhoto/gui/ui/widgets").mkdir(parents=True)
+    ui_icon = standalone / "iPhoto/gui/ui/icon/checkmark.svg"
+    ui_icon.parent.mkdir()
+    ui_icon.write_bytes((repo_root / "src/iPhoto/gui/ui/icon/checkmark.svg").read_bytes())
     (standalone / "maps/tiles/extension/bin").mkdir(parents=True)
     (standalone / "PySide6/Qt/plugins/platforms").mkdir(parents=True)
     (standalone / "onnxruntime/capi").mkdir(parents=True)
@@ -72,6 +75,7 @@ def test_appimage_builder_stages_and_validates_delivery_bundle(tmp_path, overrid
     assert (appdir / "usr/bin/entrypoint.bin").stat().st_mode & 0o111
     assert (appdir / "maps").exists() is False
     assert (appdir / "usr/bin/maps/tiles").is_dir()
+    assert (appdir / "usr/bin/iPhoto/gui/ui/icon/checkmark.svg").read_bytes() == ui_icon.read_bytes()
     launch = subprocess.run(
         [str(appdir / "AppRun")],
         cwd=appdir,

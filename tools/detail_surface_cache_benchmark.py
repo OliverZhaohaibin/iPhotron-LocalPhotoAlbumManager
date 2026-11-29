@@ -217,6 +217,7 @@ def _load_and_consume(
     *,
     size_mib: int,
     revision: int,
+    include_warm_probe: bool = False,
 ) -> dict[str, Any]:
     request = _request(library, size_mib=size_mib, revision=revision)
     store = _store(library)
@@ -239,6 +240,10 @@ def _load_and_consume(
         result = _measure_store_hit(store, request, size_mib=size_mib)
         result["checksum_calls"] = checksum_calls
         result["store_initialization_ms"] = store_initialization_ms
+        if include_warm_probe:
+            warm_probe = _measure_store_hit(store, request, size_mib=size_mib)
+            warm_probe["checksum_calls"] = checksum_calls - int(result["checksum_calls"])
+            result["warm_process_sample"] = warm_probe
         return result
     finally:
         cache_module._checksum = original_checksum
@@ -253,6 +258,7 @@ def _fresh_process_probe(
     size_mib: int,
     revision: int,
     env: dict[str, str] | None = None,
+    include_warm_probe: bool = False,
 ) -> dict[str, Any]:
     completed = subprocess.run(  # noqa: S603 - fixed interpreter and local tool
         [
@@ -265,6 +271,7 @@ def _fresh_process_probe(
             str(size_mib),
             "--revision",
             str(revision),
+            *(["--include-warm-probe"] if include_warm_probe else []),
         ],
         check=True,
         capture_output=True,
@@ -281,6 +288,29 @@ def _fresh_probe_orders(samples: int) -> list[tuple[str, str]]:
         else ("candidate", "baseline")
         for sample in range(samples)
     ]
+
+
+def _warm_probe_metrics(probes: list[dict[str, Any]]) -> dict[str, Any]:
+    if not probes:
+        raise ValueError("warm-process probes must not be empty")
+    warm_load = [float(probe["load_ms"]) for probe in probes]
+    warm_consume = [float(probe["consume_ms"]) for probe in probes]
+    warm_total = [float(probe["load_to_consumed_ms"]) for probe in probes]
+    return {
+        "warm_hit_p50_ms": round(statistics.median(warm_load), 3),
+        "warm_hit_p95_ms": round(_percentile(warm_load, 0.95), 3),
+        "warm_consume_p50_ms": round(statistics.median(warm_consume), 3),
+        "warm_consume_p95_ms": round(_percentile(warm_consume, 0.95), 3),
+        "warm_load_to_consumed_p50_ms": round(statistics.median(warm_total), 3),
+        "warm_load_to_consumed_p95_ms": round(_percentile(warm_total, 0.95), 3),
+        "warm_page_faults_p95": int(
+            _percentile([float(probe["page_faults"]) for probe in probes], 0.95)
+        ),
+        "warm_rss_delta_bytes_p95": int(
+            _percentile([float(probe["rss_delta_bytes"]) for probe in probes], 0.95)
+        ),
+        "warm_process_samples": probes,
+    }
 
 
 def _fresh_probe_metrics(probes: list[dict[str, Any]]) -> dict[str, Any]:
@@ -354,6 +384,38 @@ def _replace_fresh_process_samples(
     payload["consume_samples"] = len(probes)
 
 
+def _replace_warm_process_samples(
+    payload: dict[str, Any],
+    *,
+    size_mib: int,
+    probes: list[dict[str, Any]],
+) -> None:
+    row = next(
+        (row for row in payload["results"] if int(row["size_mib"]) == size_mib),
+        None,
+    )
+    if row is None:
+        raise ValueError(f"missing {size_mib} MiB benchmark result")
+    digests = {str(probe["consumption_digest"]) for probe in probes}
+    if digests != {str(row["consumption_digest"])}:
+        raise RuntimeError(f"surface consumption digest changed for {size_mib} MiB")
+    # Retain the original sequential run, including any slow observations.
+    # Gates use the paired samples, collected over the same interval for both repos.
+    unpaired = row.setdefault(
+        "unpaired_warm",
+        {
+            key: value for key, value in row.items()
+            if key.startswith("warm_") or key == "checksum_calls"
+        },
+    )
+    row.update(_warm_probe_metrics(probes))
+    row["checksum_calls"] = int(unpaired["checksum_calls"]) + sum(
+        int(probe["checksum_calls"]) for probe in probes
+    )
+    payload["warm_samples"] = len(probes)
+    payload["warm_sampling"] = "paired_second_hit"
+
+
 def _prepare_surface_cache(
     library: Path,
     *,
@@ -422,6 +484,10 @@ def pair_fresh_process_samples(
         "baseline": [],
         "candidate": [],
     }
+    warm_probes: dict[str, list[dict[str, Any]]] = {
+        "baseline": [],
+        "candidate": [],
+    }
     with tempfile.TemporaryDirectory(prefix="iphoto-surface-cache-paired-") as temp:
         base = Path(temp)
         libraries = {
@@ -437,14 +503,15 @@ def pair_fresh_process_samples(
             )
         for order in _fresh_probe_orders(sample_count):
             for label in order:
-                probes[label].append(
-                    _fresh_process_probe(
-                        libraries[label],
-                        size_mib=size_mib,
-                        revision=1,
-                        env=environments[label],
-                    )
+                probe = _fresh_process_probe(
+                    libraries[label],
+                    size_mib=size_mib,
+                    revision=1,
+                    env=environments[label],
+                    include_warm_probe=True,
                 )
+                probes[label].append(probe)
+                warm_probes[label].append(probe["warm_process_sample"])
     _replace_fresh_process_samples(
         baseline,
         size_mib=size_mib,
@@ -454,6 +521,16 @@ def pair_fresh_process_samples(
         candidate,
         size_mib=size_mib,
         probes=probes["candidate"],
+    )
+    _replace_warm_process_samples(
+        baseline,
+        size_mib=size_mib,
+        probes=warm_probes["baseline"],
+    )
+    _replace_warm_process_samples(
+        candidate,
+        size_mib=size_mib,
+        probes=warm_probes["candidate"],
     )
 
 
@@ -557,11 +634,6 @@ def benchmark(
                 raise RuntimeError(
                     f"surface consumption digest changed for {size_mib} MiB"
                 )
-            warm_load = [float(probe["load_ms"]) for probe in warm_probes]
-            warm_consume = [float(probe["consume_ms"]) for probe in warm_probes]
-            warm_total = [
-                float(probe["load_to_consumed_ms"]) for probe in warm_probes
-            ]
             results.append(
                 {
                     "size_mib": size_mib,
@@ -574,36 +646,9 @@ def benchmark(
                         float(first_probe["load_to_consumed_ms"]),
                         3,
                     ),
-                    "warm_hit_p50_ms": round(statistics.median(warm_load), 3),
-                    "warm_hit_p95_ms": round(_percentile(warm_load, 0.95), 3),
-                    "warm_consume_p50_ms": round(statistics.median(warm_consume), 3),
-                    "warm_consume_p95_ms": round(
-                        _percentile(warm_consume, 0.95),
-                        3,
-                    ),
-                    "warm_load_to_consumed_p50_ms": round(
-                        statistics.median(warm_total),
-                        3,
-                    ),
-                    "warm_load_to_consumed_p95_ms": round(
-                        _percentile(warm_total, 0.95),
-                        3,
-                    ),
+                    **_warm_probe_metrics(warm_probes),
                     **_fresh_probe_metrics(fresh_probes),
-                    "warm_page_faults_p95": int(
-                        _percentile(
-                            [float(probe["page_faults"]) for probe in warm_probes],
-                            0.95,
-                        )
-                    ),
-                    "warm_rss_delta_bytes_p95": int(
-                        _percentile(
-                            [float(probe["rss_delta_bytes"]) for probe in warm_probes],
-                            0.95,
-                        )
-                    ),
                     "consumption_digest": digests.pop(),
-                    "warm_process_samples": warm_probes,
                     "checksum_calls": checksum_calls,
                     "python_peak_bytes": int(python_peak),
                     "rss_write_delta_bytes": max(0, rss_after_write - rss_before),
@@ -719,6 +764,7 @@ def main(argv: list[str] | None = None) -> int:
     probe_parser.add_argument("--library", required=True, type=Path)
     probe_parser.add_argument("--size-mib", required=True, type=int)
     probe_parser.add_argument("--revision", required=True, type=int)
+    probe_parser.add_argument("--include-warm-probe", action="store_true")
     compare_parser = subparsers.add_parser("compare")
     compare_parser.add_argument("--baseline", required=True, type=Path)
     compare_parser.add_argument("--candidate", required=True, type=Path)
@@ -762,6 +808,7 @@ def main(argv: list[str] | None = None) -> int:
             args.library,
             size_mib=max(1, int(args.size_mib)),
             revision=max(1, int(args.revision)),
+            include_warm_probe=bool(args.include_warm_probe),
         )
         sys.stdout.write(json.dumps(payload, ensure_ascii=False))
         return 0
@@ -785,6 +832,12 @@ def main(argv: list[str] | None = None) -> int:
     candidate = json.loads(args.candidate.read_text(encoding="utf-8"))
     result = compare(baseline, candidate)
     _write_json(args.output, result)
+    for check in result["checks"]:
+        if not check["passed"]:
+            print(
+                f"FAIL {check['name']}: actual={check['actual']}, limit={check['limit']}",
+                file=sys.stderr,
+            )
     return 0 if result["passed"] else 1
 
 

@@ -131,11 +131,13 @@ The historical `v7.00.iss` filename does not select the release version.
   output directory that contains `entrypoint.dist/entrypoint.exe`.
 - **MyAppVersion is required:** use the wrapper to read `pyproject.toml`, or
   supply `/DMyAppVersion=<project-version>` when invoking ISCC directly.
-- **Compiler not found:** install Inno Setup 6.3+ or pass `-IsccPath` with its
+- **Compiler not found:** install Inno Setup 6.5+ or pass `-IsccPath` with its
   full executable path.
-- **Chinese Setup catalog missing:** supply a compatible translation with
-  `-ChineseMessagesFile`. The default build uses bundled English/German
-  catalogs and needs no private `Languages` directory.
+- **Setup language/license resource missing:** keep `scripts/Languages` in
+  the checkout, including `ChineseSimplified.isl`, `License.zh-CN.txt`, and
+  `License.de.txt`. All three Setup languages are enabled by default. The
+  Chinese catalog requires Inno Setup 6.5+. `-ChineseMessagesFile` only overrides
+  the Chinese catalog; translated licenses still come from the repository.
 - **External tools unavailable after install:** verify ExifTool and FFmpeg on
   the target user's `PATH`. The installer does not unpack tool ZIPs or edit
   PATH. PyExifTool alone does not provide the ExifTool executable.

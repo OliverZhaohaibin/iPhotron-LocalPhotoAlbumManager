@@ -3,7 +3,7 @@ param(
     [string]$OutputDir = "dist\installer",
     [string]$IsccPath = "",
     [string]$IconPath = "",
-    [string]$ChineseMessagesFile = ""
+    [string]$ChineseMessagesFile = "scripts\Languages\ChineseSimplified.isl"
 )
 
 $ErrorActionPreference = "Stop"
@@ -50,7 +50,7 @@ if (-not $IsccPath) {
     }
 }
 if (-not $IsccPath -or -not (Test-Path -LiteralPath $IsccPath -PathType Leaf)) {
-    throw 'Inno Setup 6.3+ compiler not found. Install it or pass -IsccPath with the full path to ISCC.exe.'
+    throw 'Inno Setup 6.5+ compiler not found. Install it or pass -IsccPath with the full path to ISCC.exe.'
 }
 
 $compilerArguments = @(

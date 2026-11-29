@@ -10,6 +10,9 @@
 #ifndef StandaloneDir
   #define StandaloneDir ProjectRoot + "\build\entrypoint.dist"
 #endif
+#ifndef ChineseMessagesFile
+  #define ChineseMessagesFile SourcePath + "\Languages\ChineseSimplified.isl"
+#endif
 #ifndef InstallerOutputDir
   #define InstallerOutputDir ProjectRoot + "\dist\installer"
 #endif
@@ -52,11 +55,8 @@ RestartApplications=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
-Name: "german"; MessagesFile: "compiler:Languages\German.isl"
-; ChineseSimplified.isl is not shipped by the standard Inno Setup installation.
-#ifdef ChineseMessagesFile
-Name: "chinesesimp"; MessagesFile: "{#ChineseMessagesFile}"
-#endif
+Name: "chinesesimp"; MessagesFile: "{#ChineseMessagesFile}"; LicenseFile: "{#SourcePath}\Languages\License.zh-CN.txt"
+Name: "german"; MessagesFile: "compiler:Languages\German.isl"; LicenseFile: "{#SourcePath}\Languages\License.de.txt"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked

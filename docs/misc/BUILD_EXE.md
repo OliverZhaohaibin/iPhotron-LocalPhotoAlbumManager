@@ -455,7 +455,7 @@ default output directory.
 ## Step 4: Build the Windows installer (Inno Setup)
 
 After the Windows Nuitka build succeeds, compile the installer from the
-repository root using **Inno Setup 6.3 or newer**:
+repository root using **Inno Setup 6.5 or newer**:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build_windows_installer.ps1
@@ -485,12 +485,26 @@ powershell -ExecutionPolicy Bypass -File scripts\build_windows_installer.ps1 `
 `<BuildDir>\iphotron-build.ico` when available; pass `-IconPath path\app.ico`
 when Nuitka used an existing ICO. Without either, Setup uses Inno's default
 icon; the installed app retains the icon embedded by Nuitka.
-English and German Setup UI use Inno's bundled catalogs. To enable Simplified
-Chinese Setup UI, obtain a compatible `ChineseSimplified.isl` translation for
-your Inno version and pass `-ChineseMessagesFile path\ChineseSimplified.isl`.
-All languages show the repository's MIT `LICENSE`; no separate translated
-license or old personal screenshot directories are required. Application
-translations come from the standalone bundle and are independent of Setup UI.
+The default installer includes English, Simplified Chinese, and German. It
+always shows the language selector with English selected initially, including
+upgrades; the previous installation language and Windows locale do not override
+that default. Selecting a language switches the installation and uninstallation
+messages and the license page:
+
+| Setup language | Message catalog | License page |
+| --- | --- | --- |
+| English | Inno's `Default.isl` | Repository `LICENSE` |
+| Simplified Chinese | `scripts/Languages/ChineseSimplified.isl` | `scripts/Languages/License.zh-CN.txt` |
+| German | Inno's `Languages/German.isl` | `scripts/Languages/License.de.txt` |
+
+The translated licenses include their reference translation followed by the
+English MIT original. The checked-in Chinese catalog targets Inno Setup 6.5+;
+keep that compiler baseline when building. No extra language argument or
+private directory outside the repository is needed. `-ChineseMessagesFile`
+remains available to override the Chinese catalog for a compatible custom
+translation. Direct ISCC builds also use the repository catalog by default.
+Application translations come from the standalone bundle and are independent
+of Setup UI; selecting Setup's language does not change the app's preference.
 
 For direct IDE/ISCC builds, define `MyAppVersion` explicitly and optionally
 `StandaloneDir`, `InstallerOutputDir`, `SetupIconPath`, and
@@ -528,7 +542,8 @@ extraction, and global PATH changes have been retired.
 
 Before release, use an isolated Windows account/library to check:
 
-1. Fresh install, optional shortcut, normal user launch, and silent install
+1. Fresh install: check all three language choices, translated license pages,
+   optional shortcut, normal user launch, and silent install
    (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=setup.log`).
 2. Upgrade an installation with the same AppId; check directory reuse,
    application version, and preservation of library/settings/extension data.

@@ -118,3 +118,27 @@ acceptance checks.
 An older installer procedure combined an Inno Setup script with a separate
 map archive. The current repository provides the standalone Nuitka build and
 process-scoped Maps installation. [Maps extension workflow](MAP_EXTENSION_INSTALLATION.md)
+
+
+## Inno Setup installer compilation
+
+After validating the standalone app, use
+`scripts/build_windows_installer.ps1`; see the
+[installer procedure](BUILD_EXE.md#step-4-build-the-windows-installer-inno-setup).
+The historical `v7.00.iss` filename does not select the release version.
+
+- **Standalone executable missing:** pass `-BuildDir` pointing to the Nuitka
+  output directory that contains `entrypoint.dist/entrypoint.exe`.
+- **MyAppVersion is required:** use the wrapper to read `pyproject.toml`, or
+  supply `/DMyAppVersion=<project-version>` when invoking ISCC directly.
+- **Compiler not found:** install Inno Setup 6.3+ or pass `-IsccPath` with its
+  full executable path.
+- **Chinese Setup catalog missing:** supply a compatible translation with
+  `-ChineseMessagesFile`. The default build uses bundled English/German
+  catalogs and needs no private `Languages` directory.
+- **External tools unavailable after install:** verify ExifTool and FFmpeg on
+  the target user's `PATH`. The installer does not unpack tool ZIPs or edit
+  PATH. PyExifTool alone does not provide the ExifTool executable.
+
+Use `/LOG=setup.log` for installation diagnostics. Packaging compiler tests
+build fixture installers only; they never install or run the packaged app.

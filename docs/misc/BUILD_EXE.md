@@ -452,6 +452,95 @@ default output directory.
    `%LOCALAPPDATA%\iPhoto\iPhoto.log` for messages such as `Face detection
    failed for ...` or `Face scan failed for asset ...`.
 
+## Step 4: Build the Windows installer (Inno Setup)
+
+After the Windows Nuitka build succeeds, compile the installer from the
+repository root using **Inno Setup 6.3 or newer**:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build_windows_installer.ps1
+```
+
+The wrapper reads `[project].version` from `pyproject.toml`, takes the complete
+`build\entrypoint.dist` directory, and writes
+`dist\installer\iPhotron-<version>-windows-x64-setup.exe`. The installer script
+keeps the historical filename `scripts/v7.00.iss`; that filename no longer sets
+the release version. Use a fresh Nuitka output directory for each release and
+compile only a build verified against the current checkout and project version.
+The wrapper packages existing output; it does not run Nuitka or prove that the
+output is current. Retain the Nuitka manifest and recognition reports alongside
+the installer as release evidence.
+
+Paths are resolved from the repository root, including when launched from a
+different working directory. For a custom build/compiler:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build_windows_installer.ps1 `
+  -BuildDir "build-onnx" `
+  -OutputDir "dist\installer" `
+  -IsccPath "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+```
+
+`-BuildDir` must contain `entrypoint.dist\entrypoint.exe`. The wrapper uses
+`<BuildDir>\iphotron-build.ico` when available; pass `-IconPath path\app.ico`
+when Nuitka used an existing ICO. Without either, Setup uses Inno's default
+icon; the installed app retains the icon embedded by Nuitka.
+English and German Setup UI use Inno's bundled catalogs. To enable Simplified
+Chinese Setup UI, obtain a compatible `ChineseSimplified.isl` translation for
+your Inno version and pass `-ChineseMessagesFile path\ChineseSimplified.isl`.
+All languages show the repository's MIT `LICENSE`; no separate translated
+license or old personal screenshot directories are required. Application
+translations come from the standalone bundle and are independent of Setup UI.
+
+For direct IDE/ISCC builds, define `MyAppVersion` explicitly and optionally
+`StandaloneDir`, `InstallerOutputDir`, `SetupIconPath`, and
+`ChineseMessagesFile`. Absolute paths are recommended. For example:
+
+```powershell
+& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" `
+  /DMyAppVersion=6.6.8 scripts\v7.00.iss
+```
+
+The installer requires Windows 10+ on x64-compatible systems and administrator
+rights. It preserves the original `EDABED0E-8055-45E6-9841-2A1FFA1C0573` AppId
+and historical `Program Files\iPhoto` default, allowing Inno to reuse an
+existing installation directory. Keep that AppId stable across releases.
+Setup creates a Start menu shortcut and offers an optional desktop shortcut;
+the final launch runs as the original user and is skipped for silent installs.
+`.ipo` sidecars are not registered as shell-open documents because the GUI
+entry point does not process a sidecar filename.
+
+The installer copies the standalone tree without downloading or extracting
+external tools. The project's Python `PyExifTool` dependency does not supply
+`exiftool.exe`. Install **ExifTool** and **FFmpeg** separately and make them
+available on the target user's `PATH` before using workflows that need them
+(or configure `IPHOTO_EXIFTOOL_PATH` for ExifTool). Setup does not modify system
+or user `PATH`, and it does not require the old `tools\*.zip` archives.
+
+Maps and People & Pets provisioning uses Settings and the existing verified
+extension installers, including browser download and offline import. For a
+fully offline distribution, build with the staged Maps assets and verified
+recognition models using the Nuitka flags described above. Setup preserves
+those bundled assets. Upgrade/uninstall only manages installed application
+files; it does not remove photo libraries, settings, or managed extensions in
+`%LOCALAPPDATA%\iPhoto`. The old installer-specific download pages, archive
+extraction, and global PATH changes have been retired.
+
+Before release, use an isolated Windows account/library to check:
+
+1. Fresh install, optional shortcut, normal user launch, and silent install
+   (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=setup.log`).
+2. Upgrade an installation with the same AppId; check directory reuse,
+   application version, and preservation of library/settings/extension data.
+3. Photo/video/Live Photo rendering, offline geocoding, translations, and
+   ExifTool/FFmpeg discovery with the target user's tool installation.
+4. Online and offline Maps/People & Pets installation using the
+   [Maps matrix](../requirements/MAP_EXTENSION_INSTALL_VALIDATION.md) and
+   [recognition matrix](../requirements/PEOPLE_PETS_EXTENSION_INSTALL_VALIDATION.md).
+5. Uninstall: application files/shortcuts disappear and user data survives.
+
+Compiler checks and fixture installers do not establish installed GUI acceptance.
+
 ## Troubleshooting
 
 | Symptom | Likely cause | Fix |

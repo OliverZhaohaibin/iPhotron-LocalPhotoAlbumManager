@@ -1,0 +1,65 @@
+"""Exercise the real installer compiler without installing or running its output."""
+
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+WRAPPER = ROOT / "scripts" / "build_windows_installer.ps1"
+
+
+def _powershell():
+    if os.name != "nt" or not (shell := shutil.which("powershell.exe")):
+        pytest.skip("requires Windows PowerShell")
+    return shell
+
+
+def _run_wrapper(tmp_path, *arguments):
+    return subprocess.run(
+        [_powershell(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+         "-File", str(WRAPPER), *map(str, arguments)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+def test_installer_rejects_missing_standalone_before_compilation(tmp_path):
+    result = _run_wrapper(tmp_path, "-BuildDir", tmp_path / "missing build")
+    assert result.returncode != 0
+    assert "Standalone executable missing" in result.stderr
+
+
+def test_installer_compiles_spaced_paths_from_another_working_directory(tmp_path):
+    import tomllib
+
+    compiler = shutil.which("ISCC.exe")
+    if compiler is None:
+        for variable in ("ProgramFiles(x86)", "ProgramFiles"):
+            candidate = Path(os.environ.get(variable, "")) / "Inno Setup 6" / "ISCC.exe"
+            if candidate.is_file():
+                compiler = str(candidate)
+                break
+    if compiler is None:
+        pytest.skip("requires Inno Setup 6.3+")
+    build = tmp_path / "fixture build"
+    standalone = build / "entrypoint.dist"
+    nested = standalone / "iPhoto" / "shaders"
+    nested.mkdir(parents=True)
+    # Inno embeds bytes; it does not execute the application being packaged.
+    (standalone / "entrypoint.exe").write_bytes(b"installer fixture only")
+    (nested / "fixture.qsb").write_bytes(b"nested payload")
+    output = tmp_path / "installer output"
+    result = _run_wrapper(
+        tmp_path, "-BuildDir", build, "-OutputDir", output, "-IsccPath", compiler,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    installer = output / f"iPhotron-{version}-windows-x64-setup.exe"
+    assert installer.stat().st_size > 0
+    assert "fixture.qsb" in result.stdout
+    assert f"Building iPhotron {version}" in result.stdout

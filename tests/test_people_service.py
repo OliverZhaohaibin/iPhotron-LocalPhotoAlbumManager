@@ -3372,6 +3372,96 @@ def test_person_cover_fallback_honors_effective_face_identity(
     assert restored.thumbnail_path == (repository.db_path.parent / "thumbnails/FA2.jpg").resolve()
 
 
+@pytest.mark.parametrize("source", ["auto", "manual", "rescanned-auto"])
+@pytest.mark.parametrize("membership", ["assignment", "redirect"])
+def test_person_cover_fallback_includes_faces_from_other_source_identities(
+    recognition_edit_library, source: str, membership: str
+) -> None:
+    from iPhoto.domain.recognition_edits import RecognitionEditStatus
+
+    root, people, pets, edits, merges = recognition_edit_library
+    repository = people.repository()
+    state = repository.state_repository
+    faces = [
+        replace(
+            face,
+            thumbnail_path=(
+                f"thumbnails/{face.face_id}.jpg"
+                if face.face_id == "FA2" or (source != "manual" and face.face_id == "FB1")
+                else None
+            ),
+        )
+        for face in repository.get_all_faces()
+    ]
+    repository.replace_all(faces, repository.get_all_person_records())
+    original_cover = _write_image(repository.db_path.parent, "thumbnails/FA2.jpg")
+    assert people.set_cluster_cover("A", "FA2")
+    face_id = "FB1"
+    crop_rel = "thumbnails/FB1.jpg"
+    if source == "manual":
+        face_id = "manual-b"
+        crop_rel = "thumbnails/manual-b.jpg"
+        state.upsert_manual_face(
+            _manual_face_record(
+                face_id=face_id,
+                asset_id="pet-photo",
+                asset_rel="pet-photo.jpg",
+                person_id="B",
+                thumbnail_path=crop_rel,
+            )
+        )
+    expected_crop = _write_image(repository.db_path.parent, crop_rel)
+    if membership == "assignment":
+        outcome = edits.reassign_annotation(_edit_request(people, "pet-photo", face_id, "pet:P"))
+        assert outcome.status == RecognitionEditStatus.CHANGED
+    else:
+        assert merges.merge("person:B", "pet:P").merged
+    assert merges.merge("pet:P", "person:A").merged
+    if source == "rescanned-auto":
+        fresh_face_id = "FB1-rescanned"
+        repository.replace_all(
+            [
+                replace(face, face_id=fresh_face_id) if face.face_id == face_id else face
+                for face in repository.get_all_faces()
+            ],
+            repository.get_all_person_records(),
+        )
+        face_id = fresh_face_id
+    saved_assignments = state.get_annotation_identity_assignments([("person", face_id)])
+    saved_redirects = state.get_identity_redirects()
+    saved_cover = state.get_person_cover("A")
+    queries = RecognitionQueryService(root, people_service=people, pet_service=pets)
+    assert queries.load_dashboard().people[0].thumbnail_path == original_cover
+
+    assets = get_global_repository(root)
+    assets.append_rows(
+        [{"id": key, "rel": f"{key}.jpg", "is_deleted": 1} for key in ("photo", "other-a")]
+    )
+    queries.invalidate()
+
+    assert "pet-photo" in people.cluster_asset_ids("A")
+    summary = next(summary for summary in people.list_clusters() if summary.person_id == "A")
+    assert summary.thumbnail_path == expected_crop
+    assert summary.asset_count == len(people.cluster_asset_ids("A"))
+    dashboard_summary = next(row for row in queries.load_dashboard().people if row.person_id == "A")
+    assert dashboard_summary.thumbnail_path == expected_crop
+    restarted = create_people_service(root)
+    try:
+        restarted_summary = next(row for row in restarted.list_clusters() if row.person_id == "A")
+        assert restarted_summary.thumbnail_path == expected_crop
+    finally:
+        restarted.shutdown()
+    assert state.get_annotation_identity_assignments([("person", face_id)]) == saved_assignments
+    assert state.get_identity_redirects() == saved_redirects
+    assert state.get_person_cover("A") == saved_cover
+
+    assets.append_rows(
+        [{"id": key, "rel": f"{key}.jpg", "is_deleted": 0} for key in ("photo", "other-a")]
+    )
+    restored_summary = next(row for row in people.list_clusters() if row.person_id == "A")
+    assert restored_summary.thumbnail_path == original_cover
+
+
 def _replace_cross_kind_assignment_source(people, pets, source):
     """Model the new UUIDs emitted by detection while retaining stable geometry keys."""
     from dataclasses import replace

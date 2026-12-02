@@ -831,59 +831,58 @@ class FaceRepository:
         self, person_ids: Iterable[str]
     ) -> dict[str, list[tuple[str, Path]]]:
         """Read fallback crops in a batch without loading face embeddings."""
-        unique_ids = _unique_person_ids(person_ids)
-        if not unique_ids:
+        effective_rows = self._effective_identity_annotation_rows(
+            IdentityGroupMember("person", person_id) for person_id in _unique_person_ids(person_ids)
+        )
+        person_by_face_id = {
+            annotation_id: person_id
+            for (_kind, person_id), rows in effective_rows.items()
+            for kind, annotation_id in rows
+            if kind == "person"
+        }
+        if not person_by_face_id:
             return {}
-        self.initialize()
-        placeholders = ", ".join("?" for _ in unique_ids)
+        face_ids = tuple(person_by_face_id)
+        rows: list[sqlite3.Row] = []
         with closing(self._connect()) as conn:
-            rows = conn.execute(
-                f"""
-                SELECT faces.face_id, faces.person_id, faces.asset_id, faces.thumbnail_path
-                FROM faces
-                LEFT JOIN persons ON persons.person_id = faces.person_id
-                WHERE faces.person_id IN ({placeholders})
-                    AND COALESCE(faces.thumbnail_path, '') != ''
-                ORDER BY CASE WHEN faces.face_id = persons.key_face_id THEN 0 ELSE 1 END,
-                    faces.confidence DESC, faces.box_w * faces.box_h DESC, faces.face_id ASC
-                """,
-                unique_ids,
-            ).fetchall()
-        crop_rows = [
-            (
+            for start in range(0, len(face_ids), 900):
+                chunk = face_ids[start : start + 900]
+                placeholders = ", ".join("?" for _ in chunk)
+                rows.extend(
+                    conn.execute(
+                        f"""
+                        SELECT faces.face_id, faces.asset_id, faces.thumbnail_path,
+                            CASE WHEN faces.face_id = persons.key_face_id THEN 0 ELSE 1 END
+                                AS cover_priority,
+                            faces.confidence, faces.box_w * faces.box_h AS area
+                        FROM faces
+                        LEFT JOIN persons ON persons.person_id = faces.person_id
+                        WHERE faces.face_id IN ({placeholders})
+                            AND COALESCE(faces.thumbnail_path, '') != ''
+                        """,
+                        chunk,
+                    ).fetchall()
+                )
+        # Rank across the whole batch, so chunk boundaries cannot change covers.
+        rows.sort(
+            key=lambda row: (
+                int(row["cover_priority"]),
+                -float(row["confidence"]),
+                -float(row["area"]),
                 str(row["face_id"]),
-                str(row["person_id"]),
-                str(row["asset_id"]),
-                str(row["thumbnail_path"]),
             )
-            for row in rows
-        ]
-        assignments = {}
-        if self._state_repo is not None:
-            crop_rows.extend(
-                (face.face_id, face.person_id, face.asset_id, face.thumbnail_path)
-                for face in self._state_repo.get_manual_faces_for_persons(unique_ids)
-                if face.thumbnail_path
-            )
-            assignments = self._state_repo.get_annotation_identity_assignments(
-                ("person", face_id) for face_id, _person_id, _asset_id, _path in crop_rows
-            )
-        effective_refs = [
-            assignments.get(("person", face_id), ("person", person_id))
-            for face_id, person_id, _asset_id, _path in crop_rows
-        ]
-        canonical = self._canonical_identity_refs(effective_refs)
+        )
         candidates: dict[str, list[tuple[str, Path]]] = defaultdict(list)
-        for (_face_id, person_id, asset_id, thumbnail_path), identity in zip(
-            crop_rows, effective_refs, strict=True
-        ):
-            # Another face may keep the photo in this identity after this
-            # particular crop has been assigned elsewhere.
-            if canonical[identity][:2] != ("person", person_id):
-                continue
-            candidates[person_id].append(
-                (asset_id, (self._db_path.parent / thumbnail_path).resolve())
+        for row in rows:
+            candidates[person_by_face_id[str(row["face_id"])]].append(
+                (str(row["asset_id"]), (self._db_path.parent / row["thumbnail_path"]).resolve())
             )
+        if self._state_repo is not None:
+            for face in self._state_repo.get_manual_faces_by_ids(face_ids):
+                if face.thumbnail_path:
+                    candidates[person_by_face_id[face.face_id]].append(
+                        (face.asset_id, (self._db_path.parent / face.thumbnail_path).resolve())
+                    )
         return dict(candidates)
 
     def is_person_hidden(self, person_id: str) -> bool:
@@ -2045,7 +2044,25 @@ class FaceRepository:
     def _effective_identity_asset_rows(
         self, members: Iterable[IdentityGroupMember]
     ) -> dict[tuple[str, str], dict[str, str]]:
-        """Aggregate assets by effective identity, honoring assignment before redirect."""
+        result: dict[tuple[str, str], dict[str, str]] = {}
+        for identity, annotation_rows in self._effective_identity_annotation_rows(members).items():
+            assets: dict[str, str] = {}
+            for asset_id, last_seen in annotation_rows.values():
+                previous = assets.get(asset_id)
+                if previous is None or last_seen > previous:
+                    assets[asset_id] = last_seen
+            result[identity] = assets
+        return result
+
+    def _effective_identity_annotation_rows(
+        self, members: Iterable[IdentityGroupMember]
+    ) -> dict[tuple[str, str], dict[tuple[str, str], tuple[str, str]]]:
+        """Map identities to source annotation refs and their asset/timestamp rows.
+
+        Asset queries and cover selection share membership resolution. Keep refs
+        to individual detections: another face on the same asset may belong to a
+        different identity. Durable assignments take precedence over redirects.
+        """
 
         requested = tuple(
             dict.fromkeys(
@@ -2054,7 +2071,9 @@ class FaceRepository:
                 if member.kind in {"person", "pet"} and member.entity_id
             )
         )
-        result = {identity: {} for identity in requested}
+        result: dict[tuple[str, str], dict[tuple[str, str], tuple[str, str]]] = {
+            identity: {} for identity in requested
+        }
         if not requested:
             return result
         self.initialize()
@@ -2073,6 +2092,7 @@ class FaceRepository:
                 raw_to_target[(redirect.source_kind, redirect.source_id)] = target
 
         direct_rows: dict[tuple[str, str], tuple[str, str]] = {}
+        source_identity_by_ref: dict[tuple[str, str], tuple[str, str]] = {}
         person_ids = tuple(identity_id for kind, identity_id in raw_to_target if kind == "person")
         if person_ids:
             with closing(self._connect()) as conn:
@@ -2087,12 +2107,16 @@ class FaceRepository:
                         chunk,
                     ).fetchall():
                         if row["face_id"] and row["person_id"] and row["asset_id"]:
-                            direct_rows[("person", str(row["face_id"]))] = (
+                            ref = ("person", str(row["face_id"]))
+                            direct_rows[ref] = (
                                 str(row["asset_id"]), str(row["detected_at"] or "")
                             )
+                            source_identity_by_ref[ref] = ("person", str(row["person_id"]))
             if self._state_repo is not None:
                 for face in self._state_repo.get_manual_faces_for_persons(person_ids):
-                    direct_rows[("person", face.face_id)] = (face.asset_id, face.created_at)
+                    ref = ("person", face.face_id)
+                    direct_rows[ref] = (face.asset_id, face.created_at)
+                    source_identity_by_ref[ref] = ("person", face.person_id)
 
         pet_ids = tuple(identity_id for kind, identity_id in raw_to_target if kind == "pet")
         pet_db_path = self._db_path.parent.parent / "pets" / "pet_index.db"
@@ -2111,68 +2135,22 @@ class FaceRepository:
                         chunk,
                     ).fetchall():
                         if row["detection_id"] and row["pet_id"] and row["asset_id"]:
-                            direct_rows[("pet", str(row["detection_id"]))] = (
+                            ref = ("pet", str(row["detection_id"]))
+                            direct_rows[ref] = (
                                 str(row["asset_id"]), str(row["detected_at"] or "")
                             )
+                            source_identity_by_ref[ref] = ("pet", str(row["pet_id"]))
 
         assignments = (
             self._state_repo.get_annotation_identity_assignments(direct_rows)
             if self._state_repo is not None else {}
         )
-        source_identity_by_ref: dict[tuple[str, str], tuple[str, str]] = {}
-        if direct_rows:
-            face_ref_ids = {ref[1] for ref in direct_rows if ref[0] == "person"}
-            pet_ref_ids = {ref[1] for ref in direct_rows if ref[0] == "pet"}
-            if face_ref_ids:
-                with closing(self._connect()) as conn:
-                    for start in range(0, len(face_ref_ids), 900):
-                        chunk = tuple(face_ref_ids)[start : start + 900]
-                        placeholders = ", ".join("?" for _ in chunk)
-                        for row in conn.execute(
-                            f"""
-                            SELECT face_id, person_id
-                            FROM faces WHERE face_id IN ({placeholders})
-                            """,
-                            chunk,
-                        ).fetchall():
-                            if row["person_id"]:
-                                source_identity_by_ref[("person", str(row["face_id"]))] = (
-                                    "person", str(row["person_id"])
-                                )
-                if self._state_repo is not None:
-                    for face in self._state_repo.get_manual_faces():
-                        if face.face_id in face_ref_ids:
-                            source_identity_by_ref[("person", face.face_id)] = (
-                                "person", face.person_id
-                            )
-            if pet_ref_ids and pet_db_path.exists():
-                with closing(connect_sqlite(pet_db_path, check_same_thread=False)) as conn:
-                    conn.row_factory = sqlite3.Row
-                    configure_sqlite_connection(conn, pet_db_path, foreign_keys=True, wal=True)
-                    for start in range(0, len(pet_ref_ids), 900):
-                        chunk = tuple(pet_ref_ids)[start : start + 900]
-                        placeholders = ", ".join("?" for _ in chunk)
-                        for row in conn.execute(
-                            f"""
-                            SELECT detection_id, pet_id
-                            FROM pet_detections
-                            WHERE detection_id IN ({placeholders})
-                            """,
-                            chunk,
-                        ).fetchall():
-                            if row["pet_id"]:
-                                source_identity_by_ref[("pet", str(row["detection_id"]))] = (
-                                    "pet", str(row["pet_id"])
-                                )
-
-        for ref, (asset_id, last_seen) in direct_rows.items():
+        for ref, row in direct_rows.items():
             if ref in assignments:
                 continue
             target = raw_to_target.get(source_identity_by_ref.get(ref, ("", "")))
             if target in result:
-                previous = result[target].get(asset_id)
-                if previous is None or last_seen > previous:
-                    result[target][asset_id] = last_seen
+                result[target][ref] = row
 
         targeted = (
             self._state_repo.get_annotation_identity_assignments_for_targets(requested)
@@ -2185,10 +2163,7 @@ class FaceRepository:
             row = direct_rows.get(ref)
             if row is None or target not in result:
                 continue
-            asset_id, last_seen = row
-            previous = result[target].get(asset_id)
-            if previous is None or last_seen > previous:
-                result[target][asset_id] = last_seen
+            result[target][ref] = row
         return result
 
     def _annotation_asset_rows(
@@ -2215,10 +2190,8 @@ class FaceRepository:
                             str(row["asset_id"]), str(row["detected_at"] or "")
                         )
             if self._state_repo is not None:
-                face_id_set = set(face_ids)
-                for face in self._state_repo.get_manual_faces():
-                    if face.face_id in face_id_set:
-                        result[("person", face.face_id)] = (face.asset_id, face.created_at)
+                for face in self._state_repo.get_manual_faces_by_ids(face_ids):
+                    result[("person", face.face_id)] = (face.asset_id, face.created_at)
         detection_ids = tuple(annotation_id for kind, annotation_id in requested if kind == "pet")
         if detection_ids and pet_db_path.exists():
             with closing(connect_sqlite(pet_db_path, check_same_thread=False)) as conn:

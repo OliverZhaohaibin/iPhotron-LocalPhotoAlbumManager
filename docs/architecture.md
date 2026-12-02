@@ -416,8 +416,11 @@ People card and group covers exclude missing or Recently Deleted source assets,
 even when their cached crops remain available. A person uses another active face
 crop from the same identity, or an empty cover when none remains. This read-time
 fallback preserves durable cover choices and identity membership for restore and
-snapshot rebuilds. Completed asset moves invalidate dashboard snapshots and
-refresh existing cards without activating recognition scans.
+snapshot rebuilds. Cover candidates and asset counts share effective annotation
+membership, including durable assignments and cross-kind redirects; a source
+record's original person ID does not restrict its target identity's covers.
+Completed asset moves invalidate dashboard snapshots and refresh existing cards
+without activating recognition scans.
 
 Recognition writes use the session's shared `recognition_mutations` coordinator.
 Its library-wide mutation lease covers admission through apply/finalize; existing

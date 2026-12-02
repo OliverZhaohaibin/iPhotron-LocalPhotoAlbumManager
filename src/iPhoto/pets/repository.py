@@ -16,6 +16,10 @@ from pathlib import Path
 
 import numpy as np
 
+from iPhoto.recognition.restore_snapshot import (
+    RestoreCancelledError, capture_snapshot, capture_metadata, ensure_restore_schema, open_snapshot_read, prepare_projection,
+)
+
 from iPhoto.domain.recognition_edits import IdentityRef
 
 from iPhoto.people.face_repository import FaceRepository
@@ -142,7 +146,15 @@ class _IncrementalPetAssignment:
 
 
 class PetRepository:
-    def __init__(self, db_path: Path, state_db_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        state_db_path: Path | None = None,
+        *,
+        mutation_coordinator=None,
+        prepare_restore: bool = True,
+        is_cancelled=None,
+    ) -> None:
         self._db_path = Path(db_path)
         self._state_repo = PetStateRepository(state_db_path) if state_db_path is not None else None
         self._initialized = False
@@ -152,6 +164,9 @@ class PetRepository:
         self._last_mutation_failure: PetMutationFailure | None = None
         self._same_asset_manual_conflicts = 0
         self._annotation_identity_keys_backfilled = False
+        self._mutation_coordinator = mutation_coordinator
+        self._prepare_restore = prepare_restore
+        self._is_cancelled = is_cancelled
 
     @property
     def db_path(self) -> Path:
@@ -172,6 +187,8 @@ class PetRepository:
     def initialize(self) -> None:
         if self._initialized:
             return
+        if self._is_cancelled is not None and self._is_cancelled():
+            raise RestoreCancelledError("Recognition repository preparation cancelled")
         with self._initialize_lock:
             if self._initialized:
                 return
@@ -181,6 +198,12 @@ class PetRepository:
             if self._state_repo is not None:
                 self._state_repo.initialize()
             self._migrate_pet_keys_v2()
+            if self._state_repo is not None:
+                with closing(self._connect()) as runtime, closing(self._state_repo._connect()) as state:
+                    ensure_restore_schema(runtime, state, ("pet_detections", "pets"))
+                    if self._mutation_coordinator is not None and self._prepare_restore:
+                        prepare_projection(runtime, state, ("pet_detections", "pets"),
+                                           self._mutation_coordinator, kind="pet", is_cancelled=self._is_cancelled)
             self._initialized = True
             self.recover_pending_runtime_state_syncs()
 
@@ -736,6 +759,7 @@ class PetRepository:
                 commit_payload,
                 rebuilt_pets,
                 runtime_detections,
+                runtime_connection=conn,
             )
             self._mark_runtime_state_synced(conn, effective_operation_id)
             if str(effective_operation_id).startswith("internal-"):
@@ -898,10 +922,9 @@ class PetRepository:
         with closing(self._connect()) as conn:
             pet_rows = self._select_pets_by_ids(conn, affected_pet_ids)
             detection_rows = self._select_detections_by_pet_ids(conn, affected_pet_ids)
-        pets = [self._pet_from_row(row) for row in pet_rows]
-        detections = [self._detection_from_row(row) for row in detection_rows]
-        self._sync_runtime_state_payload(payload, pets, detections)
-        with closing(self._connect()) as conn:
+            pets = [self._pet_from_row(row) for row in pet_rows]
+            detections = [self._detection_from_row(row) for row in detection_rows]
+            self._sync_runtime_state_payload(payload, pets, detections, runtime_connection=conn)
             self._mark_runtime_state_synced(conn, operation_id)
             if str(operation_id).startswith("internal-"):
                 self._prune_runtime_commits_in_connection(conn)
@@ -914,6 +937,7 @@ class PetRepository:
         payload: dict[str, object],
         pets: list[PetRecord],
         detections: list[PetDetectionRecord],
+        *, runtime_connection: sqlite3.Connection,
     ) -> None:
         """Apply one committed runtime payload without re-reading its rows."""
 
@@ -933,6 +957,9 @@ class PetRepository:
                 pets,
                 detections,
                 replaced_pet_ids=affected_pet_ids,
+                restore_snapshot_source=runtime_connection,
+                restore_asset_ids=payload.get("changed_asset_ids", ()),
+                restore_completed_assets=payload.get("done_asset_ids", payload.get("changed_asset_ids", ())),
             )
             if operation_kind == "pet_move_detection_new":
                 new_pet_id = str(payload.get("new_pet_id") or "")
@@ -1686,6 +1713,9 @@ class PetRepository:
                 (normalized_key, str(value)),
             )
             conn.commit()
+        if self._state_repo is not None:
+            with closing(self._connect()) as runtime, closing(self._state_repo._connect()) as state:
+                capture_metadata(runtime, state, assets=(), owners=())
 
     def set_scan_metadata_many(self, values: dict[str, object]) -> None:
         """Persist related scan metadata in one SQLite transaction."""
@@ -1706,6 +1736,9 @@ class PetRepository:
                 normalized,
             )
             conn.commit()
+        if self._state_repo is not None:
+            with closing(self._connect()) as runtime, closing(self._state_repo._connect()) as state:
+                capture_metadata(runtime, state, assets=(), owners=())
 
     @staticmethod
     def _set_scan_metadata_in_connection(
@@ -1931,6 +1964,22 @@ class PetRepository:
                 profile.pet_id for profile in self._state_repo.get_identity_profiles()
             ),
         )
+        self.capture_restore_snapshot()
+
+    def capture_restore_snapshot(
+        self, asset_ids: Iterable[str] = (), *, completed_assets=None
+    ) -> None:
+        if self._state_repo is None:
+            return
+        with closing(self._connect()) as runtime, closing(self._state_repo._connect()) as state:
+            values = tuple(asset_ids)
+            capture_snapshot(
+                runtime,
+                state,
+                ("pet_detections", "pets"),
+                completed_assets=values if completed_assets is None else completed_assets,
+                scope_assets=values or None,
+            )
 
     def prune_unreferenced_thumbnails(self, candidates: Iterable[str | Path]) -> int:
         """Delete candidate thumbnails no longer referenced by index or state."""
@@ -1949,6 +1998,11 @@ class PetRepository:
                 (self._db_path.parent / thumbnail_path).resolve()
                 for thumbnail_path in self._state_repo.get_cover_thumbnail_paths()
             )
+            with closing(self._state_repo._connect()) as state:
+                referenced_paths.update(
+                    (self._db_path.parent / str(row[0])).resolve()
+                    for row in state.execute("SELECT thumbnail_path FROM restore_pet_detections WHERE thumbnail_path IS NOT NULL")
+                )
 
         removed = 0
         for stored_path in dict.fromkeys(str(path) for path in candidates if path):
@@ -2316,6 +2370,7 @@ class PetRepository:
                     commit_payload,
                     rebuilt_pets,
                     runtime_detections,
+                    runtime_connection=conn,
                 )
                 self._mark_runtime_state_synced(conn, operation_id)
                 conn.commit()
@@ -2330,7 +2385,7 @@ class PetRepository:
 
     def get_all_detections(self) -> list[PetDetectionRecord]:
         self.initialize()
-        with closing(self._connect()) as conn:
+        with closing(self._read_connect()) as conn:
             rows = conn.execute(
                 """
                 SELECT
@@ -2359,7 +2414,7 @@ class PetRepository:
         if not ids:
             return []
         self.initialize()
-        with closing(self._connect()) as conn:
+        with closing(self._read_connect()) as conn:
             rows = self._select_detections_by_asset_ids(conn, ids)
         rejected = (
             self._state_repo.get_rejected_pet_keys(row["pet_key"] for row in rows)
@@ -2370,7 +2425,7 @@ class PetRepository:
 
     def get_all_pet_records(self) -> list[PetRecord]:
         self.initialize()
-        with closing(self._connect()) as conn:
+        with closing(self._read_connect()) as conn:
             rows = conn.execute(
                 """
                 SELECT
@@ -2385,12 +2440,14 @@ class PetRepository:
             ).fetchall()
         return [self._pet_from_row(row) for row in rows]
 
-    def get_pet_summaries(self, *, include_hidden: bool = False) -> list[PetSummary]:
+    def get_pet_summaries(
+        self, *, include_hidden: bool = False, include_empty_profiles: bool = False
+    ) -> list[PetSummary]:
         self.initialize()
         merge_redirects = (
             self._state_repo.get_merge_redirect_map() if self._state_repo is not None else {}
         )
-        with closing(self._connect()) as conn:
+        with closing(self._read_connect()) as conn:
             rows = conn.execute(
                 """
                 SELECT
@@ -2401,6 +2458,7 @@ class PetRepository:
                     pets.created_at,
                     pets.profile_state,
                     pets.species_label,
+                    pet_detections.asset_id AS cover_asset_id,
                     pet_detections.thumbnail_path
                 FROM pets
                 LEFT JOIN pet_detections
@@ -2469,7 +2527,7 @@ class PetRepository:
             resolved_thumbnail: Path | None = None
             if thumbnail_path:
                 resolved_thumbnail = (self._db_path.parent / str(thumbnail_path)).resolve()
-            name = row["name"] if row["name"] is not None else profile_names.get(pet_id)
+            name = profile_names.get(pet_id, row["name"])
             promotion = promotion_map.get(pet_id)
             evidence_asset_count = (
                 promotion.evidence_asset_count
@@ -2495,8 +2553,33 @@ class PetRepository:
                         if promotion is not None
                         else PROMOTION_LEGACY_VISIBLE
                     ),
+                    cover_asset_id=cover[2] if cover is not None else row["cover_asset_id"],
                 )
             )
+        if self._state_repo is not None and include_empty_profiles:
+            known = {summary.pet_id for summary in summaries}
+            missing = set(profile_names) - known - set(merge_redirects)
+            for pet_id, (name, created_at) in self._state_repo.get_profile_headers(missing).items():
+                cover = covers.get(pet_id)
+                promotion = promotion_map.get(pet_id)
+                summaries.append(
+                    PetSummary(
+                        pet_id=pet_id,
+                        name=name,
+                        key_detection_id="",
+                        detection_count=0,
+                        thumbnail_path=(self._db_path.parent / cover[0]).resolve()
+                        if cover
+                        else None,
+                        created_at=created_at,
+                        is_hidden=bool(hidden_map.get(pet_id, False)),
+                        evidence_asset_count=promotion.evidence_asset_count if promotion else 0,
+                        promotion_state=promotion.promotion_state
+                        if promotion
+                        else PROMOTION_LEGACY_VISIBLE,
+                        cover_asset_id=cover[2] if cover else None,
+                    )
+                )
         if not include_hidden:
             summaries = [summary for summary in summaries if not summary.is_hidden]
         return summaries
@@ -2524,7 +2607,7 @@ class PetRepository:
             )
         runtime_pet_ids = list(dict.fromkeys(runtime_pet_ids))
         rows: list[sqlite3.Row] = []
-        with closing(self._connect()) as conn:
+        with closing(self._read_connect()) as conn:
             for chunk in _chunked(tuple(runtime_pet_ids), 500):
                 placeholders = ", ".join("?" for _ in chunk)
                 rows.extend(
@@ -2566,7 +2649,7 @@ class PetRepository:
             if target_id in result:
                 runtime_to_requested[source_id] = target_id
         runtime_ids = tuple(runtime_to_requested)
-        with closing(self._connect()) as conn:
+        with closing(self._read_connect()) as conn:
             for start in range(0, len(runtime_ids), 900):
                 chunk = runtime_ids[start : start + 900]
                 placeholders = ", ".join("?" for _ in chunk)
@@ -2592,7 +2675,7 @@ class PetRepository:
         if not asset_id:
             return []
         self.initialize()
-        with closing(self._connect()) as conn:
+        with closing(self._read_connect()) as conn:
             rows = conn.execute(
                 """
                 SELECT
@@ -2762,7 +2845,7 @@ class PetRepository:
         if not detection_id:
             return None
         self.initialize()
-        with closing(self._connect()) as conn:
+        with closing(self._read_connect()) as conn:
             row = conn.execute(
                 """
                 SELECT
@@ -2862,7 +2945,7 @@ class PetRepository:
             return None
         redirects = self._state_repo.get_merge_redirect_map()
         canonical = redirects.get(pet_id, pet_id)
-        with closing(self._connect()) as conn:
+        with closing(self._read_connect()) as conn:
             row = conn.execute(
                 "SELECT 1 FROM pets WHERE pet_id = ?",
                 (canonical,),
@@ -3271,6 +3354,13 @@ class PetRepository:
             created_at_by_pet_id=created_at,
         )
         self.replace_all(detections, pets)
+
+    def _read_connect(self) -> sqlite3.Connection:
+        return open_snapshot_read(
+            self._connect(),
+            self._state_repo.db_path if self._state_repo else None,
+            ("pet_detections", "pets"),
+        )
 
     def _connect(self) -> sqlite3.Connection:
         conn = connect_sqlite(self._db_path)

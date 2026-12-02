@@ -96,8 +96,15 @@ class PeopleIndexCoordinator(QObject):
         self._scheduleEmit.connect(self._fire_snapshot, Qt.ConnectionType.QueuedConnection)
         try:
             with self._journal.try_mutation_scope() as acquired:
-                if acquired and self._recover_operations_locked():
-                    self._prune_runtime_commits_locked()
+                if acquired:
+                    head = self._journal.unfinished_head()
+                    if head is not None and str(head.kind).endswith("_restore_projection"):
+                        # The feature's background repository reader owns bulk replay.
+                        return
+                    repository = self._repository(prepare_restore=False)
+                    repository.initialize()
+                    if self._recover_operations_locked():
+                        self._prune_runtime_commits_locked(repository)
         except Exception as exc:  # noqa: BLE001
             self._recovery_error = exc
             LOGGER.error(
@@ -645,14 +652,18 @@ class PeopleIndexCoordinator(QObject):
             self._finish_operation_locked(operation_id, event)
             return True
 
-    def _repository(self) -> FaceRepository:
+    def _repository(self, *, prepare_restore: bool = True) -> FaceRepository:
         faces_root = ensure_work_dir(self._library_root) / "faces"
         return FaceRepository(
             faces_root / "face_index.db",
             faces_root / "face_state.db",
+            mutation_coordinator=self._journal,
+            prepare_restore=prepare_restore,
+            is_cancelled=lambda: self._shutdown_requested,
         )
 
     def begin_shutdown(self) -> None:
+        self._shutdown_requested = True
         with self._journal.execution_lock:
             self._shutdown_requested = True
 

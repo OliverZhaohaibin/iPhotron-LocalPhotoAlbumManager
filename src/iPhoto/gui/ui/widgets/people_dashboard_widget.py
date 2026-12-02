@@ -226,6 +226,7 @@ class PeopleDashboardWidget(QWidget):
         self._index_version = 0
         self._loaded_index_version = -1
         self._pending_index_refresh = False
+        self._pending_immediate_refresh = False
         self._current_library_root: Path | None = None
         self._cards_library_root: Path | None = None
         self._show_hidden_people = False
@@ -376,6 +377,9 @@ class PeopleDashboardWidget(QWidget):
         self._merge_service = merge_service or _UnboundRecognitionMergeService()
         self._pinned_service = pinned_service
         self._query_service = query_service
+        from .people_dashboard_shared import people_cover_cache
+
+        people_cover_cache().set_source_repairer(getattr(query_service, "repair_cover_thumbnail", None))
         self._current_library_root = self._service.library_root()
         configure_people_cover_cache(self._current_library_root)
         if reload:
@@ -468,6 +472,15 @@ class PeopleDashboardWidget(QWidget):
         self._groups_title.setText(tr("PeopleDashboard", "Groups"))
         self._people_title.setText(tr("PeopleDashboard", "People & Pets"))
         self._update_status_labels()
+
+    def request_immediate_index_refresh(self) -> None:
+        self._index_version += 1
+        self._load_generation += 1
+        self._loading = False
+        self._pending_index_refresh = True
+        self._pending_immediate_refresh = True
+        if self.isVisible():
+            self._refresh_timer.start(0)
 
     def schedule_index_refresh(self) -> None:
         self._index_version += 1
@@ -584,6 +597,7 @@ class PeopleDashboardWidget(QWidget):
         self._last_pending_pets = int(pet_pending)
         self._loaded_index_version = index_version
         self._pending_index_refresh = False
+        self._pending_immediate_refresh = False
 
         if self._summaries or self._pet_summaries:
             self._set_populated_message()
@@ -1669,6 +1683,7 @@ class PeopleDashboardWidget(QWidget):
         self._refresh_timer.start()
 
     def _flush_pending_refresh(self) -> None:
+        self._refresh_timer.setInterval(500)
         if not self._pending_index_refresh:
             return
         if not self.isVisible():
@@ -1740,7 +1755,10 @@ class PeopleDashboardWidget(QWidget):
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
         if self._pending_index_refresh or self._loaded_index_version < self._index_version:
-            self._schedule_visible_refresh()
+            if self._pending_immediate_refresh:
+                self._refresh_timer.start(0)
+            else:
+                self._schedule_visible_refresh()
 
     def hideEvent(self, event) -> None:  # noqa: N802
         super().hideEvent(event)

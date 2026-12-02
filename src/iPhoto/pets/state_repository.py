@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from iPhoto.sqlite_utils import configure_sqlite_connection, connect_sqlite
+from iPhoto.recognition.restore_snapshot import capture_snapshot
 from iPhoto.recognition.promotion import (
     PROMOTION_CONFIRMED,
     PROMOTION_LEGACY_VISIBLE,
@@ -452,6 +453,9 @@ class PetStateRepository:
         detections: list[PetDetectionRecord],
         *,
         replaced_pet_ids: Iterable[str] = (),
+        restore_snapshot_source: sqlite3.Connection | None = None,
+        restore_asset_ids: Iterable[str] = (),
+        restore_completed_assets: Iterable[str] = (),
     ) -> None:
         self.initialize()
         timestamp = utc_now_iso()
@@ -663,6 +667,11 @@ class PetStateRepository:
                 "DELETE FROM pet_covers WHERE pet_id = ? AND is_custom = 0",
                 [(pet_id,) for pet_id in stale_automatic_cover_ids],
             )
+            if restore_snapshot_source is not None:
+                capture_snapshot(
+                    restore_snapshot_source, conn, ("pet_detections", "pets"),
+                    scope_assets=tuple(restore_asset_ids), completed_assets=restore_completed_assets,
+                )
             conn.commit()
 
     def ensure_runtime_candidates(
@@ -921,14 +930,14 @@ class PetStateRepository:
 
     def get_summary_state_maps(
         self,
-    ) -> tuple[dict[str, bool], dict[str, tuple[str, str | None]], dict[str, str | None]]:
+    ) -> tuple[dict[str, bool], dict[str, tuple[str, str | None, str | None]], dict[str, str | None]]:
         """Load dashboard state with a fixed query budget independent of pet count."""
 
         self.initialize()
         with closing(self._connect()) as conn:
             hidden_rows = conn.execute("SELECT pet_id FROM hidden_pets").fetchall()
             cover_rows = conn.execute(
-                "SELECT pet_id, thumbnail_path, detection_id FROM pet_covers"
+                "SELECT pet_id, thumbnail_path, detection_id, asset_id FROM pet_covers"
             ).fetchall()
             profile_rows = conn.execute(
                 "SELECT pet_id, name FROM pet_profiles"
@@ -940,6 +949,7 @@ class PetStateRepository:
             str(row["pet_id"]): (
                 str(row["thumbnail_path"]),
                 str(row["detection_id"]) if row["detection_id"] else None,
+                str(row["asset_id"]) if row["asset_id"] else None,
             )
             for row in cover_rows
             if row["pet_id"] and row["thumbnail_path"]
@@ -950,6 +960,22 @@ class PetStateRepository:
             if row["pet_id"]
         }
         return hidden, covers, names
+
+    def get_profile_headers(self, pet_ids: Iterable[str]) -> dict[str, tuple[str | None, str]]:
+        """Read durable identity presentation without decoding profile embeddings."""
+        self.initialize()
+        values = tuple(dict.fromkeys(str(value) for value in pet_ids if value))
+        if not values:
+            return {}
+        result = {}
+        with closing(self._connect()) as conn:
+            for chunk in _chunked(values, 900):
+                for row in conn.execute(
+                    f"SELECT pet_id, name, created_at FROM pet_profiles WHERE pet_id IN ({', '.join('?' for _ in chunk)})",
+                    chunk,
+                ):
+                    result[str(row["pet_id"])] = (row["name"], str(row["created_at"] or ""))
+        return result
 
     def clear_cover_for_detection(self, detection_id: str) -> bool:
         """Remove a cover choice that points at a detection being deleted."""

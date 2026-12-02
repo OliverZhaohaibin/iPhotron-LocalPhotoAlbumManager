@@ -407,11 +407,20 @@ slots already saved for identities outside the view. An identity merge keeps the
 target's saved slot or transfers the source's slot when the target has no saved
 position.
 
-Pinned People and Pets galleries resolve membership through the active library.
-A durable pet identity remains a valid pin target during a runtime snapshot
-rebuild. Zero matches are shown as an empty selection. The open gallery refreshes
-on relevant recognition snapshots even if the dashboard has yet to open.
+Pinned People, Pets and groups resolve membership through the active session.
+Empty media and missing runtime projections never automatically revoke a pin.
+Clicking a pin validates its media on a worker against current index revisions
+and actual files, including all paths sharing a content-derived asset ID. A
+confirmed empty result asks whether to keep or remove the pin, with Keep as the
+default. Keeping it opens an empty selection and asks again on the next empty
+click. Removal is revalidated after confirmation and only unpins the entry.
+Unavailable libraries, incomplete index moves and read errors are unknown, not
+empty; they preserve pins and the last confirmed dashboard. Merge redirects and
+explicit group disbanding retain their existing semantics.
 
+People, Pets and group dashboard cards require at least one active indexed media
+asset; group cards require a common active asset. This presentation filter never
+sets a user's hidden flag or removes identities from naming/assignment choices.
 People card and group covers exclude missing or Recently Deleted source assets,
 even when their cached crops remain available. A person uses another active face
 crop from the same identity, or an empty cover when none remains. This read-time
@@ -425,6 +434,40 @@ for restore and status bookkeeping.
 Completed asset moves invalidate dashboard snapshots and refresh existing cards
 without activating recognition scans. Queued dashboard results and failures from
 older index versions cannot replace cards or consume pending refreshes.
+
+Each context's state database also stores indexed `restore_*` projections of
+its last committed native records, `recognition_restore_assets` completion
+markers (including successful empty detections), and referenced crop geometry.
+Pets retains detector/clustering metadata, embedding generations and unfinished
+consolidation/migration metadata as well. These are native People/Pets facts,
+not shared detection tables. Initial migration reads assets in bounded batches;
+incremental Pet commits only copy affected asset scopes using the existing
+runtime/state connections. Bulk backfill and projection replay run on the feature
+reader rather than GUI binding, yield busy to interactive admission, and check
+library cancellation between batches. Closing a session cancels both contexts
+before waiting for the shared lease; interrupted preparation remains journaled
+for the next session. The shared mutation lease and recovery journal guard
+native projection reconstruction; state synchronization persists restore facts
+before marking the original mutation synced. Rejected detections and current
+assignment/redirect state remain authoritative. Crops referenced by restore
+records or durable covers remain protected by candidate-based cleanup.
+
+Returning unchanged media reuses the saved completion and original identities,
+including after restart or runtime snapshot removal. In-app Restore and external
+reappearance use the same content-ID rule; a filename alone cannot restore an
+identity. Dashboard refresh is requested immediately after committed asset
+availability changes, without the regular 500 ms debounce, recognition models,
+or a whole-library scan. Missing crops initially use placeholders and are rebuilt
+on the cover worker from saved geometry. A restored active pinned gallery also
+refreshes without reopening its entry. Legacy assets lacking saved or native
+recognition evidence retain the existing pending/worker activation policy.
+Restore history is library-scoped and does not expire merely because media is
+deleted, removed from the library or missing from a runtime snapshot.
+Index-update failures retain uncertainty for the affected asset IDs without
+freezing unrelated identities' successful restores. Availability observers are
+library-scoped across repository reopenings. If an original file has returned
+before its index row is committed, advisory native/restore paths yield unknown
+rather than an empty-pin confirmation.
 
 Recognition writes use the session's shared `recognition_mutations` coordinator.
 Its library-wide mutation lease covers admission through apply/finalize; existing
@@ -601,10 +644,10 @@ Each library root owns a `.iPhoto/` workspace.
 | `.iPhoto/cache/thumbs/` | Rebuildable thumbnail cache. |
 | `.iPhoto/cache/detail-surfaces/v3/` | SQLite-indexed, rebuildable neutral RGBA8/sRGB Detail surfaces keyed by source identity, decoder contract, orientation, and LOD; trusted hits validate indexed header/stat metadata without scanning the full payload, and sidecar revision is excluded. |
 | `.iPhoto/faces/face_index.db` | Rebuildable People runtime snapshot. |
-| `.iPhoto/faces/face_state.db` | Durable People names, covers, hidden flags, manual faces, groups and their order, and group asset caches with custom covers. Also stores shared identity card order and cross-kind identity coordination. |
+| `.iPhoto/faces/face_state.db` | Durable People names, covers, hidden flags, manual faces, groups and their order, and group asset caches with custom covers. Also stores shared identity card order, cross-kind identity coordination, and native restore facts/completion/crop geometry. |
 | `.iPhoto/faces/thumbnails/` | Cropped face thumbnails; preserve durable cover and manual-face references when rebuilding or cleaning up. |
 | `.iPhoto/pets/pet_index.db` | Rebuildable Pets detections and clustered pet records. |
-| `.iPhoto/pets/pet_state.db` | Durable Pets profiles, names, covers, hidden flags, rejected keys, and merge redirects. |
+| `.iPhoto/pets/pet_state.db` | Durable Pets profiles, names, covers, hidden flags, rejected keys, merge redirects, native restore facts/completion/crop geometry, and recognition pipeline/migration metadata. |
 | `.iPhoto/pets/thumbnails/` | Cropped pet thumbnails; after a successful commit, prune only displaced candidates unreferenced by runtime detections or durable covers. Never sweep in-flight crops. |
 | `.iPhoto/recognition/operations.db` | Durable recognition mutation journal and event outbox; unfinished recovery and pending dispatch must survive restarts and runtime snapshot rebuilds. |
 | `.iPhoto/recognition/operations.lock` | Writers and recovery handlers hold an operating-system file lock for the duration of a recognition mutation. Process exit releases the lock. |

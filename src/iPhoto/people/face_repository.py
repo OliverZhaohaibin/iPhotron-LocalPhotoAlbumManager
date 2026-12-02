@@ -21,6 +21,10 @@ from iPhoto.recognition.promotion import (
     PROMOTION_LEGACY_VISIBLE,
 )
 from iPhoto.sqlite_utils import configure_sqlite_connection, connect_sqlite
+from iPhoto.recognition.restore_snapshot import (
+    RestoreCancelledError, capture_snapshot, ensure_restore_schema, open_snapshot_read, prepare_projection,
+    has_saved_snapshot, open_context_read,
+)
 
 from .records import (
     AssetFaceAnnotation,
@@ -57,11 +61,22 @@ class FaceMutationResult:
 
 
 class FaceRepository:
-    def __init__(self, db_path: Path, state_db_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        state_db_path: Path | None = None,
+        *,
+        mutation_coordinator=None,
+        prepare_restore: bool = True,
+        is_cancelled=None,
+    ) -> None:
         self._db_path = Path(db_path)
         self._state_repo = FaceStateRepository(state_db_path) if state_db_path is not None else None
         self._initialized = False
         self._initialize_lock = threading.Lock()
+        self._mutation_coordinator = mutation_coordinator
+        self._prepare_restore = prepare_restore
+        self._is_cancelled = is_cancelled
 
     @property
     def db_path(self) -> Path:
@@ -74,6 +89,8 @@ class FaceRepository:
     def initialize(self) -> None:
         if self._initialized:
             return
+        if self._is_cancelled is not None and self._is_cancelled():
+            raise RestoreCancelledError("Recognition repository preparation cancelled")
         with self._initialize_lock:
             if self._initialized:
                 return
@@ -82,6 +99,11 @@ class FaceRepository:
                 self._create_schema(conn)
             if self._state_repo is not None:
                 self._state_repo.initialize()
+                with closing(self._connect()) as runtime, closing(self._state_repo._connect()) as state:
+                    ensure_restore_schema(runtime, state, ("faces", "persons"))
+                    if self._mutation_coordinator is not None and self._prepare_restore:
+                        prepare_projection(runtime, state, ("faces", "persons"),
+                                           self._mutation_coordinator, kind="people", is_cancelled=self._is_cancelled)
             self._initialized = True
 
     def replace_all(
@@ -175,6 +197,7 @@ class FaceRepository:
             if operation_id is not None:
                 self.complete_runtime_state_sync(operation_id)
             else:
+                self.capture_restore_snapshot()
                 self.sync_runtime_state()
 
     def sync_runtime_state(self) -> None:
@@ -182,6 +205,19 @@ class FaceRepository:
             return
         self._sync_person_cover_defaults()
         self.refresh_all_group_assets()
+
+    def capture_restore_snapshot(self, asset_ids: Iterable[str] = ()) -> None:
+        if self._state_repo is None:
+            return
+        with closing(self._connect()) as runtime, closing(self._state_repo._connect()) as state:
+            values = tuple(asset_ids)
+            capture_snapshot(
+                runtime,
+                state,
+                ("faces", "persons"),
+                completed_assets=values,
+                scope_assets=values or None,
+            )
 
     def record_runtime_commit(
         self,
@@ -307,6 +343,8 @@ class FaceRepository:
         if payload is None or bool(payload.get("state_synced")):
             return payload
         operation_kind = str(payload.get("operation_kind") or "")
+        if operation_kind == "people_scan_commit":
+            self.capture_restore_snapshot(payload.get("changed_asset_ids", ()))
         if self._state_repo is not None:
             if operation_kind in {"people_move_face", "people_move_face_new"}:
                 self._state_repo.clear_annotation_identity_assignment(
@@ -455,6 +493,7 @@ class FaceRepository:
         ):
             # Legacy delete commits never recorded whether a cross-kind target existed.
             self.refresh_all_group_assets()
+        self.capture_restore_snapshot(payload.get("changed_asset_ids", ()))
         persisted_payload = {
             key: value for key, value in payload.items() if key != "state_synced"
         }
@@ -525,7 +564,7 @@ class FaceRepository:
 
     def get_all_faces(self) -> list[FaceRecord]:
         self.initialize()
-        with closing(self._connect()) as conn:
+        with closing(self._read_connect()) as conn:
             rows = conn.execute("""
                 SELECT
                     face_id, face_key, asset_id, asset_rel, box_x, box_y, box_w, box_h,
@@ -547,7 +586,7 @@ class FaceRepository:
 
     def get_faces_by_asset_id(self, asset_id: str) -> list[FaceRecord]:
         self.initialize()
-        with closing(self._connect()) as conn:
+        with closing(self._read_connect()) as conn:
             rows = conn.execute(
                 """
                 SELECT
@@ -573,7 +612,7 @@ class FaceRepository:
 
     def get_all_person_records(self) -> list[PersonRecord]:
         self.initialize()
-        with closing(self._connect()) as conn:
+        with closing(self._read_connect()) as conn:
             rows = conn.execute(
                 """
                 SELECT
@@ -619,7 +658,7 @@ class FaceRepository:
             return {}
         self.initialize()
         result: dict[str, str | None] = {}
-        with closing(self._connect()) as conn:
+        with closing(self._read_connect()) as conn:
             for start in range(0, len(unique_ids), 500):
                 chunk = unique_ids[start : start + 500]
                 placeholders = ", ".join("?" for _ in chunk)
@@ -707,7 +746,7 @@ class FaceRepository:
 
     def get_person_summaries(self, *, include_hidden: bool = False) -> list[PersonSummary]:
         self.initialize()
-        with closing(self._connect()) as conn:
+        with closing(self._read_connect()) as conn:
             rows = conn.execute("""
                 SELECT
                     persons.person_id,
@@ -746,7 +785,7 @@ class FaceRepository:
             for face in self._state_repo.get_manual_faces():
                 manual_faces_by_person_id[face.person_id].append(face)
             profile_map = {profile.person_id: profile for profile in self._state_repo.get_profiles()}
-        person_ids = set(auto_rows_by_person_id) | set(manual_faces_by_person_id)
+        person_ids = set(auto_rows_by_person_id) | set(manual_faces_by_person_id) | set(profile_map)
         covers = {}
         if self._state_repo is not None and person_ids:
             covers = self._state_repo.get_person_covers(person_ids)
@@ -760,15 +799,15 @@ class FaceRepository:
             profile = profile_map.get(person_id)
             auto_count = int(row["face_count"]) if row is not None else 0
             face_count = auto_count + len(manual_faces)
-            if face_count <= 0:
+            if face_count <= 0 and profile is None:
                 continue
             key_face_id = (
                 str(row["key_face_id"])
                 if row is not None and row["key_face_id"]
-                else manual_faces[0].face_id
+                else (manual_faces[0].face_id if manual_faces else "")
             )
             name = row["name"] if row is not None else None
-            if name is None and profile is not None:
+            if profile is not None:
                 name = profile.name
             created_at = row["created_at"] if row is not None else None
             if created_at is None and profile is not None:
@@ -828,11 +867,11 @@ class FaceRepository:
         return summaries
 
     def get_person_cover_candidates(
-        self, person_ids: Iterable[str]
+        self, person_ids: Iterable[str], *, identity_kind: str = "person"
     ) -> dict[str, list[tuple[str, Path]]]:
         """Read fallback crops in a batch without loading face embeddings."""
         effective_rows = self._effective_identity_annotation_rows(
-            IdentityGroupMember("person", person_id) for person_id in _unique_person_ids(person_ids)
+            IdentityGroupMember(identity_kind, person_id) for person_id in _unique_person_ids(person_ids)
         )
         person_by_face_id = {
             annotation_id: person_id
@@ -840,11 +879,9 @@ class FaceRepository:
             for kind, annotation_id in rows
             if kind == "person"
         }
-        if not person_by_face_id:
-            return {}
         face_ids = tuple(person_by_face_id)
         rows: list[sqlite3.Row] = []
-        with closing(self._connect()) as conn:
+        with closing(self._read_connect()) as conn:
             for start in range(0, len(face_ids), 900):
                 chunk = face_ids[start : start + 900]
                 placeholders = ", ".join("?" for _ in chunk)
@@ -882,6 +919,29 @@ class FaceRepository:
                 if face.thumbnail_path:
                     candidates[person_by_face_id[face.face_id]].append(
                         (face.asset_id, (self._db_path.parent / face.thumbnail_path).resolve())
+                    )
+        person_by_detection_id = {
+            annotation_id: person_id
+            for (_kind, person_id), rows in effective_rows.items()
+            for kind, annotation_id in rows if kind == "pet"
+        }
+        pet_db = self._db_path.parent.parent / "pets" / "pet_index.db"
+        pet_state = pet_db.with_name("pet_state.db")
+        if person_by_detection_id and (pet_db.exists() or has_saved_snapshot(pet_state, "pet_detections")):
+            with closing(open_context_read(pet_db, pet_state, ("pet_detections", "pets"))) as conn:
+                detection_ids = tuple(person_by_detection_id)
+                pet_rows = []
+                for start in range(0, len(detection_ids), 900):
+                    chunk = detection_ids[start:start + 900]
+                    pet_rows.extend(conn.execute(
+                        f"SELECT detection_id, asset_id, thumbnail_path, confidence, box_w * box_h AS area "
+                        f"FROM pet_detections WHERE detection_id IN ({', '.join('?' for _ in chunk)}) "
+                        "AND COALESCE(thumbnail_path, '') != ''", chunk,
+                    ).fetchall())
+                pet_rows.sort(key=lambda row: (-float(row["confidence"]), -int(row["area"]), str(row["detection_id"])))
+                for row in pet_rows:
+                    candidates[person_by_detection_id[str(row["detection_id"])]].append(
+                        (str(row["asset_id"]), (pet_db.parent / row["thumbnail_path"]).resolve())
                     )
         return dict(candidates)
 
@@ -936,7 +996,7 @@ class FaceRepository:
         # Use a set to deduplicate person IDs across chunks before sorting.
         chunk_size = 900
         person_ids: set[str] = set()
-        with closing(self._connect()) as conn:
+        with closing(self._read_connect()) as conn:
             for start in range(0, len(ids), chunk_size):
                 chunk = ids[start : start + chunk_size]
                 placeholders = ", ".join(["?"] * len(chunk))
@@ -957,7 +1017,7 @@ class FaceRepository:
         if not asset_id:
             return []
         self.initialize()
-        with closing(self._connect()) as conn:
+        with closing(self._read_connect()) as conn:
             rows = conn.execute(
                 """
                 SELECT
@@ -1069,7 +1129,7 @@ class FaceRepository:
             ]
             if missing_name_ids:
                 placeholders = ", ".join(["?"] * len(set(missing_name_ids)))
-                with closing(self._connect()) as conn:
+                with closing(self._read_connect()) as conn:
                     name_rows = conn.execute(
                         f"""
                         SELECT person_id, name
@@ -1599,7 +1659,7 @@ class FaceRepository:
         if not face_id:
             return False
         self.initialize()
-        with closing(self._connect()) as conn:
+        with closing(self._read_connect()) as conn:
             row = conn.execute(
                 "SELECT 1 FROM faces WHERE face_id = ?",
                 (face_id,),
@@ -1925,7 +1985,7 @@ class FaceRepository:
         self.initialize()
         hits_by_asset_id: dict[str, dict[str, tuple[str, int]]] = defaultdict(dict)
         placeholders = ", ".join(["?"] * len(members))
-        with closing(self._connect()) as conn:
+        with closing(self._read_connect()) as conn:
             rows = conn.execute(
                 f"""
                 SELECT
@@ -2001,7 +2061,7 @@ class FaceRepository:
             return {}
         self.initialize()
         assets: dict[str, str] = {}
-        with closing(self._connect()) as conn:
+        with closing(self._read_connect()) as conn:
             rows = conn.execute(
                 """
                 SELECT asset_id, MAX(detected_at) AS last_detected_at
@@ -2095,7 +2155,7 @@ class FaceRepository:
         source_identity_by_ref: dict[tuple[str, str], tuple[str, str]] = {}
         person_ids = tuple(identity_id for kind, identity_id in raw_to_target if kind == "person")
         if person_ids:
-            with closing(self._connect()) as conn:
+            with closing(self._read_connect()) as conn:
                 for start in range(0, len(person_ids), 900):
                     chunk = person_ids[start : start + 900]
                     placeholders = ", ".join("?" for _ in chunk)
@@ -2120,8 +2180,8 @@ class FaceRepository:
 
         pet_ids = tuple(identity_id for kind, identity_id in raw_to_target if kind == "pet")
         pet_db_path = self._db_path.parent.parent / "pets" / "pet_index.db"
-        if pet_ids and pet_db_path.exists():
-            with closing(connect_sqlite(pet_db_path, check_same_thread=False)) as conn:
+        if pet_ids and (pet_db_path.exists() or has_saved_snapshot(pet_db_path.with_name("pet_state.db"), "pet_detections")):
+            with closing(open_context_read(pet_db_path, pet_db_path.with_name("pet_state.db"), ("pet_detections", "pets"))) as conn:
                 conn.row_factory = sqlite3.Row
                 configure_sqlite_connection(conn, pet_db_path, foreign_keys=True, wal=True)
                 for start in range(0, len(pet_ids), 900):
@@ -2175,7 +2235,7 @@ class FaceRepository:
         result: dict[tuple[str, str], tuple[str, str]] = {}
         face_ids = tuple(annotation_id for kind, annotation_id in requested if kind == "person")
         if face_ids:
-            with closing(self._connect()) as conn:
+            with closing(self._read_connect()) as conn:
                 for start in range(0, len(face_ids), 900):
                     chunk = face_ids[start : start + 900]
                     placeholders = ", ".join("?" for _ in chunk)
@@ -2193,8 +2253,8 @@ class FaceRepository:
                 for face in self._state_repo.get_manual_faces_by_ids(face_ids):
                     result[("person", face.face_id)] = (face.asset_id, face.created_at)
         detection_ids = tuple(annotation_id for kind, annotation_id in requested if kind == "pet")
-        if detection_ids and pet_db_path.exists():
-            with closing(connect_sqlite(pet_db_path, check_same_thread=False)) as conn:
+        if detection_ids and (pet_db_path.exists() or has_saved_snapshot(pet_db_path.with_name("pet_state.db"), "pet_detections")):
+            with closing(open_context_read(pet_db_path, pet_db_path.with_name("pet_state.db"), ("pet_detections", "pets"))) as conn:
                 conn.row_factory = sqlite3.Row
                 configure_sqlite_connection(conn, pet_db_path, foreign_keys=True, wal=True)
                 for start in range(0, len(detection_ids), 900):
@@ -2216,9 +2276,9 @@ class FaceRepository:
         if not pet_id:
             return {}
         pet_db_path = self._db_path.parent.parent / "pets" / "pet_index.db"
-        if not pet_db_path.exists():
+        if not (pet_db_path.exists() or has_saved_snapshot(pet_db_path.with_name("pet_state.db"), "pet_detections")):
             return {}
-        with closing(connect_sqlite(pet_db_path, check_same_thread=False)) as conn:
+        with closing(open_context_read(pet_db_path, pet_db_path.with_name("pet_state.db"), ("pet_detections", "pets"))) as conn:
             conn.row_factory = sqlite3.Row
             configure_sqlite_connection(conn, pet_db_path, foreign_keys=True, wal=True)
             rows = conn.execute(
@@ -2244,9 +2304,9 @@ class FaceRepository:
         ids = tuple(dict.fromkeys(str(value) for value in pet_ids if value))
         result = {pet_id: {} for pet_id in ids}
         pet_db_path = self._db_path.parent.parent / "pets" / "pet_index.db"
-        if not ids or not pet_db_path.exists():
+        if not ids or not (pet_db_path.exists() or has_saved_snapshot(pet_db_path.with_name("pet_state.db"), "pet_detections")):
             return result
-        with closing(connect_sqlite(pet_db_path, check_same_thread=False)) as conn:
+        with closing(open_context_read(pet_db_path, pet_db_path.with_name("pet_state.db"), ("pet_detections", "pets"))) as conn:
             conn.row_factory = sqlite3.Row
             configure_sqlite_connection(conn, pet_db_path, foreign_keys=True, wal=True)
             for start in range(0, len(ids), 900):
@@ -2364,7 +2424,7 @@ class FaceRepository:
         if self._state_repo is None:
             return
         self.initialize()
-        with closing(self._connect()) as conn:
+        with closing(self._read_connect()) as conn:
             rows = conn.execute("""
                 SELECT
                     persons.person_id,
@@ -2618,6 +2678,13 @@ class FaceRepository:
                 (person_id,),
             ).fetchone()
         return row is not None
+
+    def _read_connect(self) -> sqlite3.Connection:
+        return open_snapshot_read(
+            self._connect(),
+            self._state_repo.db_path if self._state_repo else None,
+            ("faces", "persons"),
+        )
 
     def _connect(self) -> sqlite3.Connection:
         conn = connect_sqlite(self._db_path, check_same_thread=False)

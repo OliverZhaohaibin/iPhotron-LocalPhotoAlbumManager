@@ -21,8 +21,9 @@ import threading
 import time
 import unicodedata
 import uuid
+import weakref
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
@@ -53,6 +54,17 @@ from .scan_merge import conflicting_thumbnail_revisions
 from .scan_merge import merge_scan_rows as merge_scan_rows_payload
 
 logger = get_logger()
+
+
+class _AssetAvailabilityState:
+    def __init__(self) -> None:
+        self.listeners = set()
+        self.uncertain = False
+        self.uncertain_ids = set()
+
+
+_ASSET_AVAILABILITY_LOCK = threading.RLock()
+_ASSET_AVAILABILITY_STATES = weakref.WeakValueDictionary()
 
 # SQLite supports at most SQLITE_MAX_VARIABLE_NUMBER bound parameters per query
 # (compile-time default 999, raised to 32766 in SQLite ≥3.32).  Use a
@@ -216,6 +228,15 @@ class AssetRepository:
         self._conn: Optional[sqlite3.Connection] = None
         self._collection_cache = _CollectionCache(0)
         self._collection_cache_lock = threading.Lock()
+        with _ASSET_AVAILABILITY_LOCK:
+            key = Path(library_root).resolve()
+            state = _ASSET_AVAILABILITY_STATES.get(key)
+            if state is None:
+                state = _AssetAvailabilityState()
+                _ASSET_AVAILABILITY_STATES[key] = state
+            self._asset_availability_state = state
+            self._asset_change_listeners = state.listeners
+        self._asset_change_local = threading.local()
         if initialize:
             self._init_db()
 
@@ -238,6 +259,7 @@ class AssetRepository:
             for warning in warnings:
                 logger.warning("Library index preparation for %s reported %s", self.path, warning)
 
+    @contextmanager
     def transaction(self, *, begin_mode: str | None = None):
         """Context manager for batching multiple operations.
         
@@ -246,7 +268,95 @@ class AssetRepository:
             ...     repo.upsert_row("a.jpg", {...})
             ...     repo.upsert_row("b.jpg", {...})
         """
-        return self._db_manager.transaction(begin_mode=begin_mode)
+        outermost = self._db_manager._conn is None
+        before = after = None
+        with self._db_manager.transaction(begin_mode=begin_mode) as conn:
+            if outermost and self._asset_change_listeners:
+                before = conn.execute("SELECT order_revision FROM collection_versions").fetchone()[0]
+            yield conn
+            if before is not None:
+                after = conn.execute("SELECT order_revision FROM collection_versions").fetchone()[0]
+        if before is not None and after != before:
+            if getattr(self._asset_change_local, "deferred", 0):
+                self._asset_change_local.pending = True
+            else:
+                self._publish_asset_changes()
+
+    def subscribe_asset_changes(self, callback) -> None:
+        with _ASSET_AVAILABILITY_LOCK:
+            self._asset_change_listeners.add(callback)
+
+    def unsubscribe_asset_changes(self, callback) -> None:
+        with _ASSET_AVAILABILITY_LOCK:
+            self._asset_change_listeners.discard(callback)
+
+    def _publish_asset_changes(self) -> None:
+        with _ASSET_AVAILABILITY_LOCK:
+            callbacks = tuple(self._asset_change_listeners)
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception:
+                logger.exception("Asset availability listener failed after commit")
+
+    @property
+    def asset_availability_uncertain(self) -> bool:
+        return self._asset_availability_state.uncertain
+
+    @asset_availability_uncertain.setter
+    def asset_availability_uncertain(self, value: bool) -> None:
+        self._asset_availability_state.uncertain = bool(value)
+
+    def get_uncertain_asset_ids(self, asset_ids: Iterable[str]) -> set[str]:
+        values = set(asset_ids)
+        with _ASSET_AVAILABILITY_LOCK:
+            return (
+                values
+                if self.asset_availability_uncertain
+                else values.intersection(self._asset_availability_state.uncertain_ids)
+            )
+
+    def mark_asset_availability_uncertain(self, asset_ids=None) -> None:
+        with _ASSET_AVAILABILITY_LOCK:
+            if asset_ids:
+                self._asset_availability_state.uncertain_ids.update(asset_ids)
+            else:
+                self.asset_availability_uncertain = True
+        if getattr(self._asset_change_local, "deferred", 0):
+            self._asset_change_local.pending = True
+        else:
+            self._publish_asset_changes()
+
+    def confirm_asset_availability(self, asset_ids=None) -> None:
+        with _ASSET_AVAILABILITY_LOCK:
+            before = (
+                self.asset_availability_uncertain,
+                frozenset(self._asset_availability_state.uncertain_ids),
+            )
+            if asset_ids is None:
+                self.asset_availability_uncertain = False
+                self._asset_availability_state.uncertain_ids.clear()
+            else:
+                self._asset_availability_state.uncertain_ids.difference_update(asset_ids)
+            changed = before != (
+                self.asset_availability_uncertain,
+                frozenset(self._asset_availability_state.uncertain_ids),
+            )
+        if changed:
+            self._publish_asset_changes()
+
+    @contextmanager
+    def defer_asset_notifications(self):
+        self._asset_change_local.deferred = getattr(self._asset_change_local, "deferred", 0) + 1
+        try:
+            yield
+        finally:
+            self._asset_change_local.deferred -= 1
+            if not self._asset_change_local.deferred and getattr(
+                self._asset_change_local, "pending", False
+            ):
+                self._asset_change_local.pending = False
+                self._publish_asset_changes()
 
     def close(self) -> None:
         """Close any active database connections.
@@ -276,6 +386,7 @@ class AssetRepository:
         stamped_rows = self._stamp_rows(rows)
         with self.transaction() as conn:
             self._insert_rows(conn, stamped_rows)
+        self.confirm_asset_availability({str(row["id"]) for row in stamped_rows if row.get("id")})
 
     def merge_scan_rows(self, rows: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Merge scanned rows while preserving persisted library-managed state.
@@ -336,6 +447,7 @@ class AssetRepository:
                 current_revisions[rel] = self._current_thumbnail_revision(rel)
                 validated_versions[rel] = version
 
+        self.confirm_asset_availability({str(row["id"]) for row in merged_rows if row.get("id")})
         return merged_rows
 
     @staticmethod
@@ -593,16 +705,14 @@ class AssetRepository:
 
         try:
             conn.row_factory = sqlite3.Row
-            placeholders = ", ".join(["?"] * len(rels_list))
-            query = f"SELECT * FROM assets WHERE rel IN ({placeholders})"
-            cursor = conn.cursor()
-            cursor.execute(query, rels_list)
             result: Dict[str, Dict[str, Any]] = {}
-            for row in cursor:
-                d = self._db_row_to_dict(row)
-                rel_value = d.get("rel")
-                if rel_value is not None:
-                    result[str(rel_value)] = d
+            for start in range(0, len(rels_list), _SQLITE_PARAM_CHUNK_SIZE):
+                chunk = rels_list[start:start + _SQLITE_PARAM_CHUNK_SIZE]
+                placeholders = ", ".join("?" for _ in chunk)
+                for row in conn.execute(f"SELECT * FROM assets WHERE rel IN ({placeholders})", chunk):
+                    value = self._db_row_to_dict(row)
+                    if value.get("rel") is not None:
+                        result[str(value["rel"])] = value
             return result
         finally:
             if should_close:
@@ -642,7 +752,7 @@ class AssetRepository:
     def get_rows_by_ids(self, asset_ids: Iterable[str]) -> Dict[str, Dict[str, Any]]:
         """Return one row per asset ID, preferring an active copy over trash."""
 
-        ids_list = [str(asset_id) for asset_id in asset_ids if asset_id]
+        ids_list = tuple(dict.fromkeys(str(asset_id) for asset_id in asset_ids if asset_id))
         if not ids_list:
             return {}
 
@@ -651,24 +761,57 @@ class AssetRepository:
 
         try:
             conn.row_factory = sqlite3.Row
-            placeholders = ", ".join(["?"] * len(ids_list))
-            query = f"SELECT * FROM assets WHERE id IN ({placeholders})"
-            cursor = conn.cursor()
-            cursor.execute(query, ids_list)
             rows: Dict[str, Dict[str, Any]] = {}
-            for row in cursor:
-                data = self._db_row_to_dict(row)
-                asset_id = data.get("id")
-                if not isinstance(asset_id, str) or not asset_id:
-                    continue
-                existing = rows.get(asset_id)
-                # Identical files share an ID but retain independent trash state.
-                if existing is None or (existing.get("is_deleted") and not data.get("is_deleted")):
-                    rows[asset_id] = data
+            for start in range(0, len(ids_list), _SQLITE_PARAM_CHUNK_SIZE):
+                chunk = ids_list[start:start + _SQLITE_PARAM_CHUNK_SIZE]
+                placeholders = ", ".join("?" for _ in chunk)
+                for row in conn.execute(f"SELECT * FROM assets WHERE id IN ({placeholders})", chunk):
+                    data = self._db_row_to_dict(row)
+                    asset_id = data.get("id")
+                    if not isinstance(asset_id, str) or not asset_id:
+                        continue
+                    existing = rows.get(asset_id)
+                    # Identical files share an ID but retain independent trash state.
+                    if existing is None or (existing.get("is_deleted") and not data.get("is_deleted")):
+                        rows[asset_id] = data
             return rows
         finally:
             if should_close:
                 conn.close()
+
+    def get_active_asset_ids(self, asset_ids: Iterable[str]) -> set[str]:
+        """Validate membership without loading thumbnail/EXIF payloads."""
+        ids = tuple(dict.fromkeys(str(value) for value in asset_ids if value))
+        result = set()
+        with closing(self._db_manager._create_connection()) as conn:
+            for start in range(0, len(ids), _SQLITE_PARAM_CHUNK_SIZE):
+                chunk = ids[start : start + _SQLITE_PARAM_CHUNK_SIZE]
+                result.update(
+                    str(row[0])
+                    for row in conn.execute(
+                        f"SELECT DISTINCT id FROM assets WHERE COALESCE(is_deleted, 0) = 0 AND id IN ({', '.join('?' for _ in chunk)})",
+                        chunk,
+                    )
+                )
+        return result
+
+    def get_all_rows_by_ids(self, asset_ids: Iterable[str]) -> list[dict[str, Any]]:
+        """Keep every path for targeted presence checks of duplicate content."""
+        ids = tuple(dict.fromkeys(str(value) for value in asset_ids if value))
+        rows = []
+        with closing(self._db_manager._create_connection()) as conn:
+            conn.row_factory = sqlite3.Row
+            for start in range(0, len(ids), _SQLITE_PARAM_CHUNK_SIZE):
+                chunk = ids[start : start + _SQLITE_PARAM_CHUNK_SIZE]
+                placeholders = ", ".join("?" for _ in chunk)
+                rows.extend(
+                    dict(row)
+                    for row in conn.execute(
+                        f"SELECT id, rel, is_deleted, live_role, source_mtime_ns, bytes FROM assets WHERE id IN ({placeholders})",
+                        chunk,
+                    )
+                )
+        return rows
 
     def read_rows_by_face_status(
         self,

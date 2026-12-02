@@ -861,6 +861,7 @@ class DesktopCoordinatorRuntime(QObject):
             recognition_merge_getter=self._recognition_merge_service,
             recognition_edit_getter=self._recognition_edit_service,
             recognition_activation_callback=self._recognition_extension.check_people_upgrade,
+            asset_availability_callback=self._navigation.refresh_active_identity,
             cluster_callback=self._on_people_cluster_activated,
             group_callback=self._on_people_group_activated,
             pet_callback=self._on_pet_activated,
@@ -1277,6 +1278,7 @@ class DesktopCoordinatorRuntime(QObject):
         self._navigation.open_location_asset(rel)
 
     def _on_people_cluster_activated(self, person_id: str) -> None:
+        self._navigation.cancel_pending_identity_navigation()
         query = self._window.ui.people_page.build_cluster_query(person_id)
         if not query.asset_ids:
             return
@@ -1288,6 +1290,7 @@ class DesktopCoordinatorRuntime(QObject):
         self._view_router.show_gallery()
 
     def _on_people_group_activated(self, group_id: str) -> None:
+        self._navigation.cancel_pending_identity_navigation()
         query = self._window.ui.people_page.build_group_query(group_id)
         if not query.asset_ids:
             return
@@ -1299,6 +1302,7 @@ class DesktopCoordinatorRuntime(QObject):
         self._view_router.show_gallery()
 
     def _on_pet_activated(self, pet_id: str) -> None:
+        self._navigation.cancel_pending_identity_navigation()
         query = self._window.ui.people_page.build_pet_query(pet_id)
         if not query.asset_ids:
             return

@@ -294,6 +294,7 @@ class LibraryScanService:
                     is_cancelled=scan_cancelled,
                     row_transform=self._library_relative_transform(scan_root),
                     scan_batch_callback=scan_batch_callback,
+                    prepare_persisted_rows=self._restore_recognition_statuses,
                     batch_failed_callback=batch_failed_callback,
                     chunk_size=chunk_size,
                     visible_publish_size=visible_publish_size,
@@ -401,6 +402,7 @@ class LibraryScanService:
                 raise AlbumNotFoundError(f"Album directory is unavailable: {scan_root}")
             materialized_rows = [dict(row) for row in rows]
             repository = self._repository()
+            materialized_rows = self._restore_recognition_statuses(materialized_rows)
             update_index_snapshot(
                 scan_root,
                 materialized_rows,
@@ -452,7 +454,7 @@ class LibraryScanService:
         try:
             if root_only:
                 # A partial snapshot cannot replace the library index or links.
-                self._repository().merge_scan_rows(materialized_rows)
+                self._repository().merge_scan_rows(self._restore_recognition_statuses(materialized_rows))
             else:
                 self.finalize_scan(scan_root, materialized_rows, pair_live=False)
             lifecycle_service.reconcile_missing_scan_rows(
@@ -474,6 +476,10 @@ class LibraryScanService:
             raise
 
         self._mark_scan_job_finalized(scan_root, current_scan_job_id, scope=scan_scope)
+        if not root_only and scan_root.resolve() == self.library_root.resolve():
+            confirm = getattr(self._repository(), "confirm_asset_availability", None)
+            if callable(confirm):
+                confirm()
         return materialized_rows
 
     def reconcile_missing_album_scope(
@@ -705,8 +711,16 @@ class LibraryScanService:
         transform = self._library_relative_transform(scan_root)
         transformed = [transform(row) for row in rows]
         if transformed:
+            transformed = self._restore_recognition_statuses(transformed)
             self._repository().merge_scan_rows(transformed)
+            for row in transformed:
+                row.pop("_recognition_restore", None)
         return transformed
+
+    def _restore_recognition_statuses(self, rows):
+        from .library_recognition_restore import restore_saved_statuses
+
+        return restore_saved_statuses(self.library_root, rows, self._repository())
 
     def pair_album(self, root: Path, *, root_only: bool = False) -> list[LiveGroup]:
         """Rebuild Live Photo roles and derived links for *root*."""

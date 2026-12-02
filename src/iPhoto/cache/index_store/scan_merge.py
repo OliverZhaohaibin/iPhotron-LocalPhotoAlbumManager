@@ -1,6 +1,7 @@
 """Helpers for merging scan rows with persisted library state."""
 
 from __future__ import annotations
+from iPhoto.domain.recognition_availability import RecognitionRestoreStatus
 
 import json
 from collections.abc import Iterable, Mapping
@@ -64,6 +65,7 @@ def merge_scan_row(
     """Merge one scanned row with an existing persisted row."""
 
     merged = dict(scanned_row)
+    restored = merged.pop("_recognition_restore", None)
     identity_unchanged = existing_row is not None and _asset_identity_unchanged(existing_row, merged)
     # Pairing is computed from the indexed media. Cached scan rows can carry
     # old links, and a replacement must be visible even if pairing is skipped.
@@ -118,6 +120,11 @@ def merge_scan_row(
     else:
         merged["pet_status"] = initial_pet_status(merged)
 
+    if isinstance(restored, RecognitionRestoreStatus) and restored.asset_id == str(merged.get("id")):
+        if restored.face and merged["face_status"] != FACE_STATUS_SKIPPED:
+            merged["face_status"] = FACE_STATUS_DONE
+        if restored.pet and merged["pet_status"] != PET_STATUS_SKIPPED:
+            merged["pet_status"] = PET_STATUS_DONE
     return merged
 
 

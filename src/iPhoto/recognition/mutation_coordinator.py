@@ -45,6 +45,7 @@ class _ExecutionLease:
     lock: threading.RLock = field(default_factory=threading.RLock)
     handlers_lock: threading.RLock = field(default_factory=threading.RLock)
     _held: bool = False
+    restore_owner: int | None = None
 
     @contextmanager
     def try_hold_locked(self, path: Path) -> Iterator[bool]:
@@ -94,6 +95,7 @@ def _reset_execution_leases_after_fork() -> None:
         lease.lock = threading.RLock()
         lease.handlers_lock = threading.RLock()
         lease._held = False
+        lease.restore_owner = None
 
 
 if hasattr(os, "register_at_fork"):
@@ -162,9 +164,17 @@ class RecognitionMutationCoordinator:
 
     @contextmanager
     def try_mutation_scope(self) -> Iterator[bool]:
-        """Return busy immediately when another process owns this library."""
+        """Return busy for another process or an active bulk projection restore."""
 
-        with self.execution_lock:
+        lock = self.execution_lock
+        owner = threading.get_ident()
+        while True:
+            if self._lease.restore_owner not in (None, owner):
+                yield False
+                return
+            if lock.acquire(timeout=0.01):
+                break
+        try:
             if self._closed:
                 yield False
                 return
@@ -172,6 +182,19 @@ class RecognitionMutationCoordinator:
                 if not acquired:
                     self._recovery_error = BlockingIOError("Another process is updating recognition.")
                 yield acquired
+        finally:
+            lock.release()
+
+    @contextmanager
+    def restore_projection_scope(self) -> Iterator[None]:
+        """Keep interactive admission nonblocking during model-free bulk recovery."""
+        with self.mutation_scope():
+            previous = self._lease.restore_owner
+            self._lease.restore_owner = threading.get_ident()
+            try:
+                yield
+            finally:
+                self._lease.restore_owner = previous
 
     @contextmanager
     def wait_for_mutation_scope(self, *, is_cancelled: Callable[[], bool]) -> Iterator[bool]:

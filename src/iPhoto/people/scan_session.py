@@ -222,9 +222,10 @@ class FaceScanSession:
             if operation_id is not None:
                 repository.complete_runtime_state_sync(operation_id)
             else:
-                repository.sync_runtime_state()
                 if state_repository is not None and clustered_faces:
                     state_repository.sync_scan_results(persons, clustered_faces)
+                repository.capture_restore_snapshot(self._faces_by_asset_id)
+                repository.sync_runtime_state()
         except Exception:
             # Journal-backed commits recover forward from the runtime marker.
             # Rolling them back would invalidate the marker and make recovery

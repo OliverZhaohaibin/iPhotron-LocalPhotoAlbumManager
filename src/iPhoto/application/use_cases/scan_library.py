@@ -36,6 +36,7 @@ class ScanLibraryRequest:
     scan_stage_elapsed_ms: dict[str, float] | None = None
     recursive: bool = True
     commit_guard: Callable[[], AbstractContextManager[bool]] | None = None
+    prepare_persisted_rows: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None
 
 
 @dataclass(frozen=True)
@@ -144,6 +145,8 @@ class ScanLibraryUseCase:
     ) -> int:
         started = _monotonic_ms()
         try:
+            if request.prepare_persisted_rows is not None:
+                chunk = request.prepare_persisted_rows(chunk)
             emitted_chunk = self._asset_repository.merge_scan_rows(chunk)
         except Exception:
             LOGGER.exception("Failed to persist scan chunk of %s items", len(chunk))

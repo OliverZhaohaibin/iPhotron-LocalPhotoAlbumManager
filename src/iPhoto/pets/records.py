@@ -116,6 +116,7 @@ class PetSummary:
     species_label: str | None = None
     evidence_asset_count: int = 0
     promotion_state: str = "legacy_visible"
+    cover_asset_id: str | None = None
 
 
 @dataclass(frozen=True)

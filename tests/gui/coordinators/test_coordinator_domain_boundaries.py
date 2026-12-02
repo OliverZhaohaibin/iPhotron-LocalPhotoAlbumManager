@@ -229,7 +229,7 @@ def test_asset_moves_invalidate_dashboard_covers_without_activating_recognition(
     )
 
     query_service.invalidate.assert_called_once_with()
-    page.schedule_index_refresh.assert_called_once_with()
+    page.request_immediate_index_refresh.assert_called_once_with()
     assert coordinator._dashboard_snapshot is None
     assert coordinator._warmup_root is None
     assert coordinator._warmup_generation > previous_generation

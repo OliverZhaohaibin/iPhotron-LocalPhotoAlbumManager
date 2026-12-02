@@ -309,6 +309,22 @@ class GalleryViewModel(BaseViewModel):
         self.cluster_gallery_mode_changed.emit(False)
         self.route_requested.emit("gallery")
 
+    def active_identity_selection(self):
+        if self.current_section.value not in {"people_cluster_gallery", "pinned_people_gallery"}:
+            return None
+        if self._people_cluster_kind and self._people_cluster_id:
+            return self._people_cluster_kind, self._people_cluster_id
+        return None
+
+    def refresh_identity_selection(self, query: AssetQuery) -> None:
+        root = self._context.library.root()
+        if root is None or self.active_identity_selection() is None:
+            return
+        if not query.asset_ids and self.current_section.value != "pinned_people_gallery":
+            self.return_from_cluster_gallery()
+            return
+        self._load_identity_gallery_selection(root, query)
+
     def _load_identity_gallery_selection(self, root: Path, query: AssetQuery) -> None:
         if query.asset_ids:
             self.current_query.value = query

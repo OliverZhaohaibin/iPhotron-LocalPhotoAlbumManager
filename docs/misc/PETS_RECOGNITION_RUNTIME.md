@@ -257,10 +257,21 @@ language switch. Technical details retain their original text.
 └── thumbnails/        # rebuildable crops, except crops retained by covers
 ```
 
-Snapshot commits replace rebuildable runtime rows but synchronize durable state
-afterward. If durable-state synchronization fails, the previous runtime
-snapshot is restored. Asset `pet_status='done'` is written only after the pet
-snapshot has committed.
+Snapshot commits replace rebuildable runtime rows and synchronize durable state
+before final bookkeeping. A committed runtime marker remains unsynced if state
+synchronization fails; the shared mutation journal recovers it forward before
+admitting another mutation. Asset `pet_status='done'` is written only after the
+snapshot and state synchronization have committed.
+
+The state database retains restore projections and per-asset completion, even
+for successful scans with no detections. Restore data and referenced crop
+geometry survive deleted media and runtime snapshot removal. Native projections
+rehydrate under the shared mutation lease/journal; existing assignments,
+redirects and rejected keys retain precedence. Incremental synchronization is
+scoped to changed assets and reuses the native/state connections. Detector and
+clustering metadata must survive too, so cache reconstruction does not schedule
+an unnecessary detector upgrade. Empty cards are excluded only at the dashboard
+boundary; pins and identity choices remain available.
 
 User mutations include rename, hide/unhide, merge, set cover, delete a rejected
 detection, move a detection to another pet, and move a detection into a new pet.
@@ -299,8 +310,10 @@ coerced into a face or person record.
   belongs to the pet. The mutation checks ownership again after confirmation.
 - `Pin` in a pet card's menu saves a sidebar entry for the current library.
   Give an unnamed pet a name before pinning. A durable pet profile keeps the
-  pin valid while the runtime snapshot is empty. Its gallery shows zero photos
-  until matching detections return. See the
+  pin valid while the runtime snapshot is empty. Clicking a confirmed empty pin
+  asks whether to keep or remove it; keeping opens an empty gallery. Saved native
+  records restore its original identity without inference when media returns.
+  See the
   [persistence model](../architecture.md#persistence-model) for pin storage.
 
 ## Focused Verification

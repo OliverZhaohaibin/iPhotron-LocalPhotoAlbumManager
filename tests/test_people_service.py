@@ -298,10 +298,8 @@ def test_restoring_one_duplicate_recovers_person_and_group_covers(tmp_path: Path
         assert queries.load_dashboard().people[0].asset_count == 1
         move(first, trash_root / first.name)
         deleted = queries.load_dashboard()
-        assert all(
-            summary.asset_count == 0 and summary.thumbnail_path is None for summary in deleted.people
-        )
-        assert deleted.groups[0].cover_asset_path is None
+        assert deleted.people == ()
+        assert deleted.groups == ()
 
         move(trash_root / first.name, first, restore=True)
 
@@ -422,6 +420,559 @@ def test_valid_custom_cover_survives_missing_detection_until_source_is_removed(t
         == repository.db_path.parent / "thumbnails/remaining.jpg"
     )
     service.shutdown()
+
+
+@pytest.mark.parametrize("hidden_person", [False, True])
+def test_empty_dashboard_restores_original_identities_without_models_after_cache_loss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hidden_person: bool
+) -> None:
+    from iPhoto.bootstrap.library_session import create_headless_library_session
+    from iPhoto.gui.services.pinned_items_service import PinnedItemsService
+    from iPhoto.settings.manager import SettingsManager
+
+    root = tmp_path / "Library"
+    source = _write_image(root, "album/source.jpg")
+    asset_id = f"as_{compute_file_id(source)}"
+    session = create_headless_library_session(root)
+    store = get_global_repository(root)
+    store.write_rows(
+        [
+            {
+                "id": asset_id,
+                "rel": "album/source.jpg",
+                "media_type": 0,
+                "face_status": "done",
+                "pet_status": "done",
+            }
+        ]
+    )
+    people, pets = session.people, session.pets
+    face_repo, pet_repo = people.repository(), pets.repository()
+    face_crop = _write_image(face_repo.db_path.parent, "thumbnails/person.png")
+    pet_crop = _write_image(pet_repo.db_path.parent, "thumbnails/pet.png")
+    face_repo.replace_all(
+        [
+            replace(
+                _face_record(
+                    face_id=f"F{key}",
+                    asset_id=asset_id,
+                    asset_rel="album/source.jpg",
+                    person_id=key,
+                ),
+                thumbnail_path="thumbnails/person.png",
+            )
+            for key in ("A", "B")
+        ],
+        [
+            _person_record(person_id=key, key_face_id=f"F{key}", face_count=1, name=name)
+            for key, name in (("A", "Alice"), ("B", "Bob"))
+        ],
+    )
+    pet_repo.replace_all(
+        [
+            replace(
+                _pet_detection_record(
+                    detection_id="DP", asset_id=asset_id, asset_rel="album/source.jpg", pet_id="P"
+                ),
+                box_x=220,
+                box_y=120,
+                thumbnail_path="thumbnails/pet.png",
+            )
+        ],
+        [_pet_record(pet_id="P", key_detection_id="DP", detection_count=1, name="Miso")],
+    )
+    assert pets.rename_pet("P", "Miso")
+    assert people.set_cluster_cover("A", "FA")
+    assert pets.set_pet_cover("P", "DP")
+    group = people.create_group(["A", "B"])
+    assert group is not None
+    assert people.set_group_cover(group.group_id, asset_id)
+    people.set_identity_card_order(("pet:P", "person:B", "person:A"))
+    settings = SettingsManager(path=tmp_path / "settings.json")
+    settings.load()
+    pins = PinnedItemsService(settings)
+    pins.pin_person("A", "Alice", library_root=root)
+    pins.pin_pet("P", "Miso", library_root=root)
+    pins.pin_group(group.group_id, "Friends", library_root=root)
+    if hidden_person:
+        assert people.set_cluster_hidden("A", True)
+    queries = session.recognition_queries
+    assert len(queries.load_dashboard(True).people) == 2
+    assert len(queries.load_dashboard().pets) == 1
+    trash = root / RECENTLY_DELETED_DIR_NAME
+    trash.mkdir(exist_ok=True)
+    target = trash / source.name
+    lifecycle = LibraryAssetLifecycleService(
+        root, scan_service=SimpleNamespace(pair_album=lambda _root: [])
+    )
+    source.rename(target)
+    result = lifecycle.apply_move(
+        moved=[(source, target)],
+        source_root=source.parent,
+        destination_root=trash,
+        trash_root=trash,
+    )
+    assert result.source_index_ok and result.destination_index_ok
+    empty = queries.load_dashboard()
+    assert empty.people == empty.pets == empty.groups == ()
+    assert queries.validate_identity_availability("person:A").state == "empty"
+    assert queries.validate_identity_availability("pet:P").state == "empty"
+    assert queries.validate_identity_availability(f"group:{group.group_id}").state == "empty"
+    assert {candidate.identity_key for candidate in queries.load_identity_candidates(True)} == {
+        "person:A",
+        "person:B",
+        "pet:P",
+    }
+    assert not pins.prune_missing_people_entities(
+        root, person_ids=("A", "B"), pet_ids=("P",), group_ids=(group.group_id,)
+    )
+    assert len(pins.items_for_library(root)) == 3
+    session.shutdown()
+    for db in (face_repo.db_path, pet_repo.db_path):
+        for suffix in ("", "-wal", "-shm"):
+            Path(str(db) + suffix).unlink(missing_ok=True)
+    face_crop.unlink()
+    pet_crop.unlink()
+    monkeypatch.setattr(
+        "iPhoto.people.pipeline.FaceClusterPipeline.__init__",
+        Mock(side_effect=AssertionError("model called")),
+    )
+    monkeypatch.setattr(
+        "iPhoto.pets.pipeline.PetClusterPipeline.__init__",
+        Mock(side_effect=AssertionError("model called")),
+    )
+    session = create_headless_library_session(root)
+    try:
+        queries = session.recognition_queries
+        assert queries.load_dashboard().people == ()
+        # An OS restore/copy can precede the watcher's destination index commit.
+        original_copy = _write_image(root, "album/source.jpg")
+        assert queries.validate_identity_availability("person:A").state == "unknown"
+        original_copy.unlink()
+        restored = root / "restored" / "renamed.jpg"
+        restored.parent.mkdir()
+        target.rename(restored)
+        lifecycle = LibraryAssetLifecycleService(
+            root, scan_service=SimpleNamespace(pair_album=lambda _root: [])
+        )
+        result = lifecycle.apply_move(
+            moved=[(target, restored)],
+            source_root=trash,
+            destination_root=restored.parent,
+            trash_root=trash,
+            is_restore=True,
+        )
+        assert result.source_index_ok and result.destination_index_ok
+        dashboard = queries.load_dashboard(True)
+        assert {row.person_id: row.name for row in dashboard.people} == {"A": "Alice", "B": "Bob"}
+        assert [(row.pet_id, row.name, row.asset_count) for row in dashboard.pets] == [
+            ("P", "Miso", 1)
+        ]
+        assert dashboard.identity_order == ("pet:P", "person:B", "person:A")
+        assert session.people.is_cluster_hidden("A") is hidden_person
+        assert {row.person_id for row in queries.load_dashboard().people} == (
+            {"B"} if hidden_person else {"A", "B"}
+        )
+        assert dashboard.groups[0].group_id == group.group_id
+        assert dashboard.groups[0].cover_asset_path == restored
+        assert queries.validate_identity_availability("person:A").state == "available"
+        assert len(pins.items_for_library(root)) == 3
+        assert queries.repair_cover_thumbnail(face_crop)
+        assert queries.repair_cover_thumbnail(pet_crop)
+        assert face_crop.is_file() and pet_crop.is_file()
+        row = store.get_rows_by_ids([asset_id])[asset_id]
+        assert row["face_status"] == row["pet_status"] == "done"
+    finally:
+        session.shutdown()
+
+
+def test_external_media_reconciliation_hides_and_reactivates_saved_card(tmp_path: Path) -> None:
+    from iPhoto.bootstrap.library_session import create_headless_library_session
+    from iPhoto.bootstrap.library_recognition_restore import restore_saved_statuses
+
+    root = tmp_path / "Library"
+    source = _write_image(root, "album/a.jpg")
+    asset_id = f"as_{compute_file_id(source)}"
+    session = create_headless_library_session(root)
+    try:
+        assets = get_global_repository(root)
+        assets.write_rows([{"id": asset_id, "rel": "album/a.jpg", "face_status": "done"}])
+        repo = session.people.repository()
+        repo.replace_all(
+            [_face_record(face_id="F", asset_id=asset_id, asset_rel="album/a.jpg", person_id="A")],
+            [_person_record(person_id="A", key_face_id="F", face_count=1, name="Alice")],
+        )
+        session.people.rename_cluster("A", "Alice")
+        queries = session.recognition_queries
+        assert queries.load_dashboard().people[0].person_id == "A"
+        source.unlink()
+        assert queries.validate_identity_availability("person:A").state == "empty"
+        lifecycle = LibraryAssetLifecycleService(root)
+        assert lifecycle.reconcile_missing_scan_rows(root / "album", []) == 1
+        assert queries.load_dashboard().people == ()
+        _write_image(root, "album/a.jpg")
+        assert queries.validate_identity_availability("person:A").state == "unknown"
+        rows = restore_saved_statuses(
+            root, [{"id": asset_id, "rel": "album/a.jpg", "face_status": "pending"}], assets
+        )
+        assets.merge_scan_rows(rows)
+        assert queries.load_dashboard().people[0].person_id == "A"
+        assert assets.get_rows_by_ids([asset_id])[asset_id]["face_status"] == "done"
+        offline = root.with_name("Offline")
+        root.rename(offline)
+        try:
+            assert queries.validate_identity_availability("person:A").state == "unknown"
+        finally:
+            offline.rename(root)
+    finally:
+        session.shutdown()
+
+
+@pytest.mark.parametrize("source", ["auto", "manual", "rescanned-auto"])
+def test_restored_projection_preserves_current_cross_kind_assignment_and_redirect(
+    recognition_edit_library, source: str, monkeypatch
+) -> None:
+    from iPhoto.bootstrap.library_session import create_headless_library_session
+    from iPhoto.domain.recognition_edits import RecognitionEditStatus
+
+    root, people, pets, edits, merges = recognition_edit_library
+    face_id = "FB" if source == "manual" else "FA"
+    assert (
+        edits.reassign_annotation(_edit_request(people, "photo", face_id, "pet:P")).status
+        == RecognitionEditStatus.CHANGED
+    )
+    if source == "rescanned-auto":
+        _, _, face_id, _, _ = _replace_cross_kind_assignment_source(people, pets, "person")
+    assert merges.merge("pet:P", "person:B").merged
+    state = people.repository().state_repository
+    saved = state.get_annotation_identity_assignments([("person", face_id)])
+    redirected = state.get_identity_redirects()
+    paths = (people.repository().db_path, pets.repository().db_path)
+    people.shutdown()
+    pets.shutdown()
+    for db in paths:
+        for suffix in ("", "-wal", "-shm"):
+            Path(str(db) + suffix).unlink(missing_ok=True)
+    monkeypatch.setattr(
+        "iPhoto.people.pipeline.FaceClusterPipeline.__init__",
+        Mock(side_effect=AssertionError("model called")),
+    )
+    monkeypatch.setattr(
+        "iPhoto.pets.pipeline.PetClusterPipeline.__init__",
+        Mock(side_effect=AssertionError("model called")),
+    )
+    session = create_headless_library_session(root)
+    try:
+        annotations = session.recognition_queries.load_asset_annotations("photo")
+        restored = next(face for face in annotations.faces if face.face_id == face_id)
+        assert (restored.canonical_identity_kind, restored.canonical_identity_id) == ("person", "B")
+        restored_state = session.people.repository().state_repository
+        assert restored_state.get_annotation_identity_assignments([("person", face_id)]) == saved
+        assert restored_state.get_identity_redirects() == redirected
+    finally:
+        session.shutdown()
+
+
+def test_restore_projection_does_not_resurrect_rejected_pet_detection(
+    recognition_edit_library,
+) -> None:
+    from iPhoto.bootstrap.library_session import create_headless_library_session
+
+    root, people, pets, _edits, _merges = recognition_edit_library
+    assert pets.delete_detection("DP")
+    path = pets.repository().db_path
+    people.shutdown()
+    pets.shutdown()
+    for suffix in ("", "-wal", "-shm"):
+        Path(str(path) + suffix).unlink(missing_ok=True)
+    session = create_headless_library_session(root)
+    try:
+        assert session.pets.repository().get_detection("DP") is None
+        assert not any(
+            annotation.detection_id == "DP"
+            for annotation in session.pets.list_asset_pet_annotations("pet-photo")
+        )
+    finally:
+        session.shutdown()
+
+
+def test_failed_asset_move_keeps_last_dashboard_until_index_is_repaired(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from iPhoto.bootstrap.library_session import create_headless_library_session
+
+    root = tmp_path / "Library"
+    source = _write_image(root, "album/a.jpg")
+    returning = _write_image(root, f"{RECENTLY_DELETED_DIR_NAME}/b.jpg")
+    session = create_headless_library_session(root)
+    try:
+        assets = get_global_repository(root)
+        assets.write_rows(
+            [
+                {"id": "photo", "rel": "album/a.jpg", "face_status": "done"},
+                {
+                    "id": "restored",
+                    "rel": f"{RECENTLY_DELETED_DIR_NAME}/b.jpg",
+                    "face_status": "done",
+                    "is_deleted": 1,
+                },
+            ]
+        )
+        session.people.repository().replace_all(
+            [
+                _face_record(
+                    face_id="FA", asset_id="photo", asset_rel="album/a.jpg", person_id="A"
+                ),
+                _face_record(
+                    face_id="FB", asset_id="restored", asset_rel="album/b.jpg", person_id="B"
+                ),
+            ],
+            [
+                _person_record(person_id="A", key_face_id="FA", face_count=1, name="Alice"),
+                _person_record(person_id="B", key_face_id="FB", face_count=1, name="Bob"),
+            ],
+        )
+        queries = session.recognition_queries
+        assert queries.load_dashboard().people[0].person_id == "A"
+        trash = root / RECENTLY_DELETED_DIR_NAME
+        trash.mkdir(exist_ok=True)
+        target = trash / "a.jpg"
+        source.rename(target)
+        lifecycle = LibraryAssetLifecycleService(
+            root, scan_service=SimpleNamespace(pair_album=lambda _root: [])
+        )
+        monkeypatch.setattr(
+            lifecycle,
+            "_append_destination_rows",
+            Mock(side_effect=sqlite3.OperationalError("index unavailable")),
+        )
+        outcome = lifecycle.apply_move(
+            moved=[(source, target)],
+            source_root=source.parent,
+            destination_root=trash,
+            trash_root=trash,
+        )
+        assert not outcome.destination_index_ok
+        assert queries.load_dashboard().people[0].person_id == "A"
+        assert queries.validate_identity_availability("person:A").state == "unknown"
+        # One failed move must not postpone another identity's successful restore.
+        restored = root / "album/b.jpg"
+        returning.rename(restored)
+        repair = LibraryAssetLifecycleService(
+            root, scan_service=SimpleNamespace(pair_album=lambda _root: [])
+        )
+        result = repair.apply_move(
+            moved=[(returning, restored)],
+            source_root=trash,
+            destination_root=restored.parent,
+            trash_root=trash,
+            is_restore=True,
+        )
+        assert result.source_index_ok and result.destination_index_ok
+        assert {row.person_id for row in queries.load_dashboard().people} == {"A", "B"}
+        assert queries.validate_identity_availability("person:B").state == "available"
+        assert queries.validate_identity_availability("person:A").state == "unknown"
+        target.rename(source)
+        assets.append_rows([{"id": "photo", "rel": "album/a.jpg", "face_status": "done"}])
+        assets.confirm_asset_availability()
+        assert queries.validate_identity_availability("person:A").state == "available"
+    finally:
+        session.shutdown()
+
+
+def test_empty_detection_results_and_pet_pipeline_metadata_survive_cache_loss(
+    tmp_path: Path,
+) -> None:
+    from iPhoto.bootstrap.library_session import create_headless_library_session
+    from iPhoto.bootstrap.library_recognition_restore import restore_saved_statuses
+    from iPhoto.pets.pipeline import PET_DETECTOR_PIPELINE_VERSION, PET_CLUSTERING_PIPELINE_VERSION
+
+    root = tmp_path / "Library"
+    _write_image(root, "album/no-detections.jpg")
+    session = create_headless_library_session(root)
+    assets = get_global_repository(root)
+    assets.write_rows([{"id": "empty-photo", "rel": "album/no-detections.jpg", "media_type": 0}])
+    face_repo = session.people.repository()
+    scan = FaceScanSession()
+    scan.stage_detection_results([DetectedAssetFaces("empty-photo", "album/no-detections.jpg", [])])
+    assert scan.commit(face_repo, distance_threshold=0.6, min_samples=1)
+    pet_repo = session.pets.repository()
+    pet_repo.replace_assets_incrementally(["empty-photo"], [], distance_threshold=0.6)
+    pet_repo.set_scan_metadata_many(
+        {
+            "detector_pipeline_version": PET_DETECTOR_PIPELINE_VERSION,
+            "clustering_pipeline_version": PET_CLUSTERING_PIPELINE_VERSION,
+            "detector_migration_state": "complete",
+        }
+    )
+    session.shutdown()
+    assets.remove_rows(["album/no-detections.jpg"])
+    for db in (face_repo.db_path, pet_repo.db_path):
+        for suffix in ("", "-wal", "-shm"):
+            Path(str(db) + suffix).unlink(missing_ok=True)
+    session = create_headless_library_session(root)
+    try:
+        assert session.people.repository().get_all_faces() == []
+        restored = session.pets.repository()
+        assert restored.get_all_detections() == []
+        assert (
+            restored.get_scan_metadata("detector_pipeline_version") == PET_DETECTOR_PIPELINE_VERSION
+        )
+        assert (
+            restored.get_scan_metadata("clustering_pipeline_version")
+            == PET_CLUSTERING_PIPELINE_VERSION
+        )
+        rows = restore_saved_statuses(
+            root, [{"id": "empty-photo", "rel": "album/no-detections.jpg", "media_type": 0}], assets
+        )
+        assets.merge_scan_rows(rows)
+        row = assets.get_rows_by_ids(["empty-photo"])["empty-photo"]
+        assert row["face_status"] == row["pet_status"] == "done"
+    finally:
+        session.shutdown()
+
+
+def test_interrupted_projection_recovery_finishes_before_native_mutations(tmp_path: Path) -> None:
+    from iPhoto.bootstrap.library_session import create_headless_library_session
+
+    root = tmp_path / "Library"
+    root.mkdir()
+    session = create_headless_library_session(root)
+    repo = session.people.repository()
+    repo.replace_all(
+        [_face_record(face_id="F", asset_id="photo", asset_rel="a.jpg", person_id="A")],
+        [_person_record(person_id="A", key_face_id="F", face_count=1, name="Alice")],
+    )
+    assert session.recognition_mutations.try_prepare("people_restore_projection", {}) is not None
+    path = repo.db_path
+    session.shutdown()
+    for suffix in ("", "-wal", "-shm"):
+        Path(str(path) + suffix).unlink(missing_ok=True)
+    session = create_headless_library_session(root)
+    try:
+        coordinator = session.people.coordinator
+        assert coordinator.recovery_pending
+        session.people.repository().initialize()
+        assert not coordinator.recovery_pending
+        assert session.people.rename_cluster("A", "Restored Alice")
+        assert session.people.repository().get_person_summaries()[0].name == "Restored Alice"
+        assert session.recognition_mutations.unfinished() == ()
+    finally:
+        session.shutdown()
+
+
+def test_pet_identity_with_only_assigned_faces_survives_without_native_pet_members(
+    recognition_edit_library,
+) -> None:
+    from iPhoto.domain.recognition_edits import RecognitionEditStatus
+
+    root, people, pets, edits, _merges = recognition_edit_library
+    face_repo = people.repository()
+    face_repo.replace_all(
+        [
+            replace(face, thumbnail_path="thumbnails/FA.png") if face.face_id == "FA" else face
+            for face in face_repo.get_all_faces()
+        ],
+        face_repo.get_all_person_records(),
+    )
+    crop = _write_image(face_repo.db_path.parent, "thumbnails/FA.png")
+    assert pets.rename_pet("P", "Miso")
+    assert (
+        edits.reassign_annotation(_edit_request(people, "photo", "FA", "pet:P")).status
+        == RecognitionEditStatus.CHANGED
+    )
+    assert pets.delete_detection("DP")
+    summary = next(row for row in pets.load_dashboard()[0] if row.pet_id == "P")
+    assert summary.name == "Miso"
+    assert summary.asset_count == 1
+    assert summary.thumbnail_path == crop
+    assert pets.pet_asset_ids("P") == ["photo"]
+    assert people.has_pet("P")
+
+
+def test_shutdown_cancels_bulk_restore_and_next_session_recovers(tmp_path, monkeypatch) -> None:
+    import threading
+    import time
+    from iPhoto.bootstrap.library_session import create_headless_library_session
+    from iPhoto.recognition import restore_snapshot
+
+    root = tmp_path / "Library"
+    root.mkdir()
+    session = create_headless_library_session(root)
+    repo = session.people.repository()
+    repo.replace_all(
+        [_face_record(face_id="F", asset_id="photo", asset_rel="a.jpg", person_id="A")],
+        [_person_record(person_id="A", key_face_id="F", face_count=1, name="Alice")],
+    )
+    with repo.state_repository._connect() as conn:
+        conn.execute("DELETE FROM recognition_restore_meta WHERE key = 'backfilled'")
+    session.shutdown()
+    session = create_headless_library_session(root)
+    people = session.people
+    entered = threading.Event()
+    errors = []
+    original = restore_snapshot.capture_snapshot
+
+    def wait_for_shutdown(*args, is_cancelled=None, **kwargs):
+        assert is_cancelled is not None
+        entered.set()
+        deadline = time.monotonic() + 3
+        while not is_cancelled() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert is_cancelled()
+        raise restore_snapshot.RestoreCancelledError("library closed")
+
+    monkeypatch.setattr(restore_snapshot, "capture_snapshot", wait_for_shutdown)
+
+    def read():
+        try:
+            people.repository().initialize()
+        except Exception as exc:
+            errors.append(exc)
+
+    reader = threading.Thread(target=read)
+    reader.start()
+    assert entered.wait(2)
+    started = time.monotonic()
+    session.shutdown()
+    reader.join(2)
+    assert not reader.is_alive()
+    assert time.monotonic() - started < 1
+    assert len(errors) == 1 and isinstance(errors[0], restore_snapshot.RestoreCancelledError)
+    monkeypatch.setattr(restore_snapshot, "capture_snapshot", original)
+    session = create_headless_library_session(root)
+    try:
+        assert session.people.repository().get_person_summaries()[0].name == "Alice"
+        assert session.recognition_mutations.unfinished() == ()
+    finally:
+        session.shutdown()
+
+
+def test_bulk_restore_does_not_block_interactive_mutation_admission(tmp_path) -> None:
+    import threading
+    import time
+    from iPhoto.recognition.mutation_coordinator import RecognitionMutationCoordinator
+
+    coordinator = RecognitionMutationCoordinator(tmp_path)
+    entered, release = threading.Event(), threading.Event()
+
+    def background():
+        with coordinator.restore_projection_scope():
+            entered.set()
+            release.wait(3)
+
+    worker = threading.Thread(target=background)
+    worker.start()
+    try:
+        assert entered.wait(2)
+        started = time.monotonic()
+        with coordinator.try_mutation_scope() as acquired:
+            assert not acquired
+        assert time.monotonic() - started < 0.5
+    finally:
+        release.set()
+        worker.join(2)
+        coordinator.close()
 
 
 def _person_record(

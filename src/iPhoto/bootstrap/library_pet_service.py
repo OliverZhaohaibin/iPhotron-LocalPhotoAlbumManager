@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 from ..application.ports.pets import PetAssetRepositoryPort
 from ..cache.index_store import get_global_repository
 from ..pets.service import PetService
+from ..application.ports.recognition_queries import ActiveAssetQueryPort
 
 if TYPE_CHECKING:
     from ..pets.index_coordinator import PetIndexCoordinator
@@ -31,6 +32,24 @@ class IndexStorePetAssetRepository:
         return {
             str(asset_id): dict(row)
             for asset_id, row in self._repository().get_rows_by_ids(asset_ids).items()
+        }
+
+    def get_uncertain_asset_ids(self, asset_ids: Iterable[str]) -> set[str]:
+        repository = self._repository()
+        return (
+            repository.get_uncertain_asset_ids(asset_ids)
+            if isinstance(repository, ActiveAssetQueryPort)
+            else set()
+        )
+
+    def get_active_asset_ids(self, asset_ids: Iterable[str]) -> set[str]:
+        repository = self._repository()
+        if isinstance(repository, ActiveAssetQueryPort):
+            return repository.get_active_asset_ids(asset_ids)
+        return {
+            key
+            for key, row in repository.get_rows_by_ids(asset_ids).items()
+            if not row.get("is_deleted")
         }
 
     def read_rows_by_pet_status(

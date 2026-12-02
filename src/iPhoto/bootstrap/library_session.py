@@ -178,6 +178,7 @@ class LibrarySession:
                 self.library_root,
                 people_service=self.people,
                 pet_service=self.pets,
+                asset_queries=self.asset_queries,
             )
         if name == "recognition_merges":
             from ..application.services.recognition_merge_service import (
@@ -229,6 +230,12 @@ class LibrarySession:
         people = object.__getattribute__(self, "people")
         pets = object.__getattribute__(self, "pets")
         mutations = object.__getattribute__(self, "recognition_mutations")
+        recognition_queries = object.__getattribute__(self, "recognition_queries")
+        for service in (people, pets):
+            if service is not None:
+                service.begin_shutdown()
+        if recognition_queries is not None:
+            recognition_queries.close()
         if people is not None:
             people.shutdown()
         if pets is not None:

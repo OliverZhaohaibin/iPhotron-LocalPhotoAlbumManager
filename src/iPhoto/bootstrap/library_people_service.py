@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 from ..application.ports import PeopleAssetRepositoryPort
 from ..cache.index_store import get_global_repository
 from ..people.service import PeopleService
+from ..application.ports.recognition_queries import ActiveAssetQueryPort
 
 if TYPE_CHECKING:
     from ..people.index_coordinator import PeopleIndexCoordinator
@@ -35,6 +36,24 @@ class IndexStorePeopleAssetRepository:
 
     def get_rows_by_rels(self, rels: Iterable[str]) -> dict[str, dict[str, Any]]:
         return self._repository().get_rows_by_rels(rels)
+
+    def get_uncertain_asset_ids(self, asset_ids: Iterable[str]) -> set[str]:
+        repository = self._repository()
+        return (
+            repository.get_uncertain_asset_ids(asset_ids)
+            if isinstance(repository, ActiveAssetQueryPort)
+            else set()
+        )
+
+    def get_active_asset_ids(self, asset_ids: Iterable[str]) -> set[str]:
+        repository = self._repository()
+        if isinstance(repository, ActiveAssetQueryPort):
+            return repository.get_active_asset_ids(asset_ids)
+        return {
+            key
+            for key, row in repository.get_rows_by_ids(asset_ids).items()
+            if not row.get("is_deleted")
+        }
 
     def read_rows_by_face_status(
         self,

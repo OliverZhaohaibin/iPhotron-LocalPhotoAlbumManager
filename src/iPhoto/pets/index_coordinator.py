@@ -108,6 +108,9 @@ class PetIndexCoordinator(QObject):
         self._pet_repository = PetRepository(
             pets_root / "pet_index.db",
             pets_root / "pet_state.db",
+            mutation_coordinator=self._journal,
+            prepare_restore=False,
+            is_cancelled=lambda: self._shutdown_requested,
         )
         self._pet_repository.initialize()
         self._scheduleEmit.connect(self._fire_snapshot, Qt.ConnectionType.QueuedConnection)
@@ -122,6 +125,9 @@ class PetIndexCoordinator(QObject):
         try:
             with self._journal.try_mutation_scope() as acquired:
                 if not acquired:
+                    return
+                head = self._journal.unfinished_head()
+                if head is not None and str(head.kind).endswith("_restore_projection"):
                     return
                 if not self._journal.recover_pending():
                     raise self._journal.recovery_error or RuntimeError(
@@ -905,6 +911,7 @@ class PetIndexCoordinator(QObject):
             )
 
     def begin_shutdown(self) -> None:
+        self._shutdown_requested = True
         with self._journal.execution_lock:
             self._shutdown_requested = True
             self._overlap_retry.stop()

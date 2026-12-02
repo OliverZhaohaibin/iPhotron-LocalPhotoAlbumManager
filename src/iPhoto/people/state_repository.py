@@ -10,6 +10,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Iterable, Literal
 
+from iPhoto.recognition.restore_snapshot import has_saved_snapshot, open_context_read
+
 import numpy as np
 
 from iPhoto.domain.recognition_edits import IdentityRef
@@ -2146,12 +2148,14 @@ class FaceStateRepository:
             table, id_column, key_column = "pet_detections", "detection_id", "pet_key"
         else:
             return {}
-        if not db_path.exists():
+        state_path = db_path.with_name("face_state.db" if source_kind == "person" else "pet_state.db")
+        tables = ("faces", "persons") if source_kind == "person" else ("pet_detections", "pets")
+        if not db_path.exists() and not has_saved_snapshot(state_path, table):
             return {}
         bindings = {}
-        with closing(connect_sqlite(db_path)) as conn:
+        with closing(open_context_read(db_path, state_path, tables)) as conn:
             if conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+                "SELECT 1 FROM sqlite_master WHERE name = ? UNION ALL SELECT 1 FROM sqlite_temp_master WHERE name = ?", (table, table)
             ).fetchone() is None:
                 return {}
             for column, values in ((id_column, ids), (key_column, keys)):

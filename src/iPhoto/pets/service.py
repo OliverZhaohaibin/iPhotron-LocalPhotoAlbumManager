@@ -97,8 +97,11 @@ class PetService:
         self._mutation_coordinator = None
         self._repository = None
 
-    def shutdown(self) -> None:
+    def begin_shutdown(self) -> None:
         self._shutdown = True
+
+    def shutdown(self) -> None:
+        self.begin_shutdown()
         coordinator = self._coordinator
         if coordinator is not None:
             coordinator.close()
@@ -175,6 +178,8 @@ class PetService:
         self._repository = PetRepository(
             root_dir / "pet_index.db",
             root_dir / "pet_state.db",
+            mutation_coordinator=self._ensure_mutation_coordinator(),
+            is_cancelled=lambda: self._shutdown,
         )
         return self._repository
 
@@ -192,7 +197,7 @@ class PetService:
         summaries = self._with_valid_pet_asset_counts(
             [
                 summary
-                for summary in repository.get_pet_summaries(include_hidden=include_hidden)
+                for summary in repository.get_pet_summaries(include_hidden=include_hidden, include_empty_profiles=True)
                 if summary.pet_id not in context.redirected_pet_ids
                 and (
                     include_candidates
@@ -213,7 +218,9 @@ class PetService:
         )
         return summaries
 
-    def load_dashboard(self, *, include_hidden: bool = False) -> tuple[list[PetSummary], int]:
+    def load_dashboard(
+        self, *, include_hidden: bool = False, include_empty: bool = False
+    ) -> tuple[list[PetSummary], int]:
         context = self._new_read_context()
         summaries = self.list_pets(
             include_hidden=include_hidden,
@@ -221,7 +228,9 @@ class PetService:
         )
         counts = self.pet_status_counts()
         pending = counts.get("pending", 0) + counts.get("retry", 0)
-        return summaries, pending
+        return summaries if include_empty else [
+            row for row in summaries if row.asset_count > 0
+        ], pending
 
     def people_boxes_by_asset_ids(
         self,
@@ -343,13 +352,14 @@ class PetService:
         event = coordinator.move_detection_to_new_pet(detection_id, new_pet_id, normalized_name)
         return new_pet_id if event is not None else None
 
-    def pet_asset_ids(self, pet_id: str) -> list[str]:
+    def pet_asset_ids(self, pet_id: str, *, include_unavailable: bool = False) -> list[str]:
         repository = self.repository()
         if repository is None or self._library_root is None:
             return []
         if pet_id in self._redirected_source_ids("pet"):
             return []
-        return self._valid_asset_ids(self._asset_ids_with_redirects(pet_id, repository))
+        ids = self._asset_ids_with_redirects(pet_id, repository)
+        return ids if include_unavailable else self._valid_asset_ids(ids)
 
     def build_pet_query(self, pet_id: str) -> AssetQuery:
         return AssetQuery(asset_ids=self.pet_asset_ids(pet_id))
@@ -403,14 +413,25 @@ class PetService:
         asset_repository.update_pet_status(asset_id, normalized)
         return True
 
-    def _valid_asset_ids(self, asset_ids: list[str]) -> list[str]:
+    def _valid_asset_ids(self, asset_ids: list[str], *, include_unknown: bool = False) -> list[str]:
         if self._library_root is None or not asset_ids:
             return []
         asset_repository = self.asset_repository
         if asset_repository is None:
             return list(asset_ids)
+        from iPhoto.application.ports.recognition_queries import ActiveAssetQueryPort
+
+        if isinstance(asset_repository, ActiveAssetQueryPort):
+            active = asset_repository.get_active_asset_ids(asset_ids)
+            if include_unknown:
+                active.update(asset_repository.get_uncertain_asset_ids(asset_ids))
+            return [asset_id for asset_id in asset_ids if asset_id in active]
         rows_by_id = asset_repository.get_rows_by_ids(asset_ids)
-        return [asset_id for asset_id in asset_ids if asset_id in rows_by_id]
+        return [
+            asset_id
+            for asset_id in asset_ids
+            if asset_id in rows_by_id and not rows_by_id[asset_id].get("is_deleted")
+        ]
 
     def _with_valid_pet_asset_counts(
         self,
@@ -464,19 +485,52 @@ class PetService:
             )
         all_asset_ids = list(
             dict.fromkeys(
-                asset_id for asset_ids in assets_by_pet.values() for asset_id in asset_ids
+                [asset_id for asset_ids in assets_by_pet.values() for asset_id in asset_ids]
+                + [summary.cover_asset_id for summary in summaries if summary.cover_asset_id]
             )
         )
-        valid_ids = set(self._valid_asset_ids(all_asset_ids))
-        return [
-            replace(
-                summary,
-                asset_count=sum(
-                    asset_id in valid_ids for asset_id in assets_by_pet.get(summary.pet_id, ())
-                ),
+        valid_ids = set(self._valid_asset_ids(all_asset_ids, include_unknown=True))
+        invalid = {
+            row.pet_id
+            for row in summaries
+            if row.cover_asset_id and row.cover_asset_id not in valid_ids
+        }
+        invalid.update(
+            row.pet_id
+            for row in summaries
+            if not row.thumbnail_path
+            and not row.key_detection_id
+            and valid_ids.intersection(assets_by_pet.get(row.pet_id, ()))
+        )
+        candidates = (
+            face_repository.get_person_cover_candidates(invalid, identity_kind="pet")
+            if invalid and face_repository is not None
+            else {}
+        )
+        result = []
+        for summary in summaries:
+            cover_id, thumbnail = summary.cover_asset_id, summary.thumbnail_path
+            if summary.pet_id in invalid:
+                eligible = valid_ids.intersection(assets_by_pet.get(summary.pet_id, ()))
+                cover_id, thumbnail = next(
+                    (
+                        (asset_id, path)
+                        for asset_id, path in candidates.get(summary.pet_id, ())
+                        if asset_id in eligible
+                    ),
+                    (None, None),
+                )
+            result.append(
+                replace(
+                    summary,
+                    asset_count=sum(
+                        asset_id in valid_ids for asset_id in assets_by_pet.get(summary.pet_id, ())
+                    ),
+                    cover_asset_id=cover_id,
+                    thumbnail_path=thumbnail,
+                )
             )
-            for summary in summaries
-        ]
+        return result
 
     def _asset_ids_with_redirects(
         self,

@@ -1385,6 +1385,44 @@ def test_people_dashboard_locked_load_schedules_retry(monkeypatch, qapp: QApplic
     widget._refresh_timer.stop()
 
 
+def test_media_restore_requests_immediate_refresh_and_rejects_old_load(monkeypatch, qapp) -> None:
+    widget = PeopleDashboardWidget()
+    monkeypatch.setattr(widget, "isVisible", lambda: True)
+    old_generation = widget._load_generation
+    old_index_version = widget._index_version
+    current = PersonSummary("A", "Alice", "FA", 1, None, "2024-01-01", asset_count=1)
+    widget._summaries = [current]
+    widget._loading = True
+    widget.request_immediate_index_refresh()
+    assert widget._refresh_timer.interval() == 0
+    assert widget._loading is False
+    widget._on_load_completed(old_generation, old_index_version, True, [], [], [], 0, 0, None)
+    assert widget._summaries == [current]
+    assert widget._pending_index_refresh
+    reload = Mock()
+    monkeypatch.setattr(widget, "reload", reload)
+    widget._refresh_timer.stop()
+    widget._flush_pending_refresh()
+    assert widget._refresh_timer.interval() == 500
+    reload.assert_called_once_with(preserve_content=True)
+    widget.close()
+
+
+def test_empty_pin_confirmation_defaults_to_keep_without_changing_merge_default(qapp) -> None:
+    dialog = MergeConfirmDialog(
+        1,
+        title_text="Empty",
+        body_text="No photos",
+        confirm_text="Remove Pin",
+        cancel_text="Keep Pin",
+        default_to_cancel=True,
+    )
+    buttons = {button.text(): button for button in dialog.findChildren(QPushButton)}
+    assert buttons["Keep Pin"].isDefault()
+    assert not buttons["Remove Pin"].autoDefault()
+    dialog.reject()
+
+
 @pytest.mark.parametrize("visible", [False, True])
 @pytest.mark.parametrize("outcome", ["populated", "empty", "failed"])
 def test_index_refresh_rejects_queued_old_dashboard_result(

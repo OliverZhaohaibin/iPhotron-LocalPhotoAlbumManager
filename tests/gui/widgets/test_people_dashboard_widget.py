@@ -1385,6 +1385,68 @@ def test_people_dashboard_locked_load_schedules_retry(monkeypatch, qapp: QApplic
     widget._refresh_timer.stop()
 
 
+@pytest.mark.parametrize("visible", [False, True])
+@pytest.mark.parametrize("outcome", ["populated", "empty", "failed"])
+def test_index_refresh_rejects_queued_old_dashboard_result(
+    monkeypatch, qapp: QApplication, visible: bool, outcome: str
+) -> None:
+    widget = PeopleDashboardWidget()
+    current = PersonSummary("person-a", "Alice", "face-a", 1, None, "2024-01-01")
+    stale = replace(current, name="Old name")
+    widget._summaries = [current]
+    widget._loading = True
+    generation, index_version = widget._load_generation, widget._index_version
+    reload = Mock()
+    populate = Mock()
+    show_failure = Mock()
+    monkeypatch.setattr(widget, "isVisible", lambda: visible)
+    monkeypatch.setattr(widget, "reload", reload)
+    monkeypatch.setattr(widget, "_begin_incremental_population", populate)
+    monkeypatch.setattr(widget, "_set_load_failure_message", show_failure)
+    try:
+        widget.schedule_index_refresh()
+        if outcome == "failed":
+            widget._on_load_failed(generation, index_version, RuntimeError("old failure"), False)
+        else:
+            widget._on_load_completed(
+                generation,
+                index_version,
+                True,
+                [stale] if outcome == "populated" else [],
+                [],
+                [],
+                0,
+                0,
+                None,
+            )
+
+        assert widget._summaries == [current]
+        assert widget._loading is False
+        assert widget._pending_index_refresh is True
+        assert widget._loaded_index_version < widget._index_version
+        assert widget._refresh_timer.isActive() == visible
+        populate.assert_not_called()
+        show_failure.assert_not_called()
+        widget._refresh_timer.stop()
+        widget._flush_pending_refresh()
+        if not visible:
+            reload.assert_not_called()
+            monkeypatch.setattr(widget, "isVisible", lambda: True)
+            widget._flush_pending_refresh()
+        reload.assert_called_once_with(preserve_content=True)
+
+        fresh = replace(current, asset_count=2)
+        widget._on_load_completed(
+            generation, widget._index_version, True, [fresh], [], [], 0, 0, None
+        )
+        assert widget._summaries == [fresh]
+        assert widget._pending_index_refresh is False
+        assert widget._loaded_index_version == widget._index_version
+        populate.assert_called_once_with()
+    finally:
+        widget.close()
+
+
 @pytest.mark.parametrize(
     ("retryable", "chinese_text", "german_text"),
     [

@@ -600,6 +600,31 @@ def test_collection_page_keeps_duplicate_content_ids(store: IndexStore) -> None:
     ]
 
 
+@pytest.mark.parametrize("deleted_first", [False, True])
+def test_asset_id_lookup_prefers_active_copy_without_hiding_deleted_assets(
+    store: IndexStore, deleted_first: bool
+) -> None:
+    copies = [
+        {"id": "shared", "rel": "Album/active.jpg"},
+        {"id": "shared", "rel": f"{RECENTLY_DELETED_DIR_NAME}/copy.jpg", "is_deleted": 1},
+    ]
+    if deleted_first:
+        copies.reverse()
+    deleted_rel = f"{RECENTLY_DELETED_DIR_NAME}/only-deleted.jpg"
+    store.write_rows([*copies, {"id": "deleted", "rel": deleted_rel, "is_deleted": 1}])
+
+    rows = store.get_rows_by_ids(["shared", "deleted", "missing"])
+
+    assert set(rows) == {"shared", "deleted"}
+    assert rows["shared"]["rel"] == "Album/active.jpg"
+    assert rows["shared"]["is_deleted"] == 0
+    assert rows["deleted"]["rel"] == deleted_rel
+    assert rows["deleted"]["is_deleted"] == 1
+    assert store.get_rows_by_rels([copies[0]["rel"], copies[1]["rel"]]).keys() == {
+        copy["rel"] for copy in copies
+    }
+
+
 def test_find_row_by_path_uses_collection_lookup(store: IndexStore, tmp_path: Path) -> None:
     library_root = store.library_root
     base = datetime(2024, 1, 1)

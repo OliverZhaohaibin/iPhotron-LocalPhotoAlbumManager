@@ -640,7 +640,7 @@ class AssetRepository:
                 conn.close()
 
     def get_rows_by_ids(self, asset_ids: Iterable[str]) -> Dict[str, Dict[str, Any]]:
-        """Return a mapping of ``asset.id`` to asset rows."""
+        """Return one row per asset ID, preferring an active copy over trash."""
 
         ids_list = [str(asset_id) for asset_id in asset_ids if asset_id]
         if not ids_list:
@@ -659,7 +659,11 @@ class AssetRepository:
             for row in cursor:
                 data = self._db_row_to_dict(row)
                 asset_id = data.get("id")
-                if isinstance(asset_id, str) and asset_id and asset_id not in rows:
+                if not isinstance(asset_id, str) or not asset_id:
+                    continue
+                existing = rows.get(asset_id)
+                # Identical files share an ID but retain independent trash state.
+                if existing is None or (existing.get("is_deleted") and not data.get("is_deleted")):
                     rows[asset_id] = data
             return rows
         finally:

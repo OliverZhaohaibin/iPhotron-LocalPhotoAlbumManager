@@ -10,7 +10,7 @@ class PeopleAssetRepositoryPort(Protocol):
     """Asset-index boundary used by the People bounded context."""
 
     def get_rows_by_ids(self, asset_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
-        """Return asset rows keyed by asset id."""
+        """Return rows keyed by asset ID, preferring active over deleted copies."""
 
     def get_rows_by_rels(self, rels: Iterable[str]) -> dict[str, dict[str, Any]]:
         """Return asset rows keyed by library-relative path."""

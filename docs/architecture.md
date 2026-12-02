@@ -419,8 +419,12 @@ fallback preserves durable cover choices and identity membership for restore and
 snapshot rebuilds. Cover candidates and asset counts share effective annotation
 membership, including durable assignments and cross-kind redirects; a source
 record's original person ID does not restrict its target identity's covers.
+Asset IDs derived from media content can be shared by multiple paths. Lookups
+by ID prefer an active copy over a deleted duplicate, retaining deleted-only IDs
+for restore and status bookkeeping.
 Completed asset moves invalidate dashboard snapshots and refresh existing cards
-without activating recognition scans.
+without activating recognition scans. Queued dashboard results and failures from
+older index versions cannot replace cards or consume pending refreshes.
 
 Recognition writes use the session's shared `recognition_mutations` coordinator.
 Its library-wide mutation lease covers admission through apply/finalize; existing

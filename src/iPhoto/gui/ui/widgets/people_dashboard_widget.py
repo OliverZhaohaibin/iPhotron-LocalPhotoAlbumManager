@@ -536,6 +536,13 @@ class PeopleDashboardWidget(QWidget):
     ) -> None:
         if generation != self._load_generation:
             return
+        # An index refresh can overtake a queued result from this loader generation.
+        if index_version < self._index_version:
+            self._loading = False
+            self._pending_index_refresh = True
+            if self.isVisible():
+                self._schedule_visible_refresh()
+            return
         if self._board.is_dragging and self._cards_library_root == self._current_library_root:
             self._loading = False
             self._pending_index_refresh = True
@@ -607,6 +614,12 @@ class PeopleDashboardWidget(QWidget):
         retryable: bool,
     ) -> None:
         if generation != self._load_generation:
+            return
+        if index_version < self._index_version:
+            self._loading = False
+            self._pending_index_refresh = True
+            if self.isVisible():
+                self._schedule_visible_refresh()
             return
         self._loading = False
         self._load_failure_retryable = retryable

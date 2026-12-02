@@ -10,7 +10,7 @@ class PetAssetRepositoryPort(Protocol):
     """Asset-index boundary used by the Pets bounded context."""
 
     def get_rows_by_ids(self, asset_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
-        """Return asset rows keyed by asset id."""
+        """Return rows keyed by asset ID, preferring active over deleted copies."""
 
     def read_rows_by_pet_status(
         self,

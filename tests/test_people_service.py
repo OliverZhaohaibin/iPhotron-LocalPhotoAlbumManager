@@ -46,6 +46,7 @@ from iPhoto.pets.repository import PetRepository
 from iPhoto.pets.repository_utils import utc_now_iso
 from iPhoto.pets.service import pet_library_paths
 from iPhoto.recognition.operation_journal import RecognitionOperationJournal
+from iPhoto.utils.hashutils import compute_file_id
 from iPhoto.utils.pathutils import ensure_work_dir
 
 
@@ -227,6 +228,107 @@ def test_trashed_person_cover_uses_remaining_photo_and_survives_restore(
     assert service.list_clusters()[0].asset_count == 2
     pets.shutdown()
     service.shutdown()
+
+
+def test_restoring_one_duplicate_recovers_person_and_group_covers(tmp_path: Path) -> None:
+    library_root = tmp_path / "Library"
+    first = _write_image(library_root, "album/first.jpg")
+    second = _write_image(library_root, "album/second.jpg")
+    assert compute_file_id(first) == compute_file_id(second)
+    asset_id = f"as_{compute_file_id(first)}"
+    assets = get_global_repository(library_root)
+    assets.write_rows(
+        [
+            {"id": asset_id, "rel": f"album/{path.name}", "face_status": "done"}
+            for path in (first, second)
+        ]
+    )
+    service = create_people_service(library_root)
+    pets = create_pet_service(library_root)
+    try:
+        repository = service.repository()
+        assert repository is not None
+        crop = _write_image(repository.db_path.parent, "thumbnails/cover.jpg")
+        repository.replace_all(
+            [
+                replace(
+                    _face_record(
+                        face_id=f"face-{key}",
+                        asset_id=asset_id,
+                        asset_rel="album/first.jpg",
+                        person_id=f"person-{key}",
+                    ),
+                    thumbnail_path="thumbnails/cover.jpg",
+                )
+                for key in ("a", "b")
+            ],
+            [
+                _person_record(
+                    person_id=f"person-{key}", key_face_id=f"face-{key}", face_count=1, name=name
+                )
+                for key, name in (("a", "Alice"), ("b", "Bob"))
+            ],
+        )
+        assert service.set_cluster_cover("person-a", "face-a")
+        group = service.create_group(["person-a", "person-b"])
+        assert group is not None
+        assert service.set_group_cover(group.group_id, asset_id)
+        state = repository.state_repository
+        saved_cover = state.get_person_cover("person-a")
+        queries = RecognitionQueryService(library_root, people_service=service, pet_service=pets)
+        trash_root = library_root / RECENTLY_DELETED_DIR_NAME
+        trash_root.mkdir()
+        lifecycle = LibraryAssetLifecycleService(
+            library_root, scan_service=SimpleNamespace(pair_album=lambda _root: [])
+        )
+
+        def move(source: Path, target: Path, *, restore: bool = False) -> None:
+            source.rename(target)
+            outcome = lifecycle.apply_move(
+                moved=[(source, target)],
+                source_root=source.parent,
+                destination_root=target.parent,
+                trash_root=trash_root,
+                is_restore=restore,
+            )
+            assert outcome.source_index_ok and outcome.destination_index_ok
+            queries.invalidate()
+
+        move(second, trash_root / second.name)
+        assert queries.load_dashboard().people[0].asset_count == 1
+        move(first, trash_root / first.name)
+        deleted = queries.load_dashboard()
+        assert all(
+            summary.asset_count == 0 and summary.thumbnail_path is None for summary in deleted.people
+        )
+        assert deleted.groups[0].cover_asset_path is None
+
+        move(trash_root / first.name, first, restore=True)
+
+        assert assets.get_rows_by_rels(["album/first.jpg"])["album/first.jpg"]["is_deleted"] == 0
+        deleted_rel = f"{RECENTLY_DELETED_DIR_NAME}/second.jpg"
+        assert assets.get_rows_by_rels([deleted_rel])[deleted_rel]["is_deleted"] == 1
+        restored = queries.load_dashboard()
+        assert {summary.name for summary in restored.people} == {"Alice", "Bob"}
+        assert all(
+            summary.asset_count == 1 and summary.thumbnail_path == crop for summary in restored.people
+        )
+        assert service.cluster_asset_ids("person-a") == [asset_id]
+        assert service.group_asset_ids(group.group_id) == [asset_id]
+        assert restored.groups[0].asset_count == 1
+        assert restored.groups[0].cover_asset_path == first
+        assert service.get_group_summary(group.group_id).cover_asset_path == first
+        assert state.get_person_cover("person-a") == saved_cover
+        assert repository.get_group_cover_asset_id(group.group_id) == asset_id
+        restarted = create_people_service(library_root)
+        try:
+            assert all(summary.thumbnail_path == crop for summary in restarted.list_clusters())
+            assert restarted.list_groups()[0].cover_asset_path == first
+        finally:
+            restarted.shutdown()
+    finally:
+        pets.shutdown()
+        service.shutdown()
 
 
 @pytest.mark.parametrize("missing", [False, True])

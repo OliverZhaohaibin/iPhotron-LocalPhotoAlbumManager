@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from iPhoto.sqlite_utils import configure_sqlite_connection, connect_sqlite
-from iPhoto.recognition.restore_snapshot import capture_snapshot
+from iPhoto.recognition.restore_snapshot import capture_snapshot, capture_commit
 from iPhoto.recognition.promotion import (
     PROMOTION_CONFIRMED,
     PROMOTION_LEGACY_VISIBLE,
@@ -456,6 +456,8 @@ class PetStateRepository:
         restore_snapshot_source: sqlite3.Connection | None = None,
         restore_asset_ids: Iterable[str] = (),
         restore_completed_assets: Iterable[str] = (),
+        restore_revoked_assets: Iterable[str] = (),
+        restore_commit_payload: dict | None = None,
     ) -> None:
         self.initialize()
         timestamp = utc_now_iso()
@@ -671,7 +673,16 @@ class PetStateRepository:
                 capture_snapshot(
                     restore_snapshot_source, conn, ("pet_detections", "pets"),
                     scope_assets=tuple(restore_asset_ids), completed_assets=restore_completed_assets,
+                    revoked_assets=restore_revoked_assets,
+                    scope_owners=replaced_ids,
                 )
+                if restore_commit_payload is not None:
+                    capture_commit(
+                        conn, restore_commit_payload,
+                        state_synced=restore_commit_payload.get("operation_kind") not in {
+                            "pet_move_detection_new", "pet_move_detection", "pet_delete_detection",
+                        },
+                    )
             conn.commit()
 
     def ensure_runtime_candidates(

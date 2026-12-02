@@ -175,11 +175,12 @@ class PetService:
         if self._library_root is None:
             return None
         root_dir = ensure_work_dir(self._library_root) / "pets"
+        coordinator = self._ensure_mutation_coordinator()
         self._repository = PetRepository(
             root_dir / "pet_index.db",
             root_dir / "pet_state.db",
-            mutation_coordinator=self._ensure_mutation_coordinator(),
-            is_cancelled=lambda: self._shutdown,
+            mutation_coordinator=coordinator,
+            is_cancelled=lambda: self._shutdown or self._mutation_coordinator is not coordinator,
         )
         return self._repository
 
@@ -410,8 +411,8 @@ class PetService:
         normalized = normalize_pet_status(status)
         if normalized is None:
             return False
-        asset_repository.update_pet_status(asset_id, normalized)
-        return True
+        coordinator = self.coordinator
+        return bool(coordinator and coordinator.mark_asset_status(asset_id, normalized))
 
     def _valid_asset_ids(self, asset_ids: list[str], *, include_unknown: bool = False) -> list[str]:
         if self._library_root is None or not asset_ids:

@@ -103,8 +103,10 @@ class PetScanSession:
             detections,
             pets,
             sync_runtime_state=False,
+            completed_asset_ids=(result.asset_id for result in self._staged_results if result.asset_id),
         )
         try:
+            repository.recover_pending_runtime_state_syncs()
             repository.sync_runtime_state()
         except Exception:
             rollback_thumbnail_paths = repository.replace_all(

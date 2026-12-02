@@ -272,6 +272,26 @@ scoped to changed assets and reuses the native/state connections. Detector and
 clustering metadata must survive too, so cache reconstruction does not schedule
 an unnecessary detector upgrade. Empty cards are excluded only at the dashboard
 boundary; pins and identity choices remain available.
+Profile-only consolidation also copies its affected owner records and consumes
+their durable queue seeds when no detection changed asset membership.
+
+Fact replacement includes every explicit changed/retired asset, including assets
+with no surviving runtime rows. Completion and revocation are independent:
+only successful automatic results establish versioned completion evidence;
+retry/failed/stale and retired assets revoke it. Existing detections and identity
+edits do not establish success. Completion records are tied to the detector
+pipeline target. Ambiguous legacy records retain displayable history but keep
+the existing recognition activation gate on media return.
+Explicit service retry/skipped requests also journal completion revocation
+before writing the asset status, including headless callers.
+
+Native writes require the explicit projection readiness marker and completion
+of any projection journal head. Binding an empty runtime does not admit writes
+over existing durable data. Foreground desktop calls use saved read projections
+and return busy for mutations while a background reader prepares the runtime.
+Durable operation receipts allow state-synced commits to recover after runtime
+cache removal. If a not-yet-persisted batch is lost too, its journal still applies
+retirement and requeues only its affected assets without claiming completion.
 
 User mutations include rename, hide/unhide, merge, set cover, delete a rejected
 detection, move a detection to another pet, and move a detection into a new pet.
@@ -317,6 +337,14 @@ coerced into a face or person record.
   [persistence model](../architecture.md#persistence-model) for pin storage.
 
 ## Focused Verification
+
+Durable restore fault injection and status/admission coverage use disposable
+libraries and require no inference models:
+
+```bash
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/test_recognition_restore_consistency.py
+IPHOTO_RUN_PETS_SCALE_CONTRACT=1 QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/contracts/test_pets_scale_contract.py
+```
 
 ```bash
 .venv/bin/python -m pytest -q tests/test_pet_service.py

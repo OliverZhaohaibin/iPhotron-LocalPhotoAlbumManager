@@ -37,12 +37,13 @@ from .repository import (
     PetRepository,
 )
 from .scan_session import PetScanSession
-from .status import PET_STATUS_DONE, PET_STATUS_FAILED, PET_STATUS_PENDING, PET_STATUS_RETRY
+from .status import PET_STATUS_DONE, PET_STATUS_FAILED, PET_STATUS_PENDING, PET_STATUS_RETRY, PET_STATUS_SKIPPED
 
 LOGGER = get_logger()
 _PeopleBoxes = dict[str, tuple[tuple[int, int, int, int], ...]]
 
 _PET_JOURNAL_KINDS = {
+    "pet_asset_status",
     "pet_scan_commit",
     "pet_rename",
     "pet_hide",
@@ -126,6 +127,8 @@ class PetIndexCoordinator(QObject):
             with self._journal.try_mutation_scope() as acquired:
                 if not acquired:
                     return
+                if not self._journal.projections_ready():
+                    return
                 head = self._journal.unfinished_head()
                 if head is not None and str(head.kind).endswith("_restore_projection"):
                     return
@@ -161,6 +164,28 @@ class PetIndexCoordinator(QObject):
         with self._journal.execution_lock:
             self._asset_repository = asset_repository
 
+    def mark_asset_status(self, asset_id: str, status: str) -> bool:
+        if not asset_id or status not in {PET_STATUS_RETRY, PET_STATUS_SKIPPED}:
+            return False
+        with self._journal.try_mutation_scope() as acquired:
+            if (not acquired or self._shutdown_requested or self._asset_repository is None
+                    or not self._ensure_recovered_locked()):
+                return False
+            payload = {"asset_id": asset_id, "status": status}
+            operation_id = self._try_prepare_operation_locked("pet_asset_status", payload)
+            if operation_id is None:
+                return False
+            self._apply_asset_status(payload)
+            self._journal.transition(operation_id, "finalized")
+            return True
+
+    def _apply_asset_status(self, payload) -> None:
+        if self._asset_repository is None:
+            raise RuntimeError("Pets asset status recovery requires an asset repository")
+        asset_id = str(payload["asset_id"])
+        self._repository().capture_restore_snapshot((), revoked_assets=(asset_id,))
+        self._asset_repository.update_pet_status(asset_id, str(payload["status"]))
+
     def submit_detected_batch(
         self,
         detected_results: Iterable[DetectedAssetPets],
@@ -178,7 +203,10 @@ class PetIndexCoordinator(QObject):
         failed_asset_ids: Iterable[str] = (),
     ) -> PetSnapshotEvent | None:
         detected_batch = list(detected_results)
-        if not detected_batch:
+        terminal_failed_ids = list(
+            dict.fromkeys(str(value) for value in failed_asset_ids if value)
+        )
+        if not detected_batch and not terminal_failed_ids:
             return None
 
         with self._journal.try_mutation_scope() as acquired:
@@ -240,9 +268,6 @@ class PetIndexCoordinator(QObject):
                         )
                     )
                 detected_batch = revalidated_batch
-            terminal_failed_ids = list(
-                dict.fromkeys(str(value) for value in failed_asset_ids if value)
-            )
             session = PetScanSession()
             done_ids, retry_ids = session.stage_detection_results(detected_batch)
             terminal_failed_set = set(terminal_failed_ids)
@@ -1039,6 +1064,10 @@ class PetIndexCoordinator(QObject):
             raise last_error
 
     def _recover_registered_pet_operation(self, operation) -> bool:
+        if operation.kind == "pet_asset_status":
+            self._apply_asset_status(operation.payload)
+            self._journal.transition(operation.operation_id, "finalized")
+            return True
         if operation.kind == "recognition_merge" and (
             _legacy_pet_identity_id(operation.payload.get("source")) is None
             or _legacy_pet_identity_id(operation.payload.get("target")) is None
@@ -1096,6 +1125,11 @@ class PetIndexCoordinator(QObject):
             payload = operation.payload
             runtime_commit = repository.get_runtime_commit(operation.operation_id)
             if runtime_commit is None:
+                self._mark_pending_asset_ids(list(dict.fromkeys((
+                    *payload.get("done_asset_ids", ()), *payload.get("retired_asset_ids", ()),
+                ))))
+                self._mark_retry_asset_ids(list(payload.get("retry_asset_ids", ())))
+                self._mark_failed_asset_ids(list(payload.get("failed_asset_ids", ())))
                 self._cleanup_thumbnail_paths(
                     Path(str(value))
                     for value in payload.get("published_thumbnail_paths", ())

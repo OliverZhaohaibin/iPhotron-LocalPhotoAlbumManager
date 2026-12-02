@@ -2,12 +2,97 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 from typing import Iterable
 
 from iPhoto.sqlite_utils import configure_sqlite_connection, connect_sqlite
+
+_PROJECTION_VERSION = 1
+COMPLETION_EVIDENCE_VERSION = 1
+
+
+class ProjectionNotReadyError(RuntimeError):
+    """Native writes must wait for the background projection reader."""
+
+
+def projection_ready(runtime: sqlite3.Connection) -> bool:
+    if not runtime.execute(
+        "SELECT 1 FROM sqlite_master WHERE name = 'recognition_projection_meta'"
+    ).fetchone():
+        return False
+    row = runtime.execute(
+        "SELECT value FROM recognition_projection_meta WHERE key = 'ready'"
+    ).fetchone()
+    return row is not None and int(row[0]) == _PROJECTION_VERSION
+
+
+def require_projection_ready(runtime: sqlite3.Connection) -> None:
+    if not projection_ready(runtime):
+        raise ProjectionNotReadyError("Recognition projection recovery must finish before writing")
+
+
+def _mark_projection_ready(runtime: sqlite3.Connection) -> None:
+    runtime.execute(
+        "CREATE TABLE IF NOT EXISTS recognition_projection_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)"
+    )
+    runtime.execute(
+        "INSERT OR REPLACE INTO recognition_projection_meta VALUES ('ready', ?)",
+        (_PROJECTION_VERSION,),
+    )
+
+
+def _projection_empty(source, state, tables) -> bool:
+    return not any(
+        conn.execute(f"SELECT 1 FROM {_quote(table)} LIMIT 1").fetchone()
+        for conn, table in (
+            (source, tables[0]),
+            (state, "restore_" + tables[0]),
+            (state, "recognition_restore_assets"),
+            (state, "restore_" + tables[1]),
+            (state, "recognition_restore_commits"),
+            *((state, "restore_" + table) for table in _metadata_tables(source)),
+        )
+    )
+
+
+def bootstrap_empty_projection(source, state, tables, coordinator) -> bool:
+    """Binding may establish schema-only readiness, never replay/backfill rows."""
+    scope = coordinator.try_mutation_scope() if coordinator is not None else nullcontext(True)
+    with scope as acquired:
+        if not acquired:
+            return False
+        if projection_ready(source):
+            return True
+        if not _projection_empty(source, state, tables):
+            return False
+        with source:
+            _mark_projection_ready(source)
+        return True
+
+
+def library_projections_ready(root: Path) -> bool:
+    """An O(1) admission check, including contexts not yet bound by the session."""
+    from iPhoto.utils.pathutils import resolve_work_dir
+
+    work = resolve_work_dir(root)
+    if work is None:
+        return True
+    for folder, runtime_name, state_name in (
+        ("faces", "face_index.db", "face_state.db"),
+        ("pets", "pet_index.db", "pet_state.db"),
+    ):
+        runtime_path, state_path = work / folder / runtime_name, work / folder / state_name
+        if not runtime_path.is_file() and not state_path.is_file():
+            continue
+        if not runtime_path.is_file():
+            return False
+        with closing(connect_sqlite(runtime_path)) as runtime:
+            if not projection_ready(runtime):
+                return False
+    return True
 
 
 class RestoreCancelledError(RuntimeError):
@@ -81,9 +166,25 @@ def ensure_restore_schema(
                 )
     state.execute("""
         CREATE TABLE IF NOT EXISTS recognition_restore_assets (
-            asset_id TEXT PRIMARY KEY, completed INTEGER NOT NULL DEFAULT 1
+            asset_id TEXT PRIMARY KEY, completed INTEGER NOT NULL DEFAULT 0,
+            evidence_version INTEGER NOT NULL DEFAULT 0,
+            pipeline_version TEXT NOT NULL DEFAULT ''
         )
     """)
+    if "evidence_version" not in {
+        row[1] for row in state.execute("PRAGMA table_info(recognition_restore_assets)")
+    }:
+        # Older snapshots conflated observations/edits with successful inference.
+        # Keep their facts, but never upgrade that ambiguous completion evidence.
+        state.execute(
+            "ALTER TABLE recognition_restore_assets ADD COLUMN evidence_version INTEGER NOT NULL DEFAULT 0"
+        )
+    if "pipeline_version" not in {
+        row[1] for row in state.execute("PRAGMA table_info(recognition_restore_assets)")
+    }:
+        state.execute(
+            "ALTER TABLE recognition_restore_assets ADD COLUMN pipeline_version TEXT NOT NULL DEFAULT ''"
+        )
     state.execute("""
         CREATE TABLE IF NOT EXISTS recognition_restore_meta (
             key TEXT PRIMARY KEY, value INTEGER NOT NULL
@@ -96,6 +197,21 @@ def ensure_restore_schema(
             box_w INTEGER NOT NULL, box_h INTEGER NOT NULL
         )
     """)
+    state.execute("""
+        CREATE TABLE IF NOT EXISTS recognition_restore_commits (
+            operation_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL,
+            state_synced INTEGER NOT NULL, sequence INTEGER NOT NULL DEFAULT 0
+        )
+    """)
+    if "sequence" not in {
+        row[1] for row in state.execute("PRAGMA table_info(recognition_restore_commits)")
+    }:
+        state.execute(
+            "ALTER TABLE recognition_restore_commits ADD COLUMN sequence INTEGER NOT NULL DEFAULT 0"
+        )
+    state.execute(
+        "CREATE INDEX IF NOT EXISTS restore_commits_sequence ON recognition_restore_commits(sequence)"
+    )
     state.execute(
         "CREATE INDEX IF NOT EXISTS restore_crops_asset ON recognition_restore_crops(asset_id)"
     )
@@ -118,7 +234,7 @@ def capture_metadata(source, state, *, assets=None, owners=None, is_cancelled=No
             if values is None
             else [tuple(values)[start : start + 900] for start in range(0, len(values), 900)]
         )
-        with state:
+        with _state_transaction(state):
             for chunk in chunks:
                 where = (
                     ""
@@ -136,19 +252,85 @@ def capture_metadata(source, state, *, assets=None, owners=None, is_cancelled=No
                     )
 
 
+def _state_transaction(state):
+    # State repositories may already own the transaction containing user choices.
+    # A nested connection context would commit those choices before metadata/facts.
+    return nullcontext() if state.in_transaction else state
+
+
+def update_completion(
+    state, *, completed_assets=(), revoked_assets=(), pipeline_version=""
+) -> None:
+    completed = set(str(value) for value in completed_assets if value)
+    revoked = set(str(value) for value in revoked_assets if value)
+    if completed & revoked:
+        raise ValueError("An asset cannot complete and revoke recognition in one commit")
+    state.executemany(
+        "INSERT OR REPLACE INTO recognition_restore_assets(asset_id, completed, evidence_version) VALUES (?, 0, ?)",
+        ((value, COMPLETION_EVIDENCE_VERSION) for value in revoked),
+    )
+    state.executemany(
+        "INSERT OR REPLACE INTO recognition_restore_assets(asset_id, completed, evidence_version, pipeline_version) VALUES (?, 1, ?, ?)",
+        ((value, COMPLETION_EVIDENCE_VERSION, pipeline_version) for value in completed),
+    )
+
+
+def capture_commit(state, payload, *, state_synced: bool = True) -> None:
+    """The receipt is committed with facts, before the runtime sync acknowledgment."""
+    operation_id = str(payload.get("operation_id") or "")
+    if not operation_id:
+        return
+    # Keep pruning on a small covering index. OFFSET on the payload table reads
+    # up to 1000 large JSON rows on every batch and evicts hot fact/state pages.
+    sequence = int(
+        state.execute(
+            "SELECT COALESCE(MAX(sequence), 0) + 1 FROM recognition_restore_commits"
+        ).fetchone()[0]
+    )
+    state.execute(
+        "INSERT OR REPLACE INTO recognition_restore_commits(operation_id, payload_json, state_synced, sequence) VALUES (?, ?, ?, ?)",
+        (
+            operation_id,
+            json.dumps(payload, sort_keys=True, separators=(",", ":")),
+            int(state_synced),
+            sequence,
+        ),
+    )
+    state.execute(
+        "DELETE FROM recognition_restore_commits WHERE sequence <= ?",
+        (sequence - 1000,),
+    )
+
+
 def capture_snapshot(
     source: sqlite3.Connection,
     state: sqlite3.Connection,
     tables: tuple[str, str],
     *,
     completed_assets: Iterable[str] = (),
+    revoked_assets: Iterable[str] = (),
     scope_assets: Iterable[str] | None = None,
+    scope_owners: Iterable[str] = (),
     is_cancelled=None,
 ) -> None:
     """Refresh committed assets without scanning unrelated native detections."""
     facts, identities = tables
     owner_column = "person_id" if facts == "faces" else "pet_id"
     completed = set(str(value) for value in completed_assets if value)
+    revoked = set(str(value) for value in revoked_assets if value)
+    owner_scope = set(str(value) for value in scope_owners if value)
+    pipeline_version = ""
+    if completed and facts == "pet_detections":
+        metadata = dict(
+            source.execute(
+                "SELECT key, value FROM scan_metadata WHERE key IN ('detector_migration_target', 'detector_pipeline_version')"
+            )
+        )
+        pipeline_version = (
+            metadata.get("detector_migration_target")
+            or metadata.get("detector_pipeline_version")
+            or ""
+        )
     scope = (
         None
         if scope_assets is None
@@ -166,11 +348,25 @@ def capture_snapshot(
                 state,
                 tables,
                 scope_assets=values,
-                completed_assets=values,
                 is_cancelled=is_cancelled,
             )
         capture_metadata(source, state, is_cancelled=is_cancelled)
-        with state:
+        if owner_scope:
+            capture_snapshot(
+                source,
+                state,
+                tables,
+                scope_assets=(),
+                scope_owners=owner_scope,
+                is_cancelled=is_cancelled,
+            )
+        with _state_transaction(state):
+            update_completion(
+                state,
+                completed_assets=completed,
+                revoked_assets=revoked,
+                pipeline_version=pipeline_version,
+            )
             state.execute(
                 "INSERT OR REPLACE INTO recognition_restore_meta VALUES ('backfilled', 1)"
             )
@@ -195,16 +391,17 @@ def capture_snapshot(
     # Keep one bounded batch per asset scope. Full replacement is already bounded
     # by its owning snapshot workflow; incremental Pet commits pass only changed IDs.
     fact_rows = list(select_rows(source, facts, "asset_id", scope))
-    current_assets = {str(row["asset_id"]) for row in fact_rows if row["asset_id"]}
-    replaced = completed | current_assets
-    owners = {str(row[owner_column]) for row in fact_rows if row[owner_column]}
+    # The explicit fact scope includes assets with *no* remaining runtime rows
+    # (retirement or a successful empty result). Completion is independent.
+    replaced = set(scope)
+    owners = owner_scope | {str(row[owner_column]) for row in fact_rows if row[owner_column]}
     for row in select_rows(state, "restore_" + facts, "asset_id", replaced):
         if row[owner_column]:
             owners.add(str(row[owner_column]))
     identity_rows = list(
         select_rows(source, identities, owner_column, None if scope is None else owners)
     )
-    with state:
+    with _state_transaction(state):
         state.executemany(
             f"DELETE FROM {_quote('restore_' + facts)} WHERE asset_id = ?",
             ((value,) for value in replaced),
@@ -257,11 +454,13 @@ def capture_snapshot(
                     f"DELETE FROM {_quote('restore_' + identities)} WHERE {_quote(owner_column)} = ?",
                     (owner,),
                 )
-        state.executemany(
-            "INSERT OR REPLACE INTO recognition_restore_assets(asset_id) VALUES (?)",
-            ((value,) for value in replaced),
+        update_completion(
+            state,
+            completed_assets=completed,
+            revoked_assets=revoked,
+            pipeline_version=pipeline_version,
         )
-    capture_metadata(source, state, assets=scope, owners=owners, is_cancelled=is_cancelled)
+        capture_metadata(source, state, assets=scope, owners=owners, is_cancelled=is_cancelled)
 
 
 def restore_projection(
@@ -286,10 +485,114 @@ def restore_projection(
                 _check_cancelled(is_cancelled)
                 target.executemany(sql, (tuple(row) for row in rows))
         marker = "people_runtime_commits" if tables[0] == "faces" else "pet_runtime_commits"
-        target.execute(
-            f"INSERT OR IGNORE INTO {_quote(marker)} (operation_id, payload_json, state_synced, created_at, updated_at) "
-            "VALUES ('restore-projection', '{}', 1, datetime('now'), datetime('now'))"
+        for row in state.execute(
+            "SELECT operation_id, payload_json, state_synced FROM recognition_restore_commits ORDER BY rowid"
+        ):
+            target.execute(
+                f"INSERT OR IGNORE INTO {_quote(marker)} (operation_id, payload_json, state_synced, created_at, updated_at) "
+                "VALUES (?, ?, ?, datetime('now'), datetime('now'))",
+                tuple(row),
+            )
+
+
+def _prepare_projection_contents(runtime, saved, tables, *, is_cancelled=None):
+    if projection_ready(runtime):
+        return
+    marker = "people_runtime_commits" if tables[0] == "faces" else "pet_runtime_commits"
+    scope = set()
+    owner_scope = set()
+    statuses = {}
+    for row in runtime.execute(f"SELECT payload_json FROM {marker} ORDER BY rowid"):
+        _check_cancelled(is_cancelled)
+        # Also repair v1 snapshots whose sync acknowledgment preceded this fix.
+        # Only explicit mutation scopes may remove saved history; absent media
+        # and a merely nonempty runtime never imply retirement or completion.
+        payload = json.loads(row[0])
+        scope.update(payload.get("changed_asset_ids", ()))
+        scope.update(payload.get("retired_asset_ids", ()))
+        owner_scope.update(payload.get("affected_pet_ids", payload.get("changed_person_ids", ())))
+        for value in (
+            *payload.get("revoked_asset_ids", ()),
+            *payload.get("retry_asset_ids", ()),
+            *payload.get("retired_asset_ids", ()),
+        ):
+            statuses[value] = False
+        if payload.get("completion_evidence_version") == COMPLETION_EVIDENCE_VERSION:
+            for value in payload.get("done_asset_ids", ()):
+                statuses[value] = True
+    values = tuple(scope)
+    for start in range(0, len(values), 256):
+        capture_snapshot(
+            runtime,
+            saved,
+            tables,
+            scope_assets=values[start : start + 256],
+            is_cancelled=is_cancelled,
         )
+    owners = tuple(owner_scope)
+    for start in range(0, len(owners), 256):
+        capture_snapshot(
+            runtime,
+            saved,
+            tables,
+            scope_assets=(),
+            scope_owners=owners[start : start + 256],
+            is_cancelled=is_cancelled,
+        )
+    with saved:
+        # Completion is already durable on a receipt-backed replay. Native
+        # markers are used here only for revocations; upgrading old successes
+        # would give them an unverified detector pipeline contract.
+        update_completion(
+            saved, revoked_assets=(value for value, done in statuses.items() if not done)
+        )
+    # Replay is a transaction: cancellation/crash cannot publish a partial runtime.
+    # Existing rows may be an interrupted legacy backfill; they never prove ready.
+    restore_projection(runtime, saved, tables, is_cancelled=is_cancelled)
+    capture_snapshot(runtime, saved, tables, is_cancelled=is_cancelled)
+    _check_cancelled(is_cancelled)
+    with runtime:
+        _mark_projection_ready(runtime)
+
+
+def _reconcile_lost_commit(runtime, saved, tables, operation) -> None:
+    expected_kind = "people_scan_commit" if tables[0] == "faces" else "pet_scan_commit"
+    if str(operation.kind) != expected_kind:
+        return
+    marker = "people_runtime_commits" if tables[0] == "faces" else "pet_runtime_commits"
+    if runtime.execute(
+        f"SELECT 1 FROM {marker} WHERE operation_id = ?", (operation.operation_id,)
+    ).fetchone():
+        return
+    if saved.execute(
+        "SELECT 1 FROM recognition_restore_commits WHERE operation_id = ?",
+        (operation.operation_id,),
+    ).fetchone():
+        return
+    payload = operation.payload
+    # Native commit and durable sync can be separated by a crash followed by
+    # external cache removal. The journal's explicit retirement still applies;
+    # absent a receipt, the lost batch cannot claim successful completion.
+    with saved:
+        retired = tuple(payload.get("retired_asset_ids", ()))
+        saved.executemany(
+            f"DELETE FROM {_quote('restore_' + tables[0])} WHERE asset_id = ?",
+            ((value,) for value in retired),
+        )
+        update_completion(
+            saved,
+            revoked_assets=(
+                *payload.get("done_asset_ids", ()),
+                *payload.get("retry_asset_ids", ()),
+                *payload.get("failed_asset_ids", ()),
+                *retired,
+            ),
+        )
+        if tables[0] == "pet_detections":
+            saved.executemany(
+                "UPDATE restore_pet_detections SET is_stale = 1, stale_reason = 'runtime_commit_lost' WHERE asset_id = ?",
+                ((value,) for value in payload.get("done_asset_ids", ())),
+            )
 
 
 def prepare_projection(
@@ -300,96 +603,73 @@ def prepare_projection(
     *,
     kind: str,
     is_cancelled=None,
-) -> None:
-    """Backfill/rebuild under the same lease and recovery journal as native writes."""
+    allow_bulk: bool = True,
+) -> bool:
+    """Only a completed, journaled replay admits writes; reads can use saved rows."""
     _check_cancelled(is_cancelled)
-    ensure_restore_schema(source, state, tables)
     operation_kind = f"{kind}_restore_projection"
 
-    def apply() -> None:
-        if source.execute(f"SELECT 1 FROM {_quote(tables[0])} LIMIT 1").fetchone():
-            capture_snapshot(source, state, tables, is_cancelled=is_cancelled)
-        else:
-            restore_projection(source, state, tables, is_cancelled=is_cancelled)
+    if coordinator is None:
+        # Unbound helpers may read saved rows. Only the session's background
+        # reader may replay a nonempty projection under its lease/journal.
+        return bootstrap_empty_projection(source, state, tables, None)
 
-    # Recovery must open fresh handles: the first caller may have already closed.
-    source_path = Path(source.execute("PRAGMA database_list").fetchone()[2])
-    state_path = Path(state.execute("PRAGMA database_list").fetchone()[2])
-
-    def recover(operation) -> bool:
-        with coordinator.restore_projection_scope():
-            with (
-                closing(connect_sqlite(source_path)) as runtime,
-                closing(connect_sqlite(state_path)) as saved,
-            ):
-                runtime.row_factory = saved.row_factory = sqlite3.Row
-                if runtime.execute(f"SELECT 1 FROM {_quote(tables[0])} LIMIT 1").fetchone():
-                    capture_snapshot(runtime, saved, tables, is_cancelled=is_cancelled)
-                else:
-                    restore_projection(runtime, saved, tables, is_cancelled=is_cancelled)
-            coordinator.transition(operation.operation_id, "finalized")
-            return True
-
-    # Repository instances are short-lived; recovery registrations are library-scoped.
-    with coordinator.execution_lock:
-        registered = getattr(coordinator, "_restore_projection_handlers", None)
-        if registered is None:
-            registered = set()
-            coordinator._restore_projection_handlers = registered
-        key = (operation_kind, source_path, state_path)
-        if key not in registered:
-            coordinator.register_recovery_handler({operation_kind}, recover)
-            registered.add(key)
+    nested = coordinator.mutation_active and not coordinator.projection_work_active
+    allow_bulk = allow_bulk and not nested and coordinator.projection_work_allowed
     with coordinator.try_mutation_scope() as acquired:
         if not acquired:
-            return
+            return False
         pending = coordinator.unfinished_head()
+        if projection_ready(source) and (pending is None or str(pending.kind) != operation_kind):
+            return True
+        if pending is None and _projection_empty(source, state, tables):
+            # Schema-only bootstrap has no projection to replay or recover.
+            with source:
+                _mark_projection_ready(source)
+            return True
+        if not allow_bulk:
+            return False
+
+        source_path = Path(source.execute("PRAGMA database_list").fetchone()[2])
+        state_path = Path(state.execute("PRAGMA database_list").fetchone()[2])
+
+        def recover(operation) -> bool:
+            with coordinator.restore_projection_scope():
+                with (
+                    closing(connect_sqlite(source_path)) as runtime,
+                    closing(connect_sqlite(state_path)) as saved,
+                ):
+                    runtime.row_factory = saved.row_factory = sqlite3.Row
+                    _prepare_projection_contents(runtime, saved, tables, is_cancelled=is_cancelled)
+                coordinator.transition(operation.operation_id, "finalized")
+                return True
+
+        coordinator.register_projection_recovery(operation_kind, recover)
         if pending is not None:
-            if str(pending.kind) == operation_kind:
-                recover(pending)
-            else:
-                marker = "people_runtime_commits" if kind == "people" else "pet_runtime_commits"
-                if not source.execute(f"SELECT 1 FROM {_quote(marker)} LIMIT 1").fetchone():
-                    # The owning mutation already holds the journal lease. Cache
-                    # reconstruction is part of that operation's recoverable apply.
-                    restore_projection(source, state, tables, is_cancelled=is_cancelled)
-            return
-        has_native = source.execute(f"SELECT 1 FROM {_quote(tables[0])} LIMIT 1").fetchone()
-        backfilled = state.execute(
-            "SELECT value FROM recognition_restore_meta WHERE key = 'backfilled'"
-        ).fetchone()
-        if has_native and backfilled:
-            return
-        marker = "people_runtime_commits" if kind == "people" else "pet_runtime_commits"
-        if not has_native and source.execute(f"SELECT 1 FROM {_quote(marker)} LIMIT 1").fetchone():
-            return
-        if (
-            not has_native
-            and not state.execute(
-                f"SELECT 1 FROM {_quote('restore_' + tables[0])} LIMIT 1"
-            ).fetchone()
-            and not state.execute("SELECT 1 FROM recognition_restore_assets LIMIT 1").fetchone()
-        ):
-            return
+            with coordinator.restore_projection_scope():
+                if str(pending.kind) == operation_kind:
+                    recover(pending)
+                else:
+                    # Projection recovery is part of the unfinished operation's
+                    # lease. Its owning handler runs only after both contexts
+                    # are ready; it must not finalize against a partial runtime.
+                    _reconcile_lost_commit(source, state, tables, pending)
+                    _prepare_projection_contents(source, state, tables, is_cancelled=is_cancelled)
+            return projection_ready(source)
         operation_id = coordinator.try_prepare(operation_kind, {})
         if operation_id is None:
-            return
+            return False
         with coordinator.restore_projection_scope():
-            apply()
+            _prepare_projection_contents(source, state, tables, is_cancelled=is_cancelled)
             coordinator.transition(operation_id, "finalized")
+        return True
 
 
 def open_snapshot_read(
     runtime: sqlite3.Connection, state_path: Path | None, tables: tuple[str, str]
 ) -> sqlite3.Connection:
     """Use durable rows if the rebuildable projection is temporarily absent."""
-    if (
-        state_path is None
-        or runtime.execute(f"SELECT 1 FROM {_quote(tables[0])} LIMIT 1").fetchone()
-    ):
-        return runtime
-    marker = "people_runtime_commits" if tables[0] == "faces" else "pet_runtime_commits"
-    if runtime.execute(f"SELECT 1 FROM {_quote(marker)} LIMIT 1").fetchone():
+    if state_path is None or projection_ready(runtime):
         return runtime
     saved = connect_sqlite(state_path, check_same_thread=False)
     saved.row_factory = sqlite3.Row

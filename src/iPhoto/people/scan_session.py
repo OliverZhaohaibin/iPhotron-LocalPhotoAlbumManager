@@ -185,6 +185,7 @@ class FaceScanSession:
         clustered_faces: list[FaceRecord] | None = None,
         persons: list[PersonRecord] | None = None,
         operation_id: str | None = None,
+        revoked_asset_ids: Iterable[str] = (),
     ) -> bool:
         """Commit one unified People snapshot for this scan session."""
 
@@ -212,6 +213,8 @@ class FaceScanSession:
             sync_runtime_state=False,
             operation_id=operation_id,
             operation_kind="people_scan_commit",
+            completed_asset_ids=tuple(self._faces_by_asset_id),
+            revoked_asset_ids=revoked_asset_ids,
             scan_changes=(
                 self._snapshot_changes(previous_faces, previous_persons, clustered_faces, persons)
                 if operation_id is not None else None
@@ -224,7 +227,10 @@ class FaceScanSession:
             else:
                 if state_repository is not None and clustered_faces:
                     state_repository.sync_scan_results(persons, clustered_faces)
-                repository.capture_restore_snapshot(self._faces_by_asset_id)
+                repository.capture_restore_snapshot(
+                    self._faces_by_asset_id, completed_assets=self._faces_by_asset_id,
+                    revoked_assets=revoked_asset_ids,
+                )
                 repository.sync_runtime_state()
         except Exception:
             # Journal-backed commits recover forward from the runtime marker.

@@ -207,10 +207,11 @@ class PeopleService:
         paths = self.paths()
         if paths is None:
             return None
+        coordinator = self._ensure_mutation_coordinator()
         self._repository = FaceRepository(
             paths.index_db_path, paths.state_db_path,
-            mutation_coordinator=self._ensure_mutation_coordinator(),
-            is_cancelled=lambda: self._shutdown,
+            mutation_coordinator=coordinator,
+            is_cancelled=lambda: self._shutdown or self._mutation_coordinator is not coordinator,
         )
         return self._repository
 
@@ -487,8 +488,9 @@ class PeopleService:
     ) -> IdentityMergeResult | None:
         if self._library_root is None:
             return None
-        with self._ensure_mutation_coordinator().try_mutation_scope() as acquired:
-            if not acquired:
+        journal = self._ensure_mutation_coordinator()
+        with journal.try_mutation_scope() as acquired:
+            if not acquired or not journal.projections_ready():
                 return None
             return self._merge_identities_locked(source_identity, target_identity)
 
@@ -581,6 +583,8 @@ class PeopleService:
         """Assign one detection to a cross-kind identity without converting it."""
 
         if self._library_root is None or source_kind not in {"person", "pet"}:
+            return False
+        if not self._ensure_mutation_coordinator().projections_ready():
             return False
         target = _parse_identity_id(target_identity)
         if target is None or target[0] == source_kind or not source_annotation_id:
@@ -822,8 +826,8 @@ class PeopleService:
         normalized = normalize_face_status(status)
         if normalized is None:
             return False
-        asset_repository.update_face_status(asset_id, normalized)
-        return True
+        coordinator = self.coordinator
+        return bool(coordinator and coordinator.mark_asset_status(asset_id, normalized))
 
     def _build_group_summary(
         self,

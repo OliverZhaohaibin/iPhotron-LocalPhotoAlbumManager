@@ -17,7 +17,15 @@ from pathlib import Path
 import numpy as np
 
 from iPhoto.recognition.restore_snapshot import (
-    RestoreCancelledError, capture_snapshot, capture_metadata, ensure_restore_schema, open_snapshot_read, prepare_projection,
+    COMPLETION_EVIDENCE_VERSION,
+    RestoreCancelledError,
+    bootstrap_empty_projection,
+    capture_metadata,
+    capture_snapshot,
+    ensure_restore_schema,
+    open_snapshot_read,
+    prepare_projection,
+    require_projection_ready,
 )
 
 from iPhoto.domain.recognition_edits import IdentityRef
@@ -158,6 +166,7 @@ class PetRepository:
         self._db_path = Path(db_path)
         self._state_repo = PetStateRepository(state_db_path) if state_db_path is not None else None
         self._initialized = False
+        self._projection_prepared = False
         self._initialize_lock = threading.Lock()
         self._mutation_lock = threading.RLock()
         self._match_contexts: dict[EmbeddingContract, _ProfileMatchContext] = {}
@@ -185,33 +194,58 @@ class PetRepository:
         return self._same_asset_manual_conflicts
 
     def initialize(self) -> None:
-        if self._initialized:
-            return
         if self._is_cancelled is not None and self._is_cancelled():
             raise RestoreCancelledError("Recognition repository preparation cancelled")
+        if self._initialized and (
+            self._projection_prepared or not self._prepare_restore
+            or self._mutation_coordinator is None
+            or not self._mutation_coordinator.projection_work_allowed
+            or self._mutation_coordinator.mutation_active
+        ):
+            return
         with self._initialize_lock:
-            if self._initialized:
+            if self._initialized and self._projection_prepared:
                 return
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
             with closing(self._connect()) as conn:
                 self._create_schema(conn)
             if self._state_repo is not None:
                 self._state_repo.initialize()
-            self._migrate_pet_keys_v2()
             if self._state_repo is not None:
                 with closing(self._connect()) as runtime, closing(self._state_repo._connect()) as state:
                     ensure_restore_schema(runtime, state, ("pet_detections", "pets"))
-                    if self._mutation_coordinator is not None and self._prepare_restore:
-                        prepare_projection(runtime, state, ("pet_detections", "pets"),
-                                           self._mutation_coordinator, kind="pet", is_cancelled=self._is_cancelled)
+                    if self._prepare_restore:
+                        self._projection_prepared = prepare_projection(
+                            runtime, state, ("pet_detections", "pets"), self._mutation_coordinator,
+                            kind="pet", is_cancelled=self._is_cancelled,
+                        )
+                    else:
+                        self._projection_prepared = bootstrap_empty_projection(
+                            runtime, state, ("pet_detections", "pets"), self._mutation_coordinator,
+                        )
             self._initialized = True
-            self.recover_pending_runtime_state_syncs()
+            if self._state_repo is None or self._projection_prepared:
+                if self._mutation_coordinator is None:
+                    self._migrate_pet_keys_v2()
+                    self.recover_pending_runtime_state_syncs()
+                else:
+                    with self._mutation_coordinator.try_mutation_scope() as acquired:
+                        if acquired:
+                            if self._prepare_restore and self._mutation_coordinator.projection_work_allowed:
+                                self._migrate_pet_keys_v2()
+                            if self._mutation_coordinator.projections_ready():
+                                self.recover_pending_runtime_state_syncs()
 
     def _migrate_pet_keys_v2(self) -> None:
         from .pipeline import PET_EMBEDDING_PIPELINE_VERSION, build_pet_key
 
         migrated: list[tuple[str, str]] = []
         with closing(self._connect()) as conn:
+            changed_assets = {
+                str(row[0]) for row in conn.execute(
+                    "SELECT DISTINCT asset_id FROM pet_detections WHERE embedding_pipeline_version = ''"
+                ) if row[0]
+            }
             rows = conn.execute(
                 """
                 SELECT detection_id, pet_key, asset_id, box_x, box_y, box_w, box_h,
@@ -237,6 +271,7 @@ class PetRepository:
                 (PET_EMBEDDING_PIPELINE_VERSION,),
             )
             for row in rows:
+                changed_assets.add(str(row["asset_id"]))
                 new_key = build_pet_key(
                     asset_id=str(row["asset_id"]),
                     bbox=(
@@ -262,6 +297,8 @@ class PetRepository:
             conn.commit()
         if self._state_repo is not None:
             self._state_repo.migrate_pet_keys(migrated)
+            if changed_assets:
+                self.capture_restore_snapshot(changed_assets)
 
     def replace_all(
         self,
@@ -271,6 +308,8 @@ class PetRepository:
         sync_runtime_state: bool = True,
         operation_id: str | None = None,
         operation_kind: str = "pet_replace_all",
+        completed_asset_ids: Iterable[str] = (),
+        revoked_asset_ids: Iterable[str] = (),
     ) -> tuple[str, ...]:
         self.initialize()
         self._backfill_annotation_identity_keys()
@@ -288,6 +327,12 @@ class PetRepository:
                 pets = [pet for pet in pets if pet.pet_id in retained_pet_ids]
         effective_operation_id = operation_id or f"internal-{uuid.uuid4().hex}"
         with closing(self._connect()) as conn:
+            if self._state_repo is not None:
+                require_projection_ready(conn)
+            previous_asset_ids = tuple(
+                str(row[0]) for row in conn.execute("SELECT DISTINCT asset_id FROM pet_detections")
+                if row[0]
+            )
             previous_pet_ids = {
                 str(row["pet_id"])
                 for row in conn.execute("SELECT pet_id FROM pets").fetchall()
@@ -357,9 +402,11 @@ class PetRepository:
                     "affected_pet_ids": sorted(previous_pet_ids | current_pet_ids),
                     "changed_asset_ids": list(
                         dict.fromkeys(
-                            detection.asset_id for detection in detections if detection.asset_id
+                            (*previous_asset_ids, *(detection.asset_id for detection in detections if detection.asset_id))
                         )
                     ),
+                    "done_asset_ids": list(completed_asset_ids),
+                    "revoked_asset_ids": list(revoked_asset_ids),
                     "changed_pet_ids": sorted(previous_pet_ids | current_pet_ids),
                     "previous_thumbnail_paths": list(previous_thumbnail_paths),
                 },
@@ -448,6 +495,8 @@ class PetRepository:
         effective_operation_id = operation_id or f"internal-{uuid.uuid4().hex}"
         consumed_migration_candidate = False
         with closing(self._connect()) as conn:
+            if self._state_repo is not None:
+                require_projection_ready(conn)
             replaced_rows = self._select_detections_by_asset_ids(
                 conn,
                 replaced_asset_ids,
@@ -852,6 +901,8 @@ class PetRepository:
         operation_id: str,
         payload: dict[str, object],
     ) -> None:
+        payload["operation_id"] = operation_id
+        payload["completion_evidence_version"] = COMPLETION_EVIDENCE_VERSION
         timestamp = utc_now_iso()
         conn.execute(
             """
@@ -959,7 +1010,13 @@ class PetRepository:
                 replaced_pet_ids=affected_pet_ids,
                 restore_snapshot_source=runtime_connection,
                 restore_asset_ids=payload.get("changed_asset_ids", ()),
-                restore_completed_assets=payload.get("done_asset_ids", payload.get("changed_asset_ids", ())),
+                restore_completed_assets=payload.get("done_asset_ids", ()),
+                restore_revoked_assets=tuple(dict.fromkeys((
+                    *payload.get("retry_asset_ids", ()),
+                    *payload.get("retired_asset_ids", ()),
+                    *payload.get("revoked_asset_ids", ()),
+                ))),
+                restore_commit_payload=payload,
             )
             if operation_kind == "pet_move_detection_new":
                 new_pet_id = str(payload.get("new_pet_id") or "")
@@ -1008,11 +1065,26 @@ class PetRepository:
                         # Old runtime commits did not retain the cleared target.
                         face_repository.refresh_all_group_assets()
 
-    @staticmethod
     def _mark_runtime_state_synced(
+        self,
         conn: sqlite3.Connection,
         operation_id: str,
     ) -> None:
+        if self._state_repo is not None:
+            # Scan receipts are atomic with state/facts. Identity edits also
+            # finish cross-context assignment/group work before this receipt.
+            row = conn.execute(
+                "SELECT payload_json FROM pet_runtime_commits WHERE operation_id = ?",
+                (operation_id,),
+            ).fetchone()
+            if row and json.loads(row[0]).get("operation_kind") in {
+                "pet_move_detection_new", "pet_move_detection", "pet_delete_detection",
+            }:
+                with closing(self._state_repo._connect()) as state, state:
+                    state.execute(
+                        "UPDATE recognition_restore_commits SET state_synced = 1 WHERE operation_id = ?",
+                        (operation_id,),
+                    )
         conn.execute(
             """
             UPDATE pet_runtime_commits
@@ -1571,6 +1643,8 @@ class PetRepository:
         version, dimension = next(iter(contracts))
         self.initialize()
         with self._mutation_lock, closing(self._connect()) as conn:
+            if self._state_repo is not None:
+                require_projection_ready(conn)
             row = conn.execute(
                 """
                 SELECT generation_id
@@ -1629,6 +1703,8 @@ class PetRepository:
         if detector_pipeline_version:
             metadata["detector_pipeline_version"] = str(detector_pipeline_version)
         with self._mutation_lock, closing(self._connect()) as conn:
+            if self._state_repo is not None:
+                require_projection_ready(conn)
             conn.execute(
                 "UPDATE embedding_generations SET status = 'readable' WHERE status = 'active'"
             )
@@ -1661,6 +1737,9 @@ class PetRepository:
                 list(metadata.items()),
             )
             conn.commit()
+            if self._state_repo is not None:
+                with closing(self._state_repo._connect()) as state:
+                    capture_metadata(conn, state, assets=(), owners=())
 
     def mark_asset_detections_stale(
         self,
@@ -1674,6 +1753,8 @@ class PetRepository:
         self.initialize()
         pet_ids: set[str] = set()
         with closing(self._connect()) as conn:
+            if self._state_repo is not None:
+                require_projection_ready(conn)
             for chunk in _chunked(ids, 500):
                 placeholders = ", ".join("?" for _ in chunk)
                 rows = conn.execute(
@@ -1696,6 +1777,7 @@ class PetRepository:
                     (str(reason), *chunk),
                 )
             conn.commit()
+        self.capture_restore_snapshot(ids, revoked_assets=ids)
         return tuple(sorted(pet_ids))
 
     def set_scan_metadata(self, key: str, value: str) -> None:
@@ -1967,18 +2049,19 @@ class PetRepository:
         self.capture_restore_snapshot()
 
     def capture_restore_snapshot(
-        self, asset_ids: Iterable[str] = (), *, completed_assets=None
+        self, asset_ids: Iterable[str] | None = None, *,
+        completed_assets: Iterable[str] = (), revoked_assets: Iterable[str] = (),
     ) -> None:
         if self._state_repo is None:
             return
         with closing(self._connect()) as runtime, closing(self._state_repo._connect()) as state:
-            values = tuple(asset_ids)
             capture_snapshot(
                 runtime,
                 state,
                 ("pet_detections", "pets"),
-                completed_assets=values if completed_assets is None else completed_assets,
-                scope_assets=values or None,
+                completed_assets=completed_assets,
+                revoked_assets=revoked_assets,
+                scope_assets=None if asset_ids is None else tuple(asset_ids),
             )
 
     def prune_unreferenced_thumbnails(self, candidates: Iterable[str | Path]) -> int:
@@ -3460,6 +3543,10 @@ class PetRepository:
                 updated_at TEXT NOT NULL
             )
             """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_pet_runtime_commits_synced "
+            "ON pet_runtime_commits(state_synced)"
         )
         conn.execute(
             """

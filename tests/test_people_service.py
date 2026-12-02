@@ -601,6 +601,7 @@ def test_external_media_reconciliation_hides_and_reactivates_saved_card(tmp_path
         repo.replace_all(
             [_face_record(face_id="F", asset_id=asset_id, asset_rel="album/a.jpg", person_id="A")],
             [_person_record(person_id="A", key_face_id="F", face_count=1, name="Alice")],
+            completed_asset_ids=(asset_id,),
         )
         session.people.rename_cluster("A", "Alice")
         queries = session.recognition_queries
@@ -797,7 +798,6 @@ def test_empty_detection_results_and_pet_pipeline_metadata_survive_cache_loss(
     scan.stage_detection_results([DetectedAssetFaces("empty-photo", "album/no-detections.jpg", [])])
     assert scan.commit(face_repo, distance_threshold=0.6, min_samples=1)
     pet_repo = session.pets.repository()
-    pet_repo.replace_assets_incrementally(["empty-photo"], [], distance_threshold=0.6)
     pet_repo.set_scan_metadata_many(
         {
             "detector_pipeline_version": PET_DETECTOR_PIPELINE_VERSION,
@@ -805,6 +805,7 @@ def test_empty_detection_results_and_pet_pipeline_metadata_survive_cache_loss(
             "detector_migration_state": "complete",
         }
     )
+    pet_repo.replace_assets_incrementally(["empty-photo"], [], distance_threshold=0.6)
     session.shutdown()
     assets.remove_rows(["album/no-detections.jpg"])
     for db in (face_repo.db_path, pet_repo.db_path):
@@ -904,8 +905,8 @@ def test_shutdown_cancels_bulk_restore_and_next_session_recovers(tmp_path, monke
         [_face_record(face_id="F", asset_id="photo", asset_rel="a.jpg", person_id="A")],
         [_person_record(person_id="A", key_face_id="F", face_count=1, name="Alice")],
     )
-    with repo.state_repository._connect() as conn:
-        conn.execute("DELETE FROM recognition_restore_meta WHERE key = 'backfilled'")
+    with repo._connect() as conn:
+        conn.execute("DELETE FROM recognition_projection_meta WHERE key = 'ready'")
     session.shutdown()
     session = create_headless_library_session(root)
     people = session.people

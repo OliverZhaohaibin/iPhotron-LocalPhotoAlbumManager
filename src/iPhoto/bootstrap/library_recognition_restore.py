@@ -25,12 +25,12 @@ def restore_saved_statuses(
     if not ids:
         return rows
     paths = [
-        (work / folder / database, work / folder / index, table, column)
-        for folder, database, index, table, column in (
-            ("faces", "face_state.db", "face_index.db", "faces", "face_status"),
-            ("pets", "pet_state.db", "pet_index.db", "pet_detections", "pet_status"),
+        (work / folder / database, column)
+        for folder, database, column in (
+            ("faces", "face_state.db", "face_status"),
+            ("pets", "pet_state.db", "pet_status"),
         )
-        if (work / folder / database).is_file() or (work / folder / index).is_file()
+        if (work / folder / database).is_file()
     ]
     if not paths:
         return rows
@@ -44,39 +44,54 @@ def restore_saved_statuses(
     if not returning:
         return rows
     completed: dict[str, set[str]] = {}
-    for path, index, native_table, column in paths:
+    from ..recognition.restore_snapshot import COMPLETION_EVIDENCE_VERSION
+
+    for path, column in paths:
         found = set()
         values = tuple(returning)
         try:
             if path.is_file():
                 with closing(connect_sqlite(path)) as conn:
-                    if conn.execute(
-                        "SELECT 1 FROM sqlite_master WHERE name = 'recognition_restore_assets'"
-                    ).fetchone():
+                    columns = {
+                        row[1]
+                        for row in conn.execute("PRAGMA table_info(recognition_restore_assets)")
+                    }
+                    pipeline_target = ""
+                    if (
+                        column == "pet_status"
+                        and conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE name = 'restore_scan_metadata'"
+                        ).fetchone()
+                    ):
+                        metadata = dict(
+                            conn.execute(
+                                "SELECT key, value FROM restore_scan_metadata WHERE key IN ('detector_migration_target', 'detector_pipeline_version')"
+                            )
+                        )
+                        pipeline_target = (
+                            metadata.get("detector_migration_target")
+                            or metadata.get("detector_pipeline_version")
+                            or ""
+                        )
+                    if "evidence_version" in columns:
                         for start in range(0, len(values), 900):
                             chunk = values[start : start + 900]
-                            found.update(
-                                str(row[0])
-                                for row in conn.execute(
-                                    f"SELECT asset_id FROM recognition_restore_assets WHERE asset_id IN ({', '.join('?' for _ in chunk)})",
-                                    chunk,
-                                )
+                            predicate = (
+                                " AND pipeline_version = ?"
+                                if pipeline_target and "pipeline_version" in columns
+                                else ""
                             )
-            # Old libraries may not have visited People since upgrading. Existing
-            # native observations already prove completion; no model is needed.
-            missing = tuple(value for value in values if value not in found)
-            if missing and index.is_file():
-                with closing(connect_sqlite(index)) as conn:
-                    if conn.execute(
-                        "SELECT 1 FROM sqlite_master WHERE name = ?", (native_table,)
-                    ).fetchone():
-                        for start in range(0, len(missing), 900):
-                            chunk = missing[start : start + 900]
+                            if pipeline_target and not predicate:
+                                continue
                             found.update(
                                 str(row[0])
                                 for row in conn.execute(
-                                    f"SELECT DISTINCT asset_id FROM {native_table} WHERE asset_id IN ({', '.join('?' for _ in chunk)})",
-                                    chunk,
+                                    f"SELECT asset_id FROM recognition_restore_assets WHERE completed = 1 AND evidence_version = ?{predicate} AND asset_id IN ({', '.join('?' for _ in chunk)})",
+                                    (
+                                        COMPLETION_EVIDENCE_VERSION,
+                                        *((pipeline_target,) if predicate else ()),
+                                        *chunk,
+                                    ),
                                 )
                             )
         except (sqlite3.Error, OSError):

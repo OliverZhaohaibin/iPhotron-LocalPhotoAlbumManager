@@ -22,8 +22,17 @@ from iPhoto.recognition.promotion import (
 )
 from iPhoto.sqlite_utils import configure_sqlite_connection, connect_sqlite
 from iPhoto.recognition.restore_snapshot import (
-    RestoreCancelledError, capture_snapshot, ensure_restore_schema, open_snapshot_read, prepare_projection,
-    has_saved_snapshot, open_context_read,
+    COMPLETION_EVIDENCE_VERSION,
+    RestoreCancelledError,
+    bootstrap_empty_projection,
+    capture_commit,
+    capture_snapshot,
+    ensure_restore_schema,
+    has_saved_snapshot,
+    open_context_read,
+    open_snapshot_read,
+    prepare_projection,
+    require_projection_ready,
 )
 
 from .records import (
@@ -73,6 +82,7 @@ class FaceRepository:
         self._db_path = Path(db_path)
         self._state_repo = FaceStateRepository(state_db_path) if state_db_path is not None else None
         self._initialized = False
+        self._projection_prepared = False
         self._initialize_lock = threading.Lock()
         self._mutation_coordinator = mutation_coordinator
         self._prepare_restore = prepare_restore
@@ -87,12 +97,17 @@ class FaceRepository:
         return self._state_repo
 
     def initialize(self) -> None:
-        if self._initialized:
-            return
         if self._is_cancelled is not None and self._is_cancelled():
             raise RestoreCancelledError("Recognition repository preparation cancelled")
+        if self._initialized and (
+            self._projection_prepared or not self._prepare_restore
+            or self._mutation_coordinator is None
+            or not self._mutation_coordinator.projection_work_allowed
+            or self._mutation_coordinator.mutation_active
+        ):
+            return
         with self._initialize_lock:
-            if self._initialized:
+            if self._initialized and self._projection_prepared:
                 return
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
             with closing(self._connect()) as conn:
@@ -101,9 +116,15 @@ class FaceRepository:
                 self._state_repo.initialize()
                 with closing(self._connect()) as runtime, closing(self._state_repo._connect()) as state:
                     ensure_restore_schema(runtime, state, ("faces", "persons"))
-                    if self._mutation_coordinator is not None and self._prepare_restore:
-                        prepare_projection(runtime, state, ("faces", "persons"),
-                                           self._mutation_coordinator, kind="people", is_cancelled=self._is_cancelled)
+                    if self._prepare_restore:
+                        self._projection_prepared = prepare_projection(
+                            runtime, state, ("faces", "persons"), self._mutation_coordinator,
+                            kind="people", is_cancelled=self._is_cancelled,
+                        )
+                    else:
+                        self._projection_prepared = bootstrap_empty_projection(
+                            runtime, state, ("faces", "persons"), self._mutation_coordinator,
+                        )
             self._initialized = True
 
     def replace_all(
@@ -115,11 +136,15 @@ class FaceRepository:
         operation_id: str | None = None,
         operation_kind: str = "people_scan_commit",
         scan_changes: FaceMutationResult | None = None,
+        completed_asset_ids: Iterable[str] = (),
+        revoked_asset_ids: Iterable[str] = (),
     ) -> None:
         self.initialize()
         if self._state_repo is not None:
             self._state_repo.backfill_annotation_identity_keys("person")
         with closing(self._connect()) as conn:
+            if self._state_repo is not None:
+                require_projection_ready(conn)
             conn.execute("DELETE FROM persons")
             conn.execute("DELETE FROM faces")
             person_rows = []
@@ -190,6 +215,8 @@ class FaceRepository:
                         "changed_asset_ids": changes.changed_asset_ids,
                         "changed_person_ids": changes.changed_person_ids,
                         "scan_changes_complete": scan_changes is not None,
+                        "done_asset_ids": tuple(completed_asset_ids),
+                        "revoked_asset_ids": tuple(revoked_asset_ids),
                     },
                 )
             conn.commit()
@@ -197,7 +224,9 @@ class FaceRepository:
             if operation_id is not None:
                 self.complete_runtime_state_sync(operation_id)
             else:
-                self.capture_restore_snapshot()
+                self.capture_restore_snapshot(
+                    completed_assets=completed_asset_ids, revoked_assets=revoked_asset_ids,
+                )
                 self.sync_runtime_state()
 
     def sync_runtime_state(self) -> None:
@@ -206,18 +235,23 @@ class FaceRepository:
         self._sync_person_cover_defaults()
         self.refresh_all_group_assets()
 
-    def capture_restore_snapshot(self, asset_ids: Iterable[str] = ()) -> None:
+    def capture_restore_snapshot(
+        self, asset_ids: Iterable[str] | None = None, *,
+        completed_assets: Iterable[str] = (), revoked_assets: Iterable[str] = (),
+        commit_payload: dict | None = None,
+    ) -> None:
         if self._state_repo is None:
             return
         with closing(self._connect()) as runtime, closing(self._state_repo._connect()) as state:
-            values = tuple(asset_ids)
-            capture_snapshot(
-                runtime,
-                state,
-                ("faces", "persons"),
-                completed_assets=values,
-                scope_assets=values or None,
-            )
+            with state:
+                state.execute("BEGIN")
+                capture_snapshot(
+                    runtime, state, ("faces", "persons"),
+                    completed_assets=completed_assets, revoked_assets=revoked_assets,
+                    scope_assets=None if asset_ids is None else tuple(asset_ids),
+                )
+                if commit_payload is not None:
+                    capture_commit(state, commit_payload)
 
     def record_runtime_commit(
         self,
@@ -230,6 +264,8 @@ class FaceRepository:
             return
         self.initialize()
         with closing(self._connect()) as conn:
+            if self._state_repo is not None:
+                require_projection_ready(conn)
             self._write_runtime_commit(
                 conn,
                 operation_id,
@@ -284,6 +320,8 @@ class FaceRepository:
         *,
         state_synced: bool = False,
     ) -> None:
+        payload["operation_id"] = operation_id
+        payload["completion_evidence_version"] = COMPLETION_EVIDENCE_VERSION
         conn.execute(
             """
             INSERT INTO people_runtime_commits (
@@ -343,8 +381,6 @@ class FaceRepository:
         if payload is None or bool(payload.get("state_synced")):
             return payload
         operation_kind = str(payload.get("operation_kind") or "")
-        if operation_kind == "people_scan_commit":
-            self.capture_restore_snapshot(payload.get("changed_asset_ids", ()))
         if self._state_repo is not None:
             if operation_kind in {"people_move_face", "people_move_face_new"}:
                 self._state_repo.clear_annotation_identity_assignment(
@@ -493,7 +529,12 @@ class FaceRepository:
         ):
             # Legacy delete commits never recorded whether a cross-kind target existed.
             self.refresh_all_group_assets()
-        self.capture_restore_snapshot(payload.get("changed_asset_ids", ()))
+        self.capture_restore_snapshot(
+            payload.get("changed_asset_ids", ()),
+            completed_assets=payload.get("done_asset_ids", ()),
+            revoked_assets=payload.get("revoked_asset_ids", ()),
+            commit_payload=payload,
+        )
         persisted_payload = {
             key: value for key, value in payload.items() if key != "state_synced"
         }

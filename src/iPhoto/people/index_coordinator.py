@@ -26,12 +26,14 @@ from .status import (
     FACE_STATUS_FAILED,
     FACE_STATUS_PENDING,
     FACE_STATUS_RETRY,
+    FACE_STATUS_SKIPPED,
     normalize_face_status,
 )
 
 LOGGER = get_logger()
 
 _PEOPLE_JOURNAL_KINDS = {
+    "people_asset_status",
     "people_scan_commit",
     "people_add_manual_face",
     "people_delete_face",
@@ -103,6 +105,8 @@ class PeopleIndexCoordinator(QObject):
                         return
                     repository = self._repository(prepare_restore=False)
                     repository.initialize()
+                    if not self._journal.projections_ready():
+                        return
                     if self._recover_operations_locked():
                         self._prune_runtime_commits_locked(repository)
         except Exception as exc:  # noqa: BLE001
@@ -133,6 +137,27 @@ class PeopleIndexCoordinator(QObject):
 
         with self._journal.execution_lock:
             self._asset_repository = asset_repository
+
+    def mark_asset_status(self, asset_id: str, status: str) -> bool:
+        if not asset_id or status not in {FACE_STATUS_RETRY, FACE_STATUS_SKIPPED}:
+            return False
+        with self._journal.try_mutation_scope() as acquired:
+            if not acquired or self._shutdown_requested or self._asset_repository is None:
+                return False
+            payload = {"asset_id": asset_id, "status": status}
+            operation_id = self._try_prepare_operation_locked("people_asset_status", payload)
+            if operation_id is None:
+                return False
+            self._apply_asset_status(payload)
+            self._journal.transition(operation_id, "finalized")
+            return True
+
+    def _apply_asset_status(self, payload) -> None:
+        if self._asset_repository is None:
+            raise RuntimeError("People asset status recovery requires an asset repository")
+        asset_id = str(payload["asset_id"])
+        self._repository().capture_restore_snapshot((), revoked_assets=(asset_id,))
+        self._asset_repository.update_face_status(asset_id, str(payload["status"]))
 
     def submit_detected_batch(
         self,
@@ -215,6 +240,14 @@ class PeopleIndexCoordinator(QObject):
                 payload=operation_payload,
             )
             if not done_ids:
+                # A failed attempt can retain old observations, but it revokes
+                # their ability to short-circuit automatic recognition on return.
+                repository.record_runtime_commit(operation_id, {
+                    "operation_kind": "people_scan_status",
+                    "changed_asset_ids": [*retry_ids, *failed_ids],
+                    "revoked_asset_ids": [*retry_ids, *failed_ids],
+                })
+                repository.complete_runtime_state_sync(operation_id)
                 self._mark_retry_asset_ids(retry_ids)
                 self._mark_failed_asset_ids(failed_ids)
                 self._reject_operation_locked(operation_id, "no_committable_faces")
@@ -237,6 +270,7 @@ class PeopleIndexCoordinator(QObject):
                 clustered_faces=clustered_faces,
                 persons=persons,
                 operation_id=operation_id,
+                revoked_asset_ids=(*retry_ids, *failed_ids),
             )
             try:
                 self._mark_retry_asset_ids(retry_ids)
@@ -293,7 +327,7 @@ class PeopleIndexCoordinator(QObject):
         if not person_id or not face_id:
             return False
         with self._journal.try_mutation_scope() as acquired:
-            if not acquired or self._shutdown_requested:
+            if not acquired or self._shutdown_requested or not self._recover_operations_locked():
                 return False
             repository = self._repository()
             changed = repository.set_person_cover(person_id, face_id)
@@ -493,7 +527,7 @@ class PeopleIndexCoordinator(QObject):
     def set_person_order(self, person_ids: Iterable[str]) -> PeopleSnapshotEvent | None:
         ordered_ids = tuple(str(person_id) for person_id in person_ids if person_id)
         with self._journal.try_mutation_scope() as acquired:
-            if not acquired or self._shutdown_requested:
+            if not acquired or self._shutdown_requested or not self._recover_operations_locked():
                 return None
             repository = self._repository()
             repository.set_person_order(ordered_ids)
@@ -515,7 +549,7 @@ class PeopleIndexCoordinator(QObject):
     def set_group_order(self, group_ids: Iterable[str]) -> PeopleSnapshotEvent | None:
         ordered_ids = tuple(str(group_id) for group_id in group_ids if group_id)
         with self._journal.try_mutation_scope() as acquired:
-            if not acquired or self._shutdown_requested:
+            if not acquired or self._shutdown_requested or not self._recover_operations_locked():
                 return None
             repository = self._repository()
             repository.set_group_order(ordered_ids)
@@ -610,7 +644,7 @@ class PeopleIndexCoordinator(QObject):
         if not group_id or not asset_id:
             return False
         with self._journal.try_mutation_scope() as acquired:
-            if not acquired or self._shutdown_requested:
+            if not acquired or self._shutdown_requested or not self._recover_operations_locked():
                 return False
             repository = self._repository()
             changed = repository.set_group_cover_asset(group_id, asset_id)
@@ -732,6 +766,10 @@ class PeopleIndexCoordinator(QObject):
     def _recover_people_operation_locked(self, operation) -> bool:
         if operation.kind not in _PEOPLE_JOURNAL_KINDS:
             return False
+        if operation.kind == "people_asset_status":
+            self._apply_asset_status(operation.payload)
+            self._journal.transition(operation.operation_id, "finalized")
+            return True
         repository = self._repository()
         runtime_commit = repository.get_runtime_commit(operation.operation_id)
         if runtime_commit is not None:
@@ -748,6 +786,10 @@ class PeopleIndexCoordinator(QObject):
             self._mark_failed_asset_ids(failed_ids)
             status_changed_ids = (*retry_ids, *failed_ids)
         if runtime_commit is None:
+            if operation.kind == "people_scan_commit":
+                self._mark_asset_ids_with_status(
+                    list(operation.payload.get("done_asset_ids", ())), FACE_STATUS_PENDING,
+                )
             self._journal.transition(
                 operation.operation_id,
                 "finalized",

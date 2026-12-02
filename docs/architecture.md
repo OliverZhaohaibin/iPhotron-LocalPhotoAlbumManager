@@ -438,6 +438,16 @@ older index versions cannot replace cards or consume pending refreshes.
 Each context's state database also stores indexed `restore_*` projections of
 its last committed native records, `recognition_restore_assets` completion
 markers (including successful empty detections), and referenced crop geometry.
+Fact replacement scopes, successful automatic completion, and completion
+revocation are independent inputs. Empty replacement scopes do not mean a full
+backfill. Manual annotations, identity changes, existing detections and stale
+observations never establish automatic completion. Completion records carry an
+explicit evidence version; ambiguous pre-version records retain their facts but
+cannot bypass recognition. Pets completion also records the detector pipeline
+target, so a detector migration invalidates reuse without erasing identities.
+Retry/failed batches and embedding retirement revoke affected completion while
+preserving valid historical user membership and covers. An explicit retirement
+scope removes saved facts even when the native asset now has zero detections.
 Pets retains detector/clustering metadata, embedding generations and unfinished
 consolidation/migration metadata as well. These are native People/Pets facts,
 not shared detection tables. Initial migration reads assets in bounded batches;
@@ -459,8 +469,28 @@ identity. Dashboard refresh is requested immediately after committed asset
 availability changes, without the regular 500 ms debounce, recognition models,
 or a whole-library scan. Missing crops initially use placeholders and are rebuilt
 on the cover worker from saved geometry. A restored active pinned gallery also
-refreshes without reopening its entry. Legacy assets lacking saved or native
-recognition evidence retain the existing pending/worker activation policy.
+refreshes without reopening its entry. Legacy assets lacking trusted automatic
+completion evidence retain the existing pending/worker activation policy.
+
+Runtime projection readiness is an explicit versioned marker written only after
+complete replay/backfill. Neither a detection nor an ordinary runtime commit
+marker proves readiness. Recognition mutation admission and journal recovery
+check both contexts, including a context not yet bound by the session. A pending
+projection journal head must also finalize on the background reader, even if its
+native replay has already committed. Desktop foreground reads use the durable
+fallback; they cannot perform bulk replay. The same cached repository may retry
+preparation on a background reader. Headless sessions explicitly allow foreground
+preparation. Unbound helpers may read fallback rows but cannot replay a nonempty
+projection outside the session lease/journal.
+
+Durable, bounded operation receipts commit with facts and completion before the
+native sync acknowledgment. They reconstruct native commit bookkeeping after
+cache loss, allowing unfinished journal operations to recover forward. If both
+an unsynced native commit and its unpersisted batch are lost, the journal retains
+explicit retirement and revokes completion; only the affected assets return to
+pending/retry. Initial upgrade also reconciles retained explicit native mutation
+scopes before replay, repairing v1 snapshots with acknowledged retirements.
+
 Restore history is library-scoped and does not expire merely because media is
 deleted, removed from the library or missing from a runtime snapshot.
 Index-update failures retain uncertainty for the affected asset IDs without

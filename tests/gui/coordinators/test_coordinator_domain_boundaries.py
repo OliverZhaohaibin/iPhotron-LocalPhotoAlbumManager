@@ -190,6 +190,80 @@ def test_recognition_applies_hidden_people_preference_when_page_is_created() -> 
     people_page.set_show_hidden_people.assert_called_once_with(True)
 
 
+@pytest.mark.parametrize("operation", ["delete", "restore", "move"])
+def test_asset_moves_invalidate_dashboard_covers_without_activating_recognition(operation: str) -> None:
+    root = Path("/library")
+    context = MagicMock()
+    query_service = MagicMock()
+    coordinator = RecognitionCoordinator(
+        context=context,
+        detail=MagicMock(),
+        pinned_items_service=MagicMock(),
+        library_root_getter=lambda: root,
+        people_service_getter=lambda **_kwargs: MagicMock(),
+        pet_service_getter=lambda **_kwargs: MagicMock(),
+        recognition_query_getter=lambda **_kwargs: query_service,
+        cluster_callback=MagicMock(),
+        group_callback=MagicMock(),
+        pet_callback=MagicMock(),
+    )
+    page = MagicMock()
+    coordinator.bind_people_page(page)
+    coordinator._dashboard_snapshot = object()
+    coordinator._warmup_root = root
+    previous_generation = coordinator._warmup_generation
+    source, destination = {
+        "delete": (root / "album/a.jpg", root / ".Trash/a.jpg"),
+        "restore": (root / ".Trash/a.jpg", root / "album/a.jpg"),
+        "move": (root / "album/a.jpg", root / "other/a.jpg"),
+    }[operation]
+
+    coordinator.handle_asset_move_completed(
+        source.parent,
+        destination.parent,
+        [(source, destination)],
+        True,
+        True,
+        operation == "delete",
+        operation == "restore",
+    )
+
+    query_service.invalidate.assert_called_once_with()
+    page.schedule_index_refresh.assert_called_once_with()
+    assert coordinator._dashboard_snapshot is None
+    assert coordinator._warmup_root is None
+    assert coordinator._warmup_generation > previous_generation
+    context.library.activate_recognition_scans.assert_not_called()
+    coordinator.shutdown()
+
+
+@pytest.mark.parametrize("case", ["empty", "previous-library", "shutdown"])
+def test_unrelated_asset_moves_do_not_refresh_dashboard_covers(case: str) -> None:
+    context = MagicMock()
+    query_service = MagicMock()
+    coordinator = RecognitionCoordinator(
+        context=context,
+        detail=MagicMock(),
+        pinned_items_service=MagicMock(),
+        library_root_getter=lambda: Path("/library/current"),
+        people_service_getter=lambda **_kwargs: MagicMock(),
+        pet_service_getter=lambda **_kwargs: MagicMock(),
+        recognition_query_getter=lambda **_kwargs: query_service,
+        cluster_callback=MagicMock(),
+        group_callback=MagicMock(),
+        pet_callback=MagicMock(),
+    )
+    if case == "shutdown":
+        coordinator.shutdown()
+    root = Path("/library/previous" if case == "previous-library" else "/library/current")
+    pairs = [] if case == "empty" else [(root / "album/a.jpg", root / ".Trash/a.jpg")]
+
+    coordinator.handle_asset_move_completed(root, root / ".Trash", pairs, True, True, True, False)
+
+    query_service.invalidate.assert_not_called()
+    coordinator.shutdown()
+
+
 def test_recognition_binds_once_and_defers_ai_until_visible_first_viewport() -> None:
     context = MagicMock()
     detail = MagicMock()

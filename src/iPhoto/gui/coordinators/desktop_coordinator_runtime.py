@@ -866,6 +866,7 @@ class DesktopCoordinatorRuntime(QObject):
             pet_callback=self._on_pet_activated,
             parent=self,
         )
+        self._facade.moveCompletedDetailed.connect(self._recognition.handle_asset_move_completed)
         return self._recognition
 
     def _ensure_preview_window(self):

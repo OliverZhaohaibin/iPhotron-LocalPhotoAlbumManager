@@ -44,6 +44,51 @@ def test_people_asset_validation_is_constant_for_100_identities() -> None:
     assert all(summary.asset_count == 1 for summary in result)
 
 
+def test_people_cover_fallback_is_batched_for_100_identities() -> None:
+    assets = Mock()
+    assets.get_rows_by_ids.return_value = {
+        f"asset-{index}-{state}": {"is_deleted": int(state == "deleted")}
+        for index in range(100)
+        for state in ("deleted", "active")
+    }
+    repository = Mock()
+    repository.get_asset_ids_by_people.return_value = {
+        f"person-{index}": [f"asset-{index}-deleted", f"asset-{index}-active"]
+        for index in range(100)
+    }
+    repository.get_person_cover_candidates.return_value = {
+        f"person-{index}": [
+            (f"asset-{index}-deleted", Path(f"/crops/deleted-{index}.jpg")),
+            (f"asset-{index}-active", Path(f"/crops/active-{index}.jpg")),
+        ]
+        for index in range(100)
+    }
+    summaries = [
+        PersonSummary(
+            person_id=f"person-{index}",
+            name=None,
+            key_face_id=f"face-{index}",
+            face_count=2,
+            thumbnail_path=Path(f"/crops/deleted-{index}.jpg"),
+            created_at="",
+            cover_asset_id=f"asset-{index}-deleted",
+        )
+        for index in range(100)
+    ]
+    service = PeopleService(Path("/library"), asset_repository=assets)
+
+    result = service._with_valid_person_asset_counts(summaries, repository)
+
+    repository.get_person_cover_candidates.assert_called_once_with(
+        {f"person-{index}" for index in range(100)}
+    )
+    assets.get_rows_by_ids.assert_called_once()
+    assert all(summary.asset_count == 1 for summary in result)
+    assert [summary.thumbnail_path for summary in result] == [
+        Path(f"/crops/active-{index}.jpg") for index in range(100)
+    ]
+
+
 def test_pet_asset_validation_is_constant_for_100_identities() -> None:
     assets = _AssetRepository()
     repository = Mock()

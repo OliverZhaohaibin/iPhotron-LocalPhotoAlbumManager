@@ -218,6 +218,35 @@ class RecognitionCoordinator(QObject):
     def handle_snapshot_committed(self, event: object) -> None:
         self._detail.handle_people_snapshot_committed(event)
 
+    def handle_asset_move_completed(
+        self,
+        _source_root: Path,
+        _destination_root: Path,
+        moved_pairs: list,
+        _source_ok: bool,
+        _destination_ok: bool,
+        _is_trash_destination: bool,
+        _is_restore_operation: bool,
+    ) -> None:
+        """Refresh source-dependent covers after moves, deletion, or restore."""
+        if self._is_shutting_down:
+            return
+        root = self._library_root_getter()
+        if root is None:
+            return
+        for entry in moved_pairs:
+            if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+                continue
+            for path in entry:
+                try:
+                    Path(path).resolve().relative_to(root.resolve())
+                except (OSError, ValueError):
+                    continue
+                self._invalidate_dashboard_snapshot()
+                if self._people_page is not None:
+                    self._people_page.schedule_index_refresh()
+                return
+
     def bind_people_page(self, people_page: object) -> None:
         if self._people_page is people_page:
             return

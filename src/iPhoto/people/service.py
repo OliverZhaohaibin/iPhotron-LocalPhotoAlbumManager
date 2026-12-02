@@ -1011,7 +1011,11 @@ class PeopleService:
         if asset_repository is None:
             return list(asset_ids)
         rows_by_id = asset_repository.get_rows_by_ids(asset_ids)
-        return [asset_id for asset_id in asset_ids if asset_id in rows_by_id]
+        return [
+            asset_id
+            for asset_id in asset_ids
+            if asset_id in rows_by_id and not rows_by_id[asset_id].get("is_deleted")
+        ]
 
     def _with_valid_person_asset_counts(
         self,
@@ -1025,20 +1029,48 @@ class PeopleService:
         )
         all_asset_ids = list(
             dict.fromkeys(
-                asset_id for asset_ids in assets_by_person.values() for asset_id in asset_ids
+                [asset_id for asset_ids in assets_by_person.values() for asset_id in asset_ids]
+                + [summary.cover_asset_id for summary in summaries if summary.cover_asset_id]
             )
         )
         valid_ids = set(self._valid_asset_ids(all_asset_ids))
-        return [
-            replace(
-                summary,
-                asset_count=sum(
-                    asset_id in valid_ids
-                    for asset_id in assets_by_person.get(summary.person_id, ())
-                ),
-            )
+        invalid_cover_people = {
+            summary.person_id
             for summary in summaries
-        ]
+            if summary.cover_asset_id and summary.cover_asset_id not in valid_ids
+        }
+        # A retained crop does not make a trashed source eligible as a cover.
+        # Resolve a presentation fallback without rewriting the durable choice.
+        candidates = (
+            repository.get_person_cover_candidates(invalid_cover_people)
+            if invalid_cover_people
+            else {}
+        )
+        result = []
+        for summary in summaries:
+            cover_asset_id, thumbnail_path = summary.cover_asset_id, summary.thumbnail_path
+            if summary.person_id in invalid_cover_people:
+                eligible_ids = valid_ids.intersection(assets_by_person.get(summary.person_id, ()))
+                cover_asset_id, thumbnail_path = next(
+                    (
+                        (asset_id, path)
+                        for asset_id, path in candidates.get(summary.person_id, ())
+                        if asset_id in eligible_ids
+                    ),
+                    (None, None),
+                )
+            result.append(
+                replace(
+                    summary,
+                    asset_count=sum(
+                        asset_id in valid_ids
+                        for asset_id in assets_by_person.get(summary.person_id, ())
+                    ),
+                    cover_asset_id=cover_asset_id,
+                    thumbnail_path=thumbnail_path,
+                )
+            )
+        return result
 
     def _redirected_source_ids(self, kind: str) -> set[str]:
         paths = self.paths()
@@ -1074,6 +1106,8 @@ class PeopleService:
         rows_by_id = asset_repository.get_rows_by_ids(asset_ids)
         resolved: dict[str, Path] = {}
         for asset_id, row in rows_by_id.items():
+            if row.get("is_deleted"):
+                continue
             rel_value = row.get("rel") or row.get("path")
             if not rel_value:
                 continue

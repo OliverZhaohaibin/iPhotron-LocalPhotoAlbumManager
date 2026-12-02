@@ -1385,6 +1385,13 @@ class FaceStateRepository:
         return group_redirects
 
     def get_person_cover_thumbnail_map(self, person_ids: Iterable[str]) -> dict[str, str]:
+        return {
+            person_id: cover.thumbnail_path
+            for person_id, cover in self.get_person_covers(person_ids).items()
+            if cover.thumbnail_path
+        }
+
+    def get_person_covers(self, person_ids: Iterable[str]) -> dict[str, PersonCoverRecord]:
         unique_ids = _unique_person_ids(person_ids)
         if not unique_ids:
             return {}
@@ -1394,41 +1401,29 @@ class FaceStateRepository:
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 f"""
-                SELECT person_id, thumbnail_path
+                SELECT person_id, face_id, face_key, asset_id, thumbnail_path, is_custom
                 FROM person_covers
                 WHERE person_id IN ({placeholders})
                 """,
                 unique_ids,
             ).fetchall()
         return {
-            str(row["person_id"]): str(row["thumbnail_path"])
+            str(row["person_id"]): PersonCoverRecord(
+                person_id=str(row["person_id"]),
+                face_id=str(row["face_id"]) if row["face_id"] else None,
+                face_key=str(row["face_key"]) if row["face_key"] else None,
+                asset_id=str(row["asset_id"]) if row["asset_id"] else None,
+                thumbnail_path=str(row["thumbnail_path"]) if row["thumbnail_path"] else None,
+                is_custom=bool(int(row["is_custom"] or 0)),
+            )
             for row in rows
-            if row["person_id"] and row["thumbnail_path"]
+            if row["person_id"]
         }
 
     def get_person_cover(self, person_id: str) -> PersonCoverRecord | None:
         if not person_id:
             return None
-        self.initialize()
-        with closing(self._connect()) as conn:
-            row = conn.execute(
-                """
-                SELECT person_id, face_id, face_key, asset_id, thumbnail_path, is_custom
-                FROM person_covers
-                WHERE person_id = ?
-                """,
-                (person_id,),
-            ).fetchone()
-        if row is None:
-            return None
-        return PersonCoverRecord(
-            person_id=str(row["person_id"]),
-            face_id=str(row["face_id"]) if row["face_id"] else None,
-            face_key=str(row["face_key"]) if row["face_key"] else None,
-            asset_id=str(row["asset_id"]) if row["asset_id"] else None,
-            thumbnail_path=str(row["thumbnail_path"]) if row["thumbnail_path"] else None,
-            is_custom=bool(int(row["is_custom"] or 0)),
-        )
+        return self.get_person_covers([person_id]).get(person_id)
 
     def sync_person_cover_defaults(
         self,

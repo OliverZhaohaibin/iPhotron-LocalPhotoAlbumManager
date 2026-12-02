@@ -747,11 +747,9 @@ class FaceRepository:
                 manual_faces_by_person_id[face.person_id].append(face)
             profile_map = {profile.person_id: profile for profile in self._state_repo.get_profiles()}
         person_ids = set(auto_rows_by_person_id) | set(manual_faces_by_person_id)
-        cover_paths: dict[str, str] = {}
+        covers = {}
         if self._state_repo is not None and person_ids:
-            cover_paths = self._state_repo.get_person_cover_thumbnail_map(
-                person_ids
-            )
+            covers = self._state_repo.get_person_covers(person_ids)
             order_map = self._state_repo.get_person_order_map(person_ids)
             hidden_map = self._state_repo.get_person_hidden_map(person_ids)
             promotion_map = self._state_repo.get_promotion_records()
@@ -777,11 +775,15 @@ class FaceRepository:
                 created_at = profile.created_at
             if created_at is None:
                 created_at = min((face.created_at for face in manual_faces), default=_utc_now_iso())
-            thumbnail_path = cover_paths.get(person_id)
+            cover = covers.get(person_id)
+            thumbnail_path = cover.thumbnail_path if cover is not None else None
+            cover_asset_id = cover.asset_id if cover is not None else None
             if not thumbnail_path and row is not None:
                 thumbnail_path = row["thumbnail_path"]
+                cover_asset_id = row["asset_id"]
             if not thumbnail_path and manual_faces:
                 thumbnail_path = manual_faces[0].thumbnail_path
+                cover_asset_id = manual_faces[0].asset_id
             resolved_thumbnail: Path | None = None
             if thumbnail_path:
                 resolved_thumbnail = (self._db_path.parent / thumbnail_path).resolve()
@@ -809,6 +811,7 @@ class FaceRepository:
                     profile_state=profile_state_for_sample_count(evidence_asset_count),
                     evidence_asset_count=evidence_asset_count,
                     promotion_state=promotion_state,
+                    cover_asset_id=cover_asset_id,
                 )
             )
         summaries.sort(key=lambda summary: (-summary.face_count, summary.created_at, summary.person_id))
@@ -823,6 +826,47 @@ class FaceRepository:
         if not include_hidden:
             summaries = [summary for summary in summaries if not summary.is_hidden]
         return summaries
+
+    def get_person_cover_candidates(
+        self, person_ids: Iterable[str]
+    ) -> dict[str, list[tuple[str, Path]]]:
+        """Read fallback crops in a batch without loading face embeddings."""
+        unique_ids = _unique_person_ids(person_ids)
+        if not unique_ids:
+            return {}
+        self.initialize()
+        placeholders = ", ".join("?" for _ in unique_ids)
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT faces.person_id, faces.asset_id, faces.thumbnail_path
+                FROM faces
+                LEFT JOIN persons ON persons.person_id = faces.person_id
+                WHERE faces.person_id IN ({placeholders})
+                    AND COALESCE(faces.thumbnail_path, '') != ''
+                ORDER BY CASE WHEN faces.face_id = persons.key_face_id THEN 0 ELSE 1 END,
+                    faces.confidence DESC, faces.box_w * faces.box_h DESC, faces.face_id ASC
+                """,
+                unique_ids,
+            ).fetchall()
+        candidates: dict[str, list[tuple[str, Path]]] = defaultdict(list)
+        for row in rows:
+            candidates[str(row["person_id"])].append(
+                (
+                    str(row["asset_id"]),
+                    (self._db_path.parent / row["thumbnail_path"]).resolve(),
+                )
+            )
+        if self._state_repo is not None:
+            for face in self._state_repo.get_manual_faces_for_persons(unique_ids):
+                if face.thumbnail_path:
+                    candidates[face.person_id].append(
+                        (
+                            face.asset_id,
+                            (self._db_path.parent / face.thumbnail_path).resolve(),
+                        )
+                    )
+        return dict(candidates)
 
     def is_person_hidden(self, person_id: str) -> bool:
         if self._state_repo is None:

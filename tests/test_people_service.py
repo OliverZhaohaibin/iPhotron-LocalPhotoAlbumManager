@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,13 +14,14 @@ from PIL import Image
 
 from iPhoto.application.services.recognition_merge_service import RecognitionMergeService
 from iPhoto.application.services.recognition_query_service import RecognitionQueryService
+from iPhoto.bootstrap.library_asset_lifecycle_service import LibraryAssetLifecycleService
 from iPhoto.bootstrap.library_people_service import (
     create_people_asset_repository,
     create_people_service,
 )
 from iPhoto.bootstrap.library_pet_service import create_pet_service
 from iPhoto.cache.index_store import get_global_repository, reset_global_repository
-from iPhoto.config import WORK_DIR_NAME
+from iPhoto.config import RECENTLY_DELETED_DIR_NAME, WORK_DIR_NAME
 from iPhoto.gui.ui.widgets.recognition_annotations import (
     face_annotation_adapter,
     pet_annotation_adapter,
@@ -111,6 +113,213 @@ def _write_image(library_root: Path, rel_path: str, size: tuple[int, int] = (400
     image_path.parent.mkdir(parents=True, exist_ok=True)
     Image.new("RGB", size, color=(120, 130, 140)).save(image_path)
     return image_path
+
+
+@pytest.mark.parametrize("custom_cover", [False, True])
+@pytest.mark.parametrize("manual_fallback", [False, True])
+def test_trashed_person_cover_uses_remaining_photo_and_survives_restore(
+    tmp_path: Path, custom_cover: bool, manual_fallback: bool
+) -> None:
+    library_root = tmp_path / "Library"
+    source = _write_image(library_root, "album/cover.jpg")
+    _write_image(library_root, "album/remaining.jpg")
+    assets = get_global_repository(library_root)
+    assets.write_rows(
+        [
+            {"id": "asset-cover", "rel": "album/cover.jpg", "face_status": "done"},
+            {"id": "asset-remaining", "rel": "album/remaining.jpg", "face_status": "done"},
+        ]
+    )
+    service = create_people_service(library_root)
+    repository = service.repository()
+    assert repository is not None
+    paths = service.paths()
+    assert paths is not None
+    cover_crop = _write_image(paths.root_dir, "thumbnails/cover.jpg")
+    remaining_crop = _write_image(paths.root_dir, "thumbnails/remaining.jpg")
+    cover_face = replace(
+        _face_record(
+            face_id="face-cover",
+            asset_id="asset-cover",
+            asset_rel="album/cover.jpg",
+            person_id="person-a",
+        ),
+        thumbnail_path="thumbnails/cover.jpg",
+    )
+    remaining_face = replace(
+        _face_record(
+            face_id="face-remaining",
+            asset_id="asset-remaining",
+            asset_rel="album/remaining.jpg",
+            person_id="person-a",
+        ),
+        thumbnail_path="thumbnails/remaining.jpg",
+    )
+    repository.replace_all(
+        [cover_face] if manual_fallback else [cover_face, remaining_face],
+        [
+            _person_record(
+                person_id="person-a",
+                key_face_id="face-remaining" if custom_cover and not manual_fallback else "face-cover",
+                face_count=1 if manual_fallback else 2,
+                name="Alice",
+            )
+        ],
+    )
+    if manual_fallback:
+        assert repository.state_repository is not None
+        repository.state_repository.upsert_manual_face(
+            _manual_face_record(
+                face_id="face-remaining",
+                asset_id="asset-remaining",
+                asset_rel="album/remaining.jpg",
+                person_id="person-a",
+                thumbnail_path="thumbnails/remaining.jpg",
+            )
+        )
+    if custom_cover:
+        assert service.set_cluster_cover("person-a", "face-cover")
+    assert service.list_clusters()[0].thumbnail_path == cover_crop
+    pets = create_pet_service(library_root)
+    queries = RecognitionQueryService(library_root, people_service=service, pet_service=pets)
+    assert queries.load_dashboard().people[0].thumbnail_path == cover_crop
+
+    trash_root = library_root / RECENTLY_DELETED_DIR_NAME
+    trash_root.mkdir()
+    target = trash_root / source.name
+    source.rename(target)
+    lifecycle = LibraryAssetLifecycleService(
+        library_root, scan_service=SimpleNamespace(pair_album=lambda _root: [])
+    )
+    deleted = lifecycle.apply_move(
+        moved=[(source, target)],
+        source_root=source.parent,
+        destination_root=trash_root,
+        trash_root=trash_root,
+    )
+    assert deleted.source_index_ok and deleted.destination_index_ok
+    assert assets.get_rows_by_ids(["asset-cover"])["asset-cover"]["is_deleted"] == 1
+    assert cover_crop.is_file()
+
+    summary = service.list_clusters()[0]
+    assert summary.thumbnail_path == remaining_crop
+    assert summary.asset_count == 1
+    assert summary.name == "Alice"
+    assert service.load_dashboard()[0][0].thumbnail_path == remaining_crop
+    queries.invalidate()
+    assert queries.load_dashboard().people[0].thumbnail_path == remaining_crop
+    restarted = create_people_service(library_root)
+    try:
+        assert restarted.list_clusters()[0].thumbnail_path == remaining_crop
+    finally:
+        restarted.shutdown()
+
+    target.rename(source)
+    restored = lifecycle.apply_move(
+        moved=[(target, source)],
+        source_root=trash_root,
+        destination_root=source.parent,
+        trash_root=trash_root,
+        is_restore=True,
+    )
+    assert restored.source_index_ok and restored.destination_index_ok
+    assert service.list_clusters()[0].thumbnail_path == cover_crop
+    assert service.list_clusters()[0].asset_count == 2
+    pets.shutdown()
+    service.shutdown()
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_unavailable_person_cover_does_not_use_another_person_photo(
+    tmp_path: Path, missing: bool
+) -> None:
+    library_root = tmp_path / "Library"
+    assets = get_global_repository(library_root)
+    assets.write_rows(
+        [
+            {"id": "asset-a", "rel": f"{RECENTLY_DELETED_DIR_NAME}/a.jpg", "is_deleted": 1},
+            {"id": "asset-b", "rel": "album/b.jpg"},
+        ]
+    )
+    if missing:
+        assets.remove_rows([f"{RECENTLY_DELETED_DIR_NAME}/a.jpg"])
+    service = create_people_service(library_root)
+    repository = service.repository()
+    assert repository is not None
+    repository.replace_all(
+        [
+            replace(
+                _face_record(
+                    face_id=f"face-{key}",
+                    asset_id=f"asset-{key}",
+                    asset_rel=f"album/{key}.jpg",
+                    person_id=f"person-{key}",
+                ),
+                thumbnail_path=f"thumbnails/{key}.jpg",
+            )
+            for key in ("a", "b")
+        ],
+        [
+            _person_record(person_id=f"person-{key}", key_face_id=f"face-{key}", face_count=1)
+            for key in ("a", "b")
+        ],
+    )
+    assert service.set_cluster_cover("person-a", "face-a")
+
+    summaries = {summary.person_id: summary for summary in service.list_clusters()}
+
+    assert summaries["person-a"].thumbnail_path is None
+    assert summaries["person-a"].asset_count == 0
+    assert summaries["person-b"].thumbnail_path == repository.db_path.parent / "thumbnails/b.jpg"
+    assert repository.state_repository.get_person_cover("person-a").asset_id == "asset-a"
+    service.shutdown()
+
+
+def test_valid_custom_cover_survives_missing_detection_until_source_is_removed(tmp_path: Path) -> None:
+    library_root = tmp_path / "Library"
+    assets = get_global_repository(library_root)
+    assets.write_rows(
+        [
+            {"id": "asset-cover", "rel": "album/cover.jpg"},
+            {"id": "asset-remaining", "rel": "album/remaining.jpg"},
+        ]
+    )
+    service = create_people_service(library_root)
+    repository = service.repository()
+    assert repository is not None
+    faces = [
+        replace(
+            _face_record(
+                face_id=f"face-{key}",
+                asset_id=f"asset-{key}",
+                asset_rel=f"album/{key}.jpg",
+                person_id="person-a",
+            ),
+            thumbnail_path=f"thumbnails/{key}.jpg",
+        )
+        for key in ("cover", "remaining")
+    ]
+    repository.replace_all(
+        faces,
+        [_person_record(person_id="person-a", key_face_id="face-remaining", face_count=2)],
+    )
+    assert service.set_cluster_cover("person-a", "face-cover")
+    repository.replace_all(
+        faces[1:],
+        [_person_record(person_id="person-a", key_face_id="face-remaining", face_count=1)],
+    )
+    assert (
+        service.list_clusters()[0].thumbnail_path
+        == repository.db_path.parent / "thumbnails/cover.jpg"
+    )
+
+    assets.remove_rows(["album/cover.jpg"])
+
+    assert (
+        service.list_clusters()[0].thumbnail_path
+        == repository.db_path.parent / "thumbnails/remaining.jpg"
+    )
+    service.shutdown()
 
 
 def _person_record(
@@ -592,6 +801,15 @@ def test_people_service_uses_persisted_group_cover(tmp_path: Path) -> None:
     assert service.set_group_cover(group.group_id, "asset-older") is True
     listed = service.list_groups()
     assert listed[0].cover_asset_path == library_root / "album/older.jpg"
+
+    global_repo.append_rows(
+        [{"id": "asset-older", "rel": "album/older.jpg", "is_deleted": 1}]
+    )
+    assert service.list_groups()[0].cover_asset_path == library_root / "album/newer.jpg"
+    assert (
+        service.get_group_summary(group.group_id).cover_asset_path == library_root / "album/newer.jpg"
+    )
+    assert service.list_groups()[0].asset_count == 1
 
 
 def test_people_service_can_delete_group(tmp_path: Path) -> None:

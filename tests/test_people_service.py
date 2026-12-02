@@ -3301,6 +3301,77 @@ def _edit_request(service, asset_id, annotation_id, target):
     )
 
 
+@pytest.mark.parametrize(
+    ("source", "redirect_target"),
+    [
+        ("auto", None),
+        ("manual", None),
+        ("rescanned-auto", None),
+        ("auto", "B"),
+        ("auto", "A"),
+    ],
+)
+def test_person_cover_fallback_honors_effective_face_identity(
+    recognition_edit_library, source: str, redirect_target: str | None
+) -> None:
+    from iPhoto.domain.recognition_edits import RecognitionEditStatus
+
+    root, people, pets, edits, _merges = recognition_edit_library
+    repository = people.repository()
+    faces = [
+        replace(
+            face,
+            thumbnail_path=(
+                None
+                if source == "manual" and face.face_id == "FA"
+                else f"thumbnails/{face.face_id}.jpg"
+            ),
+        )
+        for face in repository.get_all_faces()
+    ]
+    repository.replace_all(faces, repository.get_all_person_records())
+    for face in faces:
+        if face.thumbnail_path:
+            _write_image(repository.db_path.parent, face.thumbnail_path)
+    manual_crop = _write_image(repository.db_path.parent, "thumbnails/manual.png")
+    assert people.set_cluster_cover("A", "FA2")
+    face_id = "FB" if source == "manual" else "FA"
+    outcome = edits.reassign_annotation(_edit_request(people, "photo", face_id, "pet:P"))
+    assert outcome.status == RecognitionEditStatus.CHANGED
+    if source == "rescanned-auto":
+        _, _, face_id, _, _ = _replace_cross_kind_assignment_source(people, pets, "person")
+    if redirect_target is not None:
+        merged = people.merge_identities("pet:P", f"person:{redirect_target}")
+        assert merged is not None and merged.merged
+    saved_assignments = repository.state_repository.get_annotation_identity_assignments(
+        [("person", face_id)]
+    )
+    saved_cover = repository.state_repository.get_person_cover("A")
+
+    assets = get_global_repository(root)
+    assets.append_rows([{"id": "other-a", "rel": "other-a.jpg", "is_deleted": 1}])
+    summary = next(summary for summary in people.list_clusters() if summary.person_id == "A")
+
+    # The photo still belongs to A through its other face, so asset-level
+    # membership alone cannot validate the candidate crop.
+    assert "photo" in people.cluster_asset_ids("A")
+    if redirect_target == "A":
+        expected_crop = (repository.db_path.parent / "thumbnails/FA.jpg").resolve()
+    elif source == "manual":
+        expected_crop = None
+    else:
+        expected_crop = manual_crop.resolve()
+    assert summary.thumbnail_path == expected_crop
+    assert repository.state_repository.get_annotation_identity_assignments(
+        [("person", face_id)]
+    ) == saved_assignments
+    assert repository.state_repository.get_person_cover("A") == saved_cover
+
+    assets.append_rows([{"id": "other-a", "rel": "other-a.jpg", "is_deleted": 0}])
+    restored = next(summary for summary in people.list_clusters() if summary.person_id == "A")
+    assert restored.thumbnail_path == (repository.db_path.parent / "thumbnails/FA2.jpg").resolve()
+
+
 def _replace_cross_kind_assignment_source(people, pets, source):
     """Model the new UUIDs emitted by detection while retaining stable geometry keys."""
     from dataclasses import replace

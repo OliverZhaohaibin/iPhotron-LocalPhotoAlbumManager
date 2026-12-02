@@ -839,7 +839,7 @@ class FaceRepository:
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 f"""
-                SELECT faces.person_id, faces.asset_id, faces.thumbnail_path
+                SELECT faces.face_id, faces.person_id, faces.asset_id, faces.thumbnail_path
                 FROM faces
                 LEFT JOIN persons ON persons.person_id = faces.person_id
                 WHERE faces.person_id IN ({placeholders})
@@ -849,23 +849,41 @@ class FaceRepository:
                 """,
                 unique_ids,
             ).fetchall()
-        candidates: dict[str, list[tuple[str, Path]]] = defaultdict(list)
-        for row in rows:
-            candidates[str(row["person_id"])].append(
-                (
-                    str(row["asset_id"]),
-                    (self._db_path.parent / row["thumbnail_path"]).resolve(),
-                )
+        crop_rows = [
+            (
+                str(row["face_id"]),
+                str(row["person_id"]),
+                str(row["asset_id"]),
+                str(row["thumbnail_path"]),
             )
+            for row in rows
+        ]
+        assignments = {}
         if self._state_repo is not None:
-            for face in self._state_repo.get_manual_faces_for_persons(unique_ids):
-                if face.thumbnail_path:
-                    candidates[face.person_id].append(
-                        (
-                            face.asset_id,
-                            (self._db_path.parent / face.thumbnail_path).resolve(),
-                        )
-                    )
+            crop_rows.extend(
+                (face.face_id, face.person_id, face.asset_id, face.thumbnail_path)
+                for face in self._state_repo.get_manual_faces_for_persons(unique_ids)
+                if face.thumbnail_path
+            )
+            assignments = self._state_repo.get_annotation_identity_assignments(
+                ("person", face_id) for face_id, _person_id, _asset_id, _path in crop_rows
+            )
+        effective_refs = [
+            assignments.get(("person", face_id), ("person", person_id))
+            for face_id, person_id, _asset_id, _path in crop_rows
+        ]
+        canonical = self._canonical_identity_refs(effective_refs)
+        candidates: dict[str, list[tuple[str, Path]]] = defaultdict(list)
+        for (_face_id, person_id, asset_id, thumbnail_path), identity in zip(
+            crop_rows, effective_refs, strict=True
+        ):
+            # Another face may keep the photo in this identity after this
+            # particular crop has been assigned elsewhere.
+            if canonical[identity][:2] != ("person", person_id):
+                continue
+            candidates[person_id].append(
+                (asset_id, (self._db_path.parent / thumbnail_path).resolve())
+            )
         return dict(candidates)
 
     def is_person_hidden(self, person_id: str) -> bool:

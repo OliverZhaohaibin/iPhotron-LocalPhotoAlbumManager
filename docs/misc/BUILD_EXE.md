@@ -539,6 +539,20 @@ The installer requires Windows 10+ on x64-compatible systems and administrator
 rights. It preserves the original `EDABED0E-8055-45E6-9841-2A1FFA1C0573` AppId
 and historical `Program Files\iPhoto` default, allowing Inno to reuse an
 existing installation directory. Keep that AppId stable across releases.
+Setup checks the matching uninstall registration in HKLM/HKCU, in both
+32-bit and 64-bit views, using a key derived from the declared AppId. After
+language selection, an existing installation produces a localized Yes/No
+confirmation showing the incoming version and the current destination folder.
+Yes accepts overwriting that folder and skips destination selection. No is the
+default and continues the normal installation flow with the destination page
+shown, so the user can choose another folder; it does not exit Setup. The
+normal native defaults and any explicit `/DIR` value remain available in that
+page. The Ready page always shows the destination before installation starts.
+Libraries/settings remain intact, and same-version reinstalls are not
+incorrectly described as a newer-version upgrade. Silent installations retain
+the existing unattended overwrite behavior without displaying a dialog.
+Directory reuse remains Inno's native matching-install behavior; this choice
+does not migrate the installation scope or create an independent app identity.
 Setup creates a Start menu shortcut and offers an optional desktop shortcut;
 the final launch runs as the original user and is skipped for silent installs.
 `.ipo` sidecars are not registered as shell-open documents because the GUI
@@ -590,6 +604,12 @@ Before release, use an isolated Windows account/library to check:
    (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=setup.log`).
 2. Upgrade an installation with the same AppId; check directory reuse,
    application version, and preservation of library/settings/extension data.
+   Verify detection for HKLM/HKCU registrations in both registry views, one
+   confirmation in each selected language, and no confirmation on a fresh
+   machine. Yes must retain the displayed folder; No must continue to the
+   destination page and allow choosing another folder without exiting. Verify
+   the Ready page shows the actual destination. Repeat a same-version reinstall
+   and a silent upgrade; silent runs must not wait for a confirmation dialog.
 3. Photo/video/Live Photo rendering, offline geocoding, translations, and
    ExifTool/FFmpeg discovery with the target user's tool installation.
 4. Online and offline Maps/People & Pets installation using the

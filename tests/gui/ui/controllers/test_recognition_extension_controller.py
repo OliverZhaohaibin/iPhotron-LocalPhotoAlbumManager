@@ -2,7 +2,7 @@ from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -138,15 +138,28 @@ def test_missing_models_share_one_silent_package_install(desktop, tmp_path, firs
     controller.model_unavailable(RecognitionModelFailure(tmp_path, 1, second_kind, "missing"))
     assert controller._popup is None
     assert controller._progress_dialog is None
+    context.library.set_recognition_models_installing.assert_called_once_with(True)
 
     assert QThreadPool.globalInstance().waitForDone(5000)
     QCoreApplication.processEvents()
 
     assert context.recognition_extensions.execute.call_count == 1
+    assert context.library.set_recognition_models_installing.call_args_list == [call(True), call(False)]
     assert context.recognition_extensions.execute.call_args.args[0] == RecognitionExtensionRequest()
     context.library.recognition_extension_installed.assert_called_once()
     controller._toast.show_toast.assert_not_called()
     assert controller._popup is None
+
+
+def test_shutdown_result_cannot_clear_a_new_installation_status(desktop, tmp_path):
+    _, controller, context = desktop
+    controller.shutdown()
+    context.library.set_recognition_models_installing.reset_mock()
+
+    controller._finished(RecognitionExtensionResult(tmp_path / "models"))
+
+    context.library.set_recognition_models_installing.assert_not_called()
+    context.library.recognition_extension_installed.assert_not_called()
 
 
 def test_model_popup_is_once_per_process_and_discards_stale_results(desktop, tmp_path):

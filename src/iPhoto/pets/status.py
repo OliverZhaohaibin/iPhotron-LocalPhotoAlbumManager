@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from enum import StrEnum
 from typing import Any
 
+from iPhoto.domain.recognition_status import RecognitionScanStatus, RecognitionScanStatusCode
 from iPhoto.utils.pathutils import tolerant_int
 
 PET_STATUS_PENDING = "pending"
@@ -25,23 +24,8 @@ PET_STATUS_VALUES = frozenset(
 )
 
 
-class PetScanStatusCode(StrEnum):
-    DISABLED = "disabled"
-    UNAVAILABLE = "unavailable"
-    CONSOLIDATION_PAUSED = "consolidation_paused"
-    PAUSED = "paused"
-    ASSET_RETRY = "asset_retry"
-    ASSET_FAILED = "asset_failed"
-
-
-@dataclass(frozen=True, slots=True)
-class PetScanStatus:
-    """Details of a scan status that the dashboard can translate."""
-
-    code: PetScanStatusCode
-    reason: str = ""
-
-
+PetScanStatusCode = RecognitionScanStatusCode
+PetScanStatus = RecognitionScanStatus
 type PetScanMessage = PetScanStatus | str
 
 

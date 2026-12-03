@@ -31,8 +31,9 @@ from iPhoto.application.services.recognition_merge_service import (
 from iPhoto.gui.i18n import tr
 from iPhoto.gui.services.pinned_items_service import PinnedItemsService
 from iPhoto.people.repository import PeopleGroupSummary, PersonSummary
+from iPhoto.people.status import FaceScanMessage
 from iPhoto.pets.records import PetSummary
-from iPhoto.pets.status import PetScanMessage, PetScanStatus, PetScanStatusCode
+from iPhoto.pets.status import PetScanMessage
 
 from ..menus.core import MenuActionSpec, MenuContext, populate_menu
 from ..menus.style import apply_menu_style
@@ -44,6 +45,7 @@ from .people_dashboard_shared import (
     _resolve_dashboard_dark_mode,
     configure_people_cover_cache,
 )
+from .people_dashboard_status import scan_status_details, scan_status_text
 
 logger = logging.getLogger(__name__)
 _LOCKED_RETRY_INTERVAL_MS = 1500
@@ -63,31 +65,6 @@ def _pet_service(library_root: Path | None = None) -> PetService:
     from iPhoto.pets.service import PetService
 
     return PetService(library_root)
-
-
-def _pet_scan_status_text(message: PetScanMessage | None) -> str | None:
-    if not isinstance(message, PetScanStatus):
-        return message
-    match message.code:
-        case PetScanStatusCode.DISABLED:
-            return tr("PeopleDashboard", "Pet scanning is disabled.")
-        case PetScanStatusCode.UNAVAILABLE:
-            return tr("PeopleDashboard", "Pet scanning is unavailable for this library.")
-        case PetScanStatusCode.CONSOLIDATION_PAUSED:
-            return tr("PeopleDashboard", "Pet scan consolidation paused: {reason}").format(
-                reason=message.reason
-            )
-        case PetScanStatusCode.PAUSED:
-            return tr("PeopleDashboard", "Pet scanning paused: {reason}").format(
-                reason=message.reason
-            )
-        case PetScanStatusCode.ASSET_RETRY:
-            return tr("PeopleDashboard", "Some assets need a pet-scan retry.")
-        case PetScanStatusCode.ASSET_FAILED:
-            return tr(
-                "PeopleDashboard", "Some assets could not be pet scanned and were marked failed."
-            )
-    return None
 
 
 @dataclass(frozen=True)
@@ -113,7 +90,7 @@ class _PeopleDashboardLoaderWorker(QRunnable):
         people_service: PeopleService,
         pet_service: PetService,
         query_service: object | None = None,
-        status_message: str | None,
+        status_message: FaceScanMessage | None,
         show_hidden_people: bool,
         signals: _PeopleDashboardLoaderSignals,
     ) -> None:
@@ -209,8 +186,9 @@ class PeopleDashboardWidget(QWidget):
         self._merge_service: object = _UnboundRecognitionMergeService()
         self._query_service: object | None = None
         self._pinned_service: PinnedItemsService | None = None
-        self._status_message: str | None = None
+        self._status_message: FaceScanMessage | None = None
         self._pet_status_message: PetScanMessage | None = None
+        self._models_installing = False
         self._summaries: list[PersonSummary] = []
         self._groups: list[PeopleGroupSummary] = []
         self._pet_summaries: list[PetSummary] = []
@@ -397,7 +375,7 @@ class PeopleDashboardWidget(QWidget):
         pet_summaries: list[PetSummary],
         pending: int,
         pet_pending: int,
-        status_message: str | None = None,
+        status_message: FaceScanMessage | None = None,
         index_version: int = 0,
         identity_order: tuple[str, ...] = (),
     ) -> bool:
@@ -458,7 +436,7 @@ class PeopleDashboardWidget(QWidget):
     def build_pet_query(self, pet_id: str):
         return self._pet_service.build_pet_query(pet_id)
 
-    def set_status_message(self, message: str | None) -> None:
+    def set_status_message(self, message: FaceScanMessage | None) -> None:
         self._status_message = message or None
         self._update_status_labels()
 
@@ -466,8 +444,12 @@ class PeopleDashboardWidget(QWidget):
         self._pet_status_message = message or None
         self._update_status_labels()
 
+    def set_models_installing(self, installing: bool) -> None:
+        self._models_installing = bool(installing)
+        self._update_status_labels()
+
     def retranslate_ui(self) -> None:
-        self._title.setText(tr("PeopleDashboard", "People"))
+        self._title.setText(tr("PeopleDashboard", "People & Pets"))
         self._refresh_button.setText(tr("PeopleDashboard", "Refresh"))
         self._groups_title.setText(tr("PeopleDashboard", "Groups"))
         self._people_title.setText(tr("PeopleDashboard", "People & Pets"))
@@ -544,7 +526,7 @@ class PeopleDashboardWidget(QWidget):
         pet_summaries: list[PetSummary],
         pending: int,
         pet_pending: int,
-        status_message: str | None,
+        status_message: FaceScanMessage | None,
         identity_order: tuple[str, ...] = (),
     ) -> None:
         if generation != self._load_generation:
@@ -609,8 +591,9 @@ class PeopleDashboardWidget(QWidget):
                 self._emit_first_viewport_ready()
             return
 
-        # Pet scan status arrives independently and may change while cards load.
-        self._set_empty_status_labels(status_message or self._status_message)
+        # Both scan states arrive independently. A dashboard snapshot must never
+        # replay a warning that was cleared while its SQL read was in flight.
+        self._set_empty_status_labels()
         self._empty.show()
         self._scroll.hide()
         self._clear_group_cards()
@@ -1596,7 +1579,12 @@ class PeopleDashboardWidget(QWidget):
 
     def _update_status_labels(self) -> None:
         if self._loading:
-            if not self._summaries and not self._pet_summaries and not self._groups:
+            if (
+                (self._summaries or self._pet_summaries or self._groups)
+                and not self._scroll.isHidden()
+            ):
+                self._set_populated_message()
+            else:
                 self._set_loading_message()
             return
         if self._load_failure_retryable is not None:
@@ -1608,32 +1596,70 @@ class PeopleDashboardWidget(QWidget):
         if self._summaries or self._pet_summaries:
             self._set_populated_message()
             return
-        self._set_empty_status_labels(self._status_message)
+        self._set_empty_status_labels()
 
-    def _set_empty_status_labels(self, face_status: str | None) -> None:
-        pet_status = _pet_scan_status_text(self._pet_status_message)
-        text = "\n".join(message for message in (face_status, pet_status) if message)
-        if not text:
-            text = (
-                self._scanning_message()
-                if self._last_pending_faces > 0 or self._last_pending_pets > 0
-                else self._empty_clusters_message()
+    def _recognition_status_text(self) -> str:
+        messages = []
+        if self._models_installing:
+            messages.append(
+                tr(
+                    "PeopleDashboard",
+                    "Preparing People & Pets models… Recognition will resume automatically.",
+                )
             )
+        for kind, status, pending in (
+            ("face", self._status_message, self._last_pending_faces),
+            ("pet", self._pet_status_message, self._last_pending_pets),
+        ):
+            text = scan_status_text(
+                kind,
+                status,
+                pending=pending,
+                models_installing=self._models_installing,
+            )
+            if text:
+                messages.append(text)
+        details = "\n".join(
+            filter(
+                None,
+                (
+                    scan_status_details(
+                        self._status_message, models_installing=self._models_installing
+                    ),
+                    scan_status_details(
+                        self._pet_status_message, models_installing=self._models_installing
+                    ),
+                ),
+            )
+        )
+        self._message.setToolTip(details)
+        self._empty.setToolTip(details)
+        return "\n".join(messages)
+
+    def _set_empty_status_labels(self) -> None:
+        status = self._recognition_status_text()
+        text = self._empty_clusters_message()
+        if status:
+            text += "\n\n" + status
         self._message.setText(text)
+        self._message.hide()
         self._empty.setText(text)
 
     def _set_unbound_message(self) -> None:
-        self._message.setText(
-            tr("PeopleDashboard", "Bind a Basic Library to see People & Pets clusters.")
-        )
-        self._empty.setText(
-            tr("PeopleDashboard", "People & Pets appear here after a library is bound and scanned.")
-        )
+        text = tr("PeopleDashboard", "Open a library to see people and pets.")
+        self._message.setText(text)
+        self._message.hide()
+        self._empty.setText(text)
+        self._message.setToolTip("")
+        self._empty.setToolTip("")
 
     def _set_loading_message(self) -> None:
         text = tr("PeopleDashboard", "Loading People & Pets dashboard…")
         self._message.setText(text)
+        self._message.hide()
         self._empty.setText(text)
+        self._message.setToolTip("")
+        self._empty.setToolTip("")
 
     def _set_load_failure_message(self, retryable: bool) -> None:
         if retryable:
@@ -1647,25 +1673,24 @@ class PeopleDashboardWidget(QWidget):
                 "People & Pets could not be loaded. Please try refreshing the page.",
             )
         self._message.setText(text)
+        has_cards = bool(self._summaries or self._pet_summaries or self._groups)
+        self._message.setVisible(has_cards and not self._scroll.isHidden())
         self._empty.setText(text)
+        self._message.setToolTip("")
+        self._empty.setToolTip("")
 
     def _set_populated_message(self) -> None:
         self._message.setText(
-            tr(
+            self._recognition_status_text()
+            or tr(
                 "PeopleDashboard",
                 "Click a person, pet, or group card to open matching assets.",
             )
         )
-
-    def _scanning_message(self) -> str:
-        return tr(
-            "PeopleDashboard",
-            "Scanning faces and pets in the background. This page will fill in as "
-            "clusters are ready.",
-        )
+        self._message.show()
 
     def _empty_clusters_message(self) -> str:
-        return tr("PeopleDashboard", "No People or Pets clusters yet. Run a scan to build groups.")
+        return tr("PeopleDashboard", "No people or pets to show yet.")
 
     def _show_hidden_merge_warning(self) -> None:
         dialogs.show_warning(

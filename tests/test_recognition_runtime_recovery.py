@@ -20,6 +20,7 @@ from iPhoto.cache.index_store import get_global_repository
 from iPhoto.library.workers import face_scan_worker, pet_scan_worker
 from iPhoto.people.errors import FaceModelUnavailableError, FaceRuntimeUnavailableError
 from iPhoto.people.pipeline import FaceClusterPipeline
+from iPhoto.people.status import FaceScanStatusCode
 from iPhoto.pets import pipeline as pets
 from iPhoto.recognition import onnx_runtime as ort
 
@@ -345,9 +346,13 @@ def test_no_verified_official_face_model_checks_runtime_before_model_recovery(
     assert failures == (["missing"] if has_work and runtime_failure is None else [])
     assert not events
     assert bool(import_attempts) is has_work
-    assert messages == ([
-        "Face scanning unavailable: install the optional AI dependencies and rescan."
-    ] if has_work and runtime_failure is not None else [])
+    expected = (
+        FaceScanStatusCode.RUNTIME_UNAVAILABLE if runtime_failure is not None
+        else FaceScanStatusCode.MODELS_REQUIRED
+    ) if has_work else FaceScanStatusCode.COMPLETED
+    assert [message.code for message in messages] == [FaceScanStatusCode.PREPARING, expected]
+    if has_work and runtime_failure is not None:
+        assert "install the optional AI dependencies" in messages[-1].reason
     with sqlite3.connect(tmp_path / ".iPhoto/global_index.db") as db:
         assert db.execute("SELECT face_status, pet_status FROM assets ORDER BY id").fetchall() == ([
             ("pending", "done"), ("retry", "done")

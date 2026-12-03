@@ -1945,7 +1945,8 @@ def resolve_pet_model_path(relative_path: Path, *, directory: bool = False) -> P
         except (OSError, RuntimeError) as exc:
             if override and root == Path(override).expanduser():
                 raise PetModelUnavailableError(
-                    f"Pet scanning unavailable: invalid model override artifact at {candidate}."
+                    f"Pet scanning unavailable: invalid model override artifact at {candidate}.",
+                    reason="invalid_override",
                 ) from exc
             if root == user_cache:
                 model_path = candidate / f"{relative.name}.onnx" if directory else candidate

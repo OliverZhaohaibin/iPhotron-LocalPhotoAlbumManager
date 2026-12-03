@@ -40,6 +40,7 @@ from iPhoto.people.repository import FaceRecord, FaceRepository, ManualFaceRecor
 from iPhoto.people.scan_session import FaceScanSession
 from iPhoto.people.service import PeopleService, face_library_paths, shared_face_model_dir
 from iPhoto.people.state_repository import FaceStateRepository
+from iPhoto.people.status import FaceScanStatus, FaceScanStatusCode
 from iPhoto.pets.index_coordinator import PetIndexCoordinator
 from iPhoto.pets.records import PetDetectionRecord, PetRecord
 from iPhoto.pets.repository import PetRepository
@@ -3388,8 +3389,9 @@ def test_face_scan_availability_error_preserves_all_pending_rows(
     assert rows["asset-b"]["face_status"] == "retry"
     assert failures == ([] if reason == "runtime" else [reason])
     if reason == "invalid_override":
-        assert "operator-models" in statuses[-1]
-        assert "Fix or unset IPHOTO_FACE_MODEL_DIR" in statuses[-1]
+        assert statuses[-1].code == FaceScanStatusCode.INVALID_MODEL_OVERRIDE
+        assert "operator-models" in statuses[-1].reason
+        assert "IPHOTO_FACE_MODEL_DIR" in statuses[-1].reason
 
 
 def test_face_scan_worker_marks_retry_error_failed_on_second_attempt(tmp_path: Path) -> None:
@@ -3401,7 +3403,7 @@ def test_face_scan_worker_marks_retry_error_failed_on_second_attempt(tmp_path: P
         ]
     )
     worker = FaceScanWorker(tmp_path)
-    messages: list[str] = []
+    messages: list[FaceScanStatus] = []
     worker.statusChanged.connect(messages.append)
     coordinator = worker._people_service.coordinator
     assert coordinator is not None
@@ -3431,9 +3433,7 @@ def test_face_scan_worker_marks_retry_error_failed_on_second_attempt(tmp_path: P
     rows = global_repo.get_rows_by_rels(["album/a.jpg", "album/copy.jpg"])
     assert rows["album/a.jpg"]["face_status"] == "failed"
     assert rows["album/copy.jpg"]["face_status"] == "done"
-    assert messages == [
-        "Some assets could not be face scanned and will be retried after a rescan."
-    ]
+    assert messages == [FaceScanStatus(FaceScanStatusCode.ASSET_FAILED)]
     assert coordinator._journal.unfinished() == ()
 
 
@@ -3854,7 +3854,7 @@ def test_face_scan_worker_does_not_mark_retry_after_committed_snapshot_error(
     )
     worker = FaceScanWorker(tmp_path, people_service=people_service_with_failing_coordinator)
     worker.finish_input()
-    messages: list[str] = []
+    messages: list[FaceScanStatus] = []
     worker.statusChanged.connect(messages.append)
 
     monkeypatch.setattr(
@@ -3888,7 +3888,9 @@ def test_face_scan_worker_does_not_mark_retry_after_committed_snapshot_error(
     worker.run()
 
     assert global_repo.get_rows_by_ids(["asset-a"])["asset-a"]["face_status"] == "pending"
-    assert messages == ["Face scan committed, but updating scan bookkeeping failed."]
+    assert messages[-1] == FaceScanStatus(
+        FaceScanStatusCode.PAUSED, "Face scan committed, but updating scan bookkeeping failed."
+    )
 
 
 def test_face_scan_worker_reports_unexpected_batch_error_reason(
@@ -3904,7 +3906,7 @@ def test_face_scan_worker_reports_unexpected_batch_error_reason(
     )
     worker = FaceScanWorker(tmp_path)
     worker.finish_input()
-    messages: list[str] = []
+    messages: list[FaceScanStatus] = []
     worker.statusChanged.connect(messages.append)
 
     monkeypatch.setattr(
@@ -3933,7 +3935,7 @@ def test_face_scan_worker_reports_unexpected_batch_error_reason(
     worker.run()
 
     assert global_repo.get_rows_by_ids(["asset-a"])["asset-a"]["face_status"] == "pending"
-    assert messages == ["Face scanning paused: compiled dependency missing"]
+    assert messages[-1] == FaceScanStatus(FaceScanStatusCode.PAUSED, "compiled dependency missing")
 
 
 def test_scanner_worker_does_not_emit_batch_for_failed_persist(tmp_path: Path) -> None:

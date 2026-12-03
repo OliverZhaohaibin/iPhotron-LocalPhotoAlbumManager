@@ -1096,6 +1096,82 @@
             <source>Could not save the pet's name. Please try again.</source>
             <translation>Der Name des Haustiers konnte nicht gespeichert werden. Bitte versuchen Sie es erneut.</translation>
         </message>
+        <message>
+            <source>Pets</source>
+            <translation>Haustiere</translation>
+        </message>
+        <message>
+            <source>{kind}: waiting to start recognition.</source>
+            <translation>{kind}: wartet auf den Erkennungsstart.</translation>
+        </message>
+        <message>
+            <source>{kind}: preparing recognition…</source>
+            <translation>{kind}: Erkennung wird vorbereitet …</translation>
+        </message>
+        <message>
+            <source>{kind}: waiting for photos to be indexed…</source>
+            <translation>{kind}: wartet auf die Indexierung der Fotos …</translation>
+        </message>
+        <message>
+            <source>{kind}: preparing saved recognition data…</source>
+            <translation>{kind}: gespeicherte Erkennungsdaten werden vorbereitet …</translation>
+        </message>
+        <message>
+            <source>{kind}: recognizing photos in the background…</source>
+            <translation>{kind}: Fotos werden im Hintergrund analysiert …</translation>
+        </message>
+        <message>
+            <source>{kind}: recognition is turned off.</source>
+            <translation>{kind}: Erkennung ist ausgeschaltet.</translation>
+        </message>
+        <message>
+            <source>{kind}: recognition is not available for this library. Try reopening the library.</source>
+            <translation>{kind}: Erkennung ist für diese Bibliothek nicht verfügbar. Öffnen Sie die Bibliothek erneut.</translation>
+        </message>
+        <message>
+            <source>{kind}: recognition models need attention. Open People &amp; Pets Extension in Settings.</source>
+            <translation>{kind}: Erkennungsmodelle müssen geprüft werden. Öffnen Sie die Erweiterung für Personen und Haustiere in den Einstellungen.</translation>
+        </message>
+        <message>
+            <source>{kind}: the configured model folder cannot be used. Check the model folder setting.</source>
+            <translation>{kind}: Der konfigurierte Modellordner kann nicht verwendet werden. Prüfen Sie die Modellordnereinstellung.</translation>
+        </message>
+        <message>
+            <source>{kind}: recognition cannot run right now. Restart the app or check its installation.</source>
+            <translation>{kind}: Erkennung ist derzeit nicht möglich. Starten Sie die App neu oder prüfen Sie die Installation.</translation>
+        </message>
+        <message>
+            <source>{kind}: organizing recognition results paused. Use Rescan to try again.</source>
+            <translation>{kind}: Ordnen der Erkennungsergebnisse angehalten. Versuchen Sie es mit „Erneut scannen“ erneut.</translation>
+        </message>
+        <message>
+            <source>{kind}: recognition paused. Try Rescan or reopen the library.</source>
+            <translation>{kind}: Erkennung angehalten. Versuchen Sie es mit „Erneut scannen“ oder öffnen Sie die Bibliothek erneut.</translation>
+        </message>
+        <message>
+            <source>{kind}: some photos are waiting for another recognition attempt.</source>
+            <translation>{kind}: Einige Fotos warten auf einen weiteren Erkennungsversuch.</translation>
+        </message>
+        <message>
+            <source>{kind}: some photos could not be processed. Use Rescan to try again.</source>
+            <translation>{kind}: Einige Fotos konnten nicht verarbeitet werden. Versuchen Sie es mit „Erneut scannen“ erneut.</translation>
+        </message>
+        <message>
+            <source>Preparing People &amp; Pets models… Recognition will resume automatically.</source>
+            <translation>Modelle für Personen &amp; Haustiere werden vorbereitet … Die Erkennung wird automatisch fortgesetzt.</translation>
+        </message>
+        <message>
+            <source>Open a library to see people and pets.</source>
+            <translation>Öffnen Sie eine Bibliothek, um Personen und Haustiere zu sehen.</translation>
+        </message>
+        <message>
+            <source>No people or pets to show yet.</source>
+            <translation>Noch keine Personen oder Haustiere zum Anzeigen.</translation>
+        </message>
+        <message>
+            <source>{kind}: point to this message for recognition details.</source>
+            <translation>{kind}: Zeigen Sie auf diese Meldung, um Erkennungsdetails zu sehen.</translation>
+        </message>
     </context>
     <context>
         <name>AlbumSidebar</name>

@@ -140,6 +140,7 @@ class RecognitionExtensionController(QObject):
 
     def shutdown(self) -> None:
         self._closing = True
+        self._context.library.set_recognition_models_installing(False)
         if self._worker is not None:
             self._worker.cancel()
         if self._upgrade_check is not None:
@@ -321,6 +322,7 @@ class RecognitionExtensionController(QObject):
         worker.signals.finished.connect(self._finished, Qt.ConnectionType.QueuedConnection)
         self._worker = worker
         self._silent_install = silent
+        self._context.library.set_recognition_models_installing(True)
         if not silent:
             self._show_progress()
         QThreadPool.globalInstance().start(worker, -1)
@@ -355,6 +357,7 @@ class RecognitionExtensionController(QObject):
         self._close_progress()
         if self._closing:
             return
+        self._context.library.set_recognition_models_installing(False)
         if isinstance(result, RecognitionExtensionResult):
             self._pending_recovery = None
             self._pending_upgrade = None

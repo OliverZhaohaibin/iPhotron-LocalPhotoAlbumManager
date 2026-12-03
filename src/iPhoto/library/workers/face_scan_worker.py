@@ -6,8 +6,9 @@ import queue
 from pathlib import Path
 from typing import Iterable
 
-from PySide6.QtCore import QCoreApplication, QThread, Signal
+from PySide6.QtCore import QThread, Signal
 
+from ...domain.recognition_status import scan_completion_status
 from ...people.errors import FaceModelUnavailableError, FaceRuntimeUnavailableError
 from ...people.index_coordinator import (
     PeopleIndexCoordinator,
@@ -20,6 +21,8 @@ from ...people.status import (
     FACE_STATUS_FAILED,
     FACE_STATUS_PENDING,
     FACE_STATUS_RETRY,
+    FaceScanStatus,
+    FaceScanStatusCode,
     is_face_scan_candidate,
     normalize_face_status,
 )
@@ -32,7 +35,7 @@ class FaceScanWorker(QThread):
     """Consume pending People assets from the session service."""
 
     peopleIndexUpdated = Signal()
-    statusChanged = Signal(str)
+    statusChanged = Signal(object)
     modelUnavailable = Signal(str)
 
     BATCH_SIZE = 4
@@ -56,6 +59,19 @@ class FaceScanWorker(QThread):
         self._queued_ids: set[str] = set()
         self._input_closed = False
         self._cancelled = False
+        self._last_status: FaceScanStatus | None = None
+        self._processed_batch = False
+
+    def _emit_status(self, code: FaceScanStatusCode, reason: str = "") -> None:
+        status = FaceScanStatus(code, reason)
+        if status != self._last_status and not self._cancelled:
+            self._last_status = status
+            self.statusChanged.emit(status)
+
+    def _finish_scan(self) -> None:
+        counter = getattr(self._people_service.asset_repository, "count_by_face_status", None)
+        counts = counter() if callable(counter) else {}
+        self._emit_status(scan_completion_status(counts if isinstance(counts, dict) else {}).code)
 
     def enqueue_rows(self, rows: Iterable[dict]) -> None:
         for row in rows:
@@ -78,6 +94,7 @@ class FaceScanWorker(QThread):
         self._input_closed = True
 
     def run(self) -> None:  # type: ignore[override]
+        self._emit_status(FaceScanStatusCode.PREPARING)
         self._prime_pending_rows()
         if self._cancelled:
             return
@@ -89,7 +106,7 @@ class FaceScanWorker(QThread):
         try:
             coordinator = self._people_service.coordinator
             if coordinator is None:
-                self.statusChanged.emit("Face scanning is unavailable for this library.")
+                self._emit_status(FaceScanStatusCode.UNAVAILABLE)
                 return
 
             while not self._cancelled:
@@ -99,15 +116,22 @@ class FaceScanWorker(QThread):
                     if self._input_closed:
                         self._top_up_pending_rows()
                         if self._queue.empty():
+                            self._finish_scan()
                             return
+                    self._emit_status(FaceScanStatusCode.WAITING)
                     continue
 
                 try:
+                    self._emit_status(
+                        FaceScanStatusCode.SCANNING if self._processed_batch
+                        else FaceScanStatusCode.PREPARING
+                    )
                     if pipeline is None:
                         if self._cancelled:
                             return
                         load_face_runtime()
                         if not self._cancelled:
+                            self._emit_status(FaceScanStatusCode.MODELS_REQUIRED)
                             self.modelUnavailable.emit("missing")
                         return
                     committed = self._process_batch(
@@ -118,42 +142,43 @@ class FaceScanWorker(QThread):
                     )
                     for asset_id in [str(row.get("id") or "") for row in batch if row.get("id")]:
                         self._queued_ids.discard(asset_id)
+                    self._processed_batch = True
+                    self._emit_status(FaceScanStatusCode.SCANNING)
                     if committed:
                         self.peopleIndexUpdated.emit()
                 except PeopleSnapshotCommittedError as exc:
                     LOGGER.error("Face scan bookkeeping failed after commit: %s", exc, exc_info=True)
                     for asset_id in [str(row.get("id") or "") for row in batch if row.get("id")]:
                         self._queued_ids.discard(asset_id)
-                    self.statusChanged.emit(str(exc))
+                    self._emit_status(FaceScanStatusCode.PAUSED, str(exc))
                     return
                 except FaceModelUnavailableError as exc:
                     if not self._cancelled:
                         if model_override is not None:
-                            self.statusChanged.emit(
-                                QCoreApplication.translate(
-                                    "RecognitionExtension",
-                                    "Face scanning unavailable: '{path}' is missing usable face "
-                                    "models. Fix or unset IPHOTO_FACE_MODEL_DIR, then rescan.",
-                                ).format(path=model_override)
+                            self._emit_status(
+                                FaceScanStatusCode.INVALID_MODEL_OVERRIDE,
+                                f"IPHOTO_FACE_MODEL_DIR={model_override}: {exc}",
                             )
                             self.modelUnavailable.emit("invalid_override")
                         else:
-                            self.statusChanged.emit(str(exc))
+                            self._emit_status(FaceScanStatusCode.MODELS_REQUIRED, str(exc))
                             self.modelUnavailable.emit(exc.reason)
                     return
                 except FaceRuntimeUnavailableError as exc:
                     if not self._cancelled:
-                        self.statusChanged.emit(str(exc))
+                        LOGGER.warning("Face recognition runtime unavailable: %s", exc)
+                        self._emit_status(FaceScanStatusCode.RUNTIME_UNAVAILABLE, str(exc))
                     return
                 except RuntimeError as exc:
                     if not self._cancelled:
-                        self.statusChanged.emit(str(exc))
+                        LOGGER.warning("Face recognition paused: %s", exc)
+                        self._emit_status(FaceScanStatusCode.PAUSED, str(exc))
                     return
                 except Exception as exc:
                     LOGGER.warning("Face scan batch failed: %s", exc, exc_info=True)
                     if not self._cancelled:
                         reason = str(exc).strip() or exc.__class__.__name__
-                        self.statusChanged.emit(f"Face scanning paused: {reason}")
+                        self._emit_status(FaceScanStatusCode.PAUSED, reason)
                     return
         finally:
             close = getattr(pipeline, "close", None)
@@ -246,11 +271,9 @@ class FaceScanWorker(QThread):
                 if (row := rows.get(item.asset_rel)) is not None and row.get("id") == item.asset_id
             ]
         if FACE_STATUS_RETRY in statuses:
-            self.statusChanged.emit("Some assets need a face-scan retry.")
+            self._emit_status(FaceScanStatusCode.ASSET_RETRY)
         if FACE_STATUS_FAILED in statuses:
-            self.statusChanged.emit(
-                "Some assets could not be face scanned and will be retried after a rescan."
-            )
+            self._emit_status(FaceScanStatusCode.ASSET_FAILED)
         metrics = getattr(pipeline, "last_scan_metrics", None)
         LOGGER.info(
             "Face scan batch processed for %s: assets=%d candidates=%d accepted=%d "

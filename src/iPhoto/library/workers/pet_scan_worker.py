@@ -12,6 +12,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
 
+from ...domain.recognition_status import scan_completion_status
 from ...pets.errors import PetModelUnavailableError, PetRuntimeUnavailableError
 from ...pets.index_coordinator import (
     PetIndexCoordinator,
@@ -67,6 +68,19 @@ class PetScanWorker(QThread):
         self._queued_ids: set[str] = set()
         self._input_closed = False
         self._cancelled = False
+        self._last_status: PetScanStatus | None = None
+        self._processed_batch = False
+
+    def _emit_status(self, code: PetScanStatusCode, reason: str = "") -> None:
+        status = PetScanStatus(code, reason)
+        if status != self._last_status and not self._cancelled:
+            self._last_status = status
+            self.statusChanged.emit(status)
+
+    def _finish_scan(self) -> None:
+        counter = getattr(self._pet_service.asset_repository, "count_by_pet_status", None)
+        counts = counter() if callable(counter) else {}
+        self._emit_status(scan_completion_status(counts if isinstance(counts, dict) else {}).code)
 
     def enqueue_rows(self, rows: Iterable[dict]) -> None:
         for row in rows:
@@ -90,38 +104,37 @@ class PetScanWorker(QThread):
 
     def run(self) -> None:  # type: ignore[override]
         if str(os.environ.get("IPHOTO_PET_SCAN_DISABLED", "")).strip() == "1":
-            self.statusChanged.emit(PetScanStatus(PetScanStatusCode.DISABLED))
+            self._emit_status(PetScanStatusCode.DISABLED)
             return
         if self._cancelled:
             return
 
+        self._emit_status(PetScanStatusCode.PREPARING)
         paths = pet_library_paths(self._library_root)
         self._cleanup_stale_thumbnail_staging(paths.thumbnail_dir)
         pipeline = PetClusterPipeline(model_root=paths.model_dir)
         try:
             if self._cancelled:
                 return
-            waiting_for_projection = False
             while not self._cancelled:
                 try:
                     self._prepare_detector_migration()
+                    self._prepare_clustering_pipeline()
                     break
                 except ProjectionNotReadyError:
-                    if not waiting_for_projection:
-                        waiting_for_projection = True
-                        self.statusChanged.emit(PetScanStatus(PetScanStatusCode.UNAVAILABLE))
+                    self._emit_status(PetScanStatusCode.RECOVERING)
                     if not self._cancelled:
                         time.sleep(0.1)
             if self._cancelled:
                 return
-            self._prepare_clustering_pipeline()
+            self._emit_status(PetScanStatusCode.PREPARING)
             self._prime_pending_rows()
             if self._cancelled:
                 return
 
             coordinator = self._pet_service.coordinator
             if coordinator is None:
-                self.statusChanged.emit(PetScanStatus(PetScanStatusCode.UNAVAILABLE))
+                self._emit_status(PetScanStatusCode.UNAVAILABLE)
                 return
 
             while not self._cancelled:
@@ -142,7 +155,7 @@ class PetScanWorker(QThread):
                                         exc,
                                         exc_info=True,
                                     )
-                                    self.statusChanged.emit(str(exc))
+                                    self._emit_status(PetScanStatusCode.PAUSED, str(exc))
                                     return
                                 except (PetRuntimeUnavailableError, PetModelUnavailableError) as exc:
                                     self._report_unavailable(exc)
@@ -152,14 +165,18 @@ class PetScanWorker(QThread):
                                         "Pet scan consolidation failed: %s", exc, exc_info=True
                                     )
                                     reason = str(exc).strip() or exc.__class__.__name__
-                                    self.statusChanged.emit(
-                                        PetScanStatus(PetScanStatusCode.CONSOLIDATION_PAUSED, reason)
-                                    )
+                                    self._emit_status(PetScanStatusCode.CONSOLIDATION_PAUSED, reason)
                                     return
+                            self._finish_scan()
                             return
+                    self._emit_status(PetScanStatusCode.WAITING)
                     continue
 
                 try:
+                    self._emit_status(
+                        PetScanStatusCode.SCANNING if self._processed_batch
+                        else PetScanStatusCode.PREPARING
+                    )
                     committed = self._process_batch(
                         batch,
                         coordinator,
@@ -168,6 +185,8 @@ class PetScanWorker(QThread):
                     )
                     for asset_id in [str(row.get("id") or "") for row in batch if row.get("id")]:
                         self._queued_ids.discard(asset_id)
+                    self._processed_batch = True
+                    self._emit_status(PetScanStatusCode.SCANNING)
                     if committed:
                         self.petIndexUpdated.emit()
                     time.sleep(self.CPU_BACKOFF_SECONDS)
@@ -175,7 +194,7 @@ class PetScanWorker(QThread):
                     LOGGER.error("Pet scan bookkeeping failed after commit: %s", exc, exc_info=True)
                     for asset_id in [str(row.get("id") or "") for row in batch if row.get("id")]:
                         self._queued_ids.discard(asset_id)
-                    self.statusChanged.emit(str(exc))
+                    self._emit_status(PetScanStatusCode.PAUSED, str(exc))
                     return
                 except (PetRuntimeUnavailableError, PetModelUnavailableError) as exc:
                     for asset_id in [str(row.get("id") or "") for row in batch if row.get("id")]:
@@ -187,11 +206,11 @@ class PetScanWorker(QThread):
                     for asset_id in [str(row.get("id") or "") for row in batch if row.get("id")]:
                         self._queued_ids.discard(asset_id)
                     reason = str(exc).strip() or exc.__class__.__name__
-                    self.statusChanged.emit(PetScanStatus(PetScanStatusCode.PAUSED, reason))
+                    self._emit_status(PetScanStatusCode.PAUSED, reason)
                     return
-        except ProjectionNotReadyError:
-            LOGGER.info("Pet scanning is waiting for recognition projection recovery.")
-            self.statusChanged.emit(PetScanStatus(PetScanStatusCode.UNAVAILABLE))
+        except ProjectionNotReadyError as exc:
+            LOGGER.info("Pet scanning paused until recognition projection recovery: %s", exc)
+            self._emit_status(PetScanStatusCode.PAUSED, str(exc))
         finally:
             close = getattr(pipeline, "close", None)
             if close is not None:
@@ -203,7 +222,17 @@ class PetScanWorker(QThread):
         if self._cancelled:
             return
         LOGGER.warning("Pet scanning unavailable: %s", failure)
-        self.statusChanged.emit(str(failure))
+        code = PetScanStatusCode.RUNTIME_UNAVAILABLE
+        if isinstance(failure, PetModelUnavailableError):
+            code = (
+                PetScanStatusCode.INVALID_MODEL_OVERRIDE if failure.reason == "invalid_override"
+                else PetScanStatusCode.MODELS_REQUIRED
+            )
+        self._emit_status(code, str(failure))
+        if code == PetScanStatusCode.INVALID_MODEL_OVERRIDE:
+            # Installing the shared ZIP cannot repair an explicitly configured
+            # artifact. Preserve the existing manual repair/rescan workflow.
+            return
         if isinstance(failure, PetModelUnavailableError) and failure.reason is not None:
             reason = failure.reason if pet_model_auto_download_enabled() else "download_disabled"
             self.modelUnavailable.emit(reason)
@@ -295,9 +324,9 @@ class PetScanWorker(QThread):
         failed_ids = [asset_id for asset_id in retry_id_set if asset_id in retry_source_ids]
 
         if first_retry_ids:
-            self.statusChanged.emit(PetScanStatus(PetScanStatusCode.ASSET_RETRY))
+            self._emit_status(PetScanStatusCode.ASSET_RETRY)
         if failed_ids:
-            self.statusChanged.emit(PetScanStatus(PetScanStatusCode.ASSET_FAILED))
+            self._emit_status(PetScanStatusCode.ASSET_FAILED)
         retry_detected = [
             item for item in detected if not item.asset_id or str(item.asset_id) not in failed_ids
         ]

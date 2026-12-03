@@ -640,12 +640,13 @@ def test_worker_waits_without_resetting_done_rows_and_can_cancel(
 
     def cancel_when_waiting(status):
         statuses.append(status)
-        worker.cancel()
+        if status.code == PetScanStatusCode.RECOVERING:
+            worker.cancel()
 
     worker.statusChanged.connect(cancel_when_waiting)
     worker.finish_input()
     worker.run()
-    assert statuses[-1].code == PetScanStatusCode.UNAVAILABLE
+    assert statuses[-1].code == PetScanStatusCode.RECOVERING
     assert (
         get_global_repository(library.root).get_rows_by_ids(["asset"])["asset"]["pet_status"]
         == "done"

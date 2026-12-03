@@ -1096,6 +1096,82 @@
             <source>Could not save the pet's name. Please try again.</source>
             <translation>无法保存宠物名称。请重试。</translation>
         </message>
+        <message>
+            <source>Pets</source>
+            <translation>宠物</translation>
+        </message>
+        <message>
+            <source>{kind}: waiting to start recognition.</source>
+            <translation>{kind}：等待开始识别。</translation>
+        </message>
+        <message>
+            <source>{kind}: preparing recognition…</source>
+            <translation>{kind}：正在准备识别…</translation>
+        </message>
+        <message>
+            <source>{kind}: waiting for photos to be indexed…</source>
+            <translation>{kind}：正在等待照片索引完成…</translation>
+        </message>
+        <message>
+            <source>{kind}: preparing saved recognition data…</source>
+            <translation>{kind}：正在准备已保存的识别数据…</translation>
+        </message>
+        <message>
+            <source>{kind}: recognizing photos in the background…</source>
+            <translation>{kind}：正在后台识别照片…</translation>
+        </message>
+        <message>
+            <source>{kind}: recognition is turned off.</source>
+            <translation>{kind}：识别已关闭。</translation>
+        </message>
+        <message>
+            <source>{kind}: recognition is not available for this library. Try reopening the library.</source>
+            <translation>{kind}：此图库暂时无法进行识别。请尝试重新打开图库。</translation>
+        </message>
+        <message>
+            <source>{kind}: recognition models need attention. Open People &amp; Pets Extension in Settings.</source>
+            <translation>{kind}：识别模型需要检查。请在“设置”中打开“人物与宠物扩展”。</translation>
+        </message>
+        <message>
+            <source>{kind}: the configured model folder cannot be used. Check the model folder setting.</source>
+            <translation>{kind}：无法使用已配置的模型文件夹。请检查模型文件夹设置。</translation>
+        </message>
+        <message>
+            <source>{kind}: recognition cannot run right now. Restart the app or check its installation.</source>
+            <translation>{kind}：当前无法进行识别。请重启应用，或检查应用安装。</translation>
+        </message>
+        <message>
+            <source>{kind}: organizing recognition results paused. Use Rescan to try again.</source>
+            <translation>{kind}：识别结果整理已暂停。请使用“重新扫描”重试。</translation>
+        </message>
+        <message>
+            <source>{kind}: recognition paused. Try Rescan or reopen the library.</source>
+            <translation>{kind}：识别已暂停。请尝试重新扫描或重新打开图库。</translation>
+        </message>
+        <message>
+            <source>{kind}: some photos are waiting for another recognition attempt.</source>
+            <translation>{kind}：部分照片正在等待再次识别。</translation>
+        </message>
+        <message>
+            <source>{kind}: some photos could not be processed. Use Rescan to try again.</source>
+            <translation>{kind}：部分照片无法处理。请使用“重新扫描”重试。</translation>
+        </message>
+        <message>
+            <source>Preparing People &amp; Pets models… Recognition will resume automatically.</source>
+            <translation>正在准备人物与宠物模型… 完成后将自动恢复识别。</translation>
+        </message>
+        <message>
+            <source>Open a library to see people and pets.</source>
+            <translation>打开图库以查看人物与宠物。</translation>
+        </message>
+        <message>
+            <source>No people or pets to show yet.</source>
+            <translation>暂时没有可显示的人物或宠物。</translation>
+        </message>
+        <message>
+            <source>{kind}: point to this message for recognition details.</source>
+            <translation>{kind}：将鼠标指向此提示可查看识别详情。</translation>
+        </message>
     </context>
     <context>
         <name>AlbumSidebar</name>

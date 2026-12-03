@@ -1057,6 +1057,33 @@ the [People](misc/PEOPLE_RECOGNITION_RUNTIME.md) and
 See the [scan publishing guardrails](misc/SCAN_VISIBLE_PUBLISH_GUARDRAILS.md)
 for batch coalescing, viewport refresh, and selection behavior.
 
+### Recognition Dashboard Status
+
+People and Pets publish immutable `RecognitionScanStatus` values independently.
+Worker progress distinguishes preparing, waiting for indexed photos, recovering
+saved projections, scanning and completion. A projection wait is recoverable
+progress, not library unavailability; successful recovery clears it. Completed
+workers report the remaining asset retry/failure counts rather than retaining
+an earlier batch's warning. A worker that exits without a terminal result is
+reported as paused, never left appearing to scan indefinitely.
+
+The dashboard translates these states at presentation time. Runtime/model
+diagnostics stay in logs and tooltips, not the primary empty-state message.
+Invalid explicit model overrides are configuration issues; a shared package
+download must not be presented as a repair for an unusable override artifact.
+Pending asset counts alone mean queued work, not an active worker. Silent and
+manual model installation publish a process-scoped progress flag without
+activating recognition or binding a library. Model-install advice is replaced
+by recovery progress while that installation is running. People and Pets states
+remain independently visible, including when the other context already has
+cards. Empty results use neutral wording instead of requesting another scan.
+
+Scan state comes from live generation/worker-checked signals, never a cached
+dashboard snapshot. Superseded workers and model revisions cannot restore old
+model warnings. The empty surface shows one copy of its message; populated
+dashboards use the header without rebuilding their cards. Language changes
+retranslate every state without restarting workers or reloading the library.
+
 ### Recognition Extension Installation
 
 `RuntimeContext.recognition_extensions` lazily composes the process-scoped

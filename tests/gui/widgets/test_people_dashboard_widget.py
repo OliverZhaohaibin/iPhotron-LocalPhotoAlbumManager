@@ -43,6 +43,7 @@ from iPhoto.library.runtime_controller import LibraryRuntimeController
 from iPhoto.library.workers.pet_scan_worker import PetScanWorker
 from iPhoto.people.repository import PeopleGroupSummary, PersonSummary
 from iPhoto.people.service import PeopleService
+from iPhoto.people.status import FaceScanStatus, FaceScanStatusCode
 from iPhoto.pets.records import PetSummary
 from iPhoto.pets.service import PetService
 from iPhoto.pets.status import PetScanStatus, PetScanStatusCode
@@ -1239,10 +1240,10 @@ def test_status_message_updates_without_reloading_cards(tmp_path: Path, qapp: QA
 
     original_card = widget._board.visible_cards()[0]
 
-    widget.set_status_message("Scanning...")
+    widget.set_status_message(FaceScanStatus(FaceScanStatusCode.SCANNING))
 
     assert widget._board.visible_cards()[0] is original_card
-    assert "Click a person, pet, or group card" in widget._message.text()
+    assert "People: recognizing photos in the background" in widget._message.text()
 
 
 def test_people_dashboard_retranslate_refreshes_loaded_text_without_reloading_cards(
@@ -1264,7 +1265,7 @@ def test_people_dashboard_retranslate_refreshes_loaded_text_without_reloading_ca
 
     widget.retranslate_ui()
 
-    assert widget._title.text() == "XX:People"
+    assert widget._title.text() == "XX:People & Pets"
     assert widget._refresh_button.text() == "XX:Refresh"
     assert widget._groups_title.text() == "XX:Groups"
     assert widget._people_title.text() == "XX:People & Pets"
@@ -1292,9 +1293,9 @@ def test_people_dashboard_retranslate_keeps_unbound_message_after_unbind(
 
     widget.retranslate_ui()
 
-    assert widget._message.text() == "XX:Bind a Basic Library to see People & Pets clusters."
+    assert widget._message.text() == "XX:Open a library to see people and pets."
     assert (
-        widget._empty.text() == "XX:People & Pets appear here after a library is bound and scanned."
+        widget._empty.text() == "XX:Open a library to see people and pets."
     )
 
 
@@ -1522,7 +1523,7 @@ def test_people_pets_load_failure_message_survives_retranslation(
 
     widget._on_load_completed(0, 0, True, [], [], [], 0, 0, None)
     assert widget._empty.text() == (
-        "Noch keine Personen- oder Haustiercluster. Starten Sie einen Scan, um Gruppen zu erstellen."
+        "Noch keine Personen oder Haustiere zum Anzeigen."
     )
 
 
@@ -1539,6 +1540,7 @@ def test_pet_scan_status_retranslates_without_another_scan(
     monkeypatch.setattr(widget, "reload", reload)
     worker = PetScanWorker(tmp_path, pet_service=widget._pet_service)
     manager = LibraryRuntimeController()
+    manager._current_pet_scanner = worker
     manager._connect_recognition_worker(worker, "pet")
     manager.petScanStatusChanged.connect(widget.set_pet_status_message)
     try:
@@ -1546,13 +1548,13 @@ def test_pet_scan_status_retranslates_without_another_scan(
         worker.run()
         assert manager.pet_scan_status_message() == PetScanStatus(PetScanStatusCode.DISABLED)
         for language, expected in (
-            ("de", "Der Haustierscan ist deaktiviert."),
-            ("zh-CN", "宠物扫描已禁用。"),
-            ("system", "Pet scanning is disabled."),
+            ("de", "Haustiere: Erkennung ist ausgeschaltet."),
+            ("zh-CN", "宠物：识别已关闭。"),
+            ("system", "Pets: recognition is turned off."),
         ):
             dashboard_translations.set_language(language)
-            assert widget._message.text() == expected
-            assert widget._empty.text() == expected
+            assert widget._message.text().endswith(expected)
+            assert widget._empty.text().endswith(expected)
         reload.assert_not_called()
     finally:
         widget.shutdown()
@@ -1568,10 +1570,16 @@ def test_pet_scan_pause_retranslates_and_preserves_reason(
     reason = "Could not read {asset}.jpg"
     dashboard_translations.set_language("de")
     widget.set_pet_status_message(PetScanStatus(PetScanStatusCode.PAUSED, reason))
-    assert widget._empty.text() == f"Der Haustierscan wurde angehalten: {reason}"
+    assert widget._empty.text().endswith(
+        "Haustiere: Erkennung angehalten. Versuchen Sie es mit „Erneut scannen“ "
+        "oder öffnen Sie die Bibliothek erneut."
+    )
+    assert widget._empty.toolTip() == reason
+    assert reason not in widget._empty.text()
 
     dashboard_translations.set_language("zh-CN")
-    assert widget._empty.text() == f"宠物扫描已暂停：{reason}"
+    assert widget._empty.text().endswith("宠物：识别已暂停。请尝试重新扫描或重新打开图库。")
+    assert widget._empty.toolTip() == reason
 
 
 def test_person_menu_shows_pin_action_when_pinned_service_is_available(
@@ -2219,3 +2227,153 @@ def test_pin_unnamed_group_uses_generated_sidebar_label(tmp_path: Path, qapp: QA
     assert len(pinned) == 1
     assert pinned[0].kind == "group"
     assert pinned[0].label == "Group 1"
+
+
+def test_empty_dashboard_keeps_both_recognition_states_visible(tmp_path, qapp):
+    widget = PeopleDashboardWidget()
+    widget._service.set_library_root(tmp_path)
+    widget._last_pending_faces = 18
+    widget.set_pet_status_message(PetScanStatus(PetScanStatusCode.DISABLED))
+
+    assert "People: waiting to start recognition." in widget._empty.text()
+    assert "Pets: recognition is turned off." in widget._empty.text()
+    assert "background" not in widget._empty.text()
+    assert widget._message.isHidden()
+    widget.shutdown()
+
+
+@pytest.mark.parametrize("current", [None, FaceScanStatus(FaceScanStatusCode.SCANNING)])
+def test_old_dashboard_snapshot_cannot_restore_a_cleared_scan_warning(tmp_path, qapp, current):
+    widget = PeopleDashboardWidget()
+    widget._service.set_library_root(tmp_path)
+    widget.set_status_message(current)
+    stale = FaceScanStatus(FaceScanStatusCode.MODELS_REQUIRED, "old model warning")
+
+    widget._on_load_completed(0, 0, True, [], [], [], 18, 0, stale)
+
+    assert "need attention" not in widget._empty.text()
+    assert widget._status_message == current
+    if current is None:
+        assert "waiting to start" in widget._empty.text()
+    else:
+        assert "recognizing photos" in widget._empty.text()
+    widget.shutdown()
+
+
+def test_model_recovery_replaces_install_advice_without_masking_people_progress(tmp_path, qapp):
+    widget = PeopleDashboardWidget()
+    widget._service.set_library_root(tmp_path)
+    widget.set_status_message(FaceScanStatus(FaceScanStatusCode.SCANNING))
+    detail = "Pet scanning unavailable: missing model at C:/models. Install the extension."
+    widget.set_pet_status_message(PetScanStatus(PetScanStatusCode.MODELS_REQUIRED, detail))
+    assert detail in widget._empty.toolTip()
+    widget.set_models_installing(True)
+
+    text = widget._empty.text()
+    assert "Preparing People & Pets models" in text
+    assert "People: recognizing photos" in text
+    assert "need attention" not in text
+    assert detail not in text
+    assert detail not in widget._empty.toolTip()
+
+    widget.set_models_installing(False)
+    assert "Pets: recognition models need attention" in widget._empty.text()
+    assert "People: recognizing photos" in widget._empty.text()
+    assert detail in widget._empty.toolTip()
+    widget.shutdown()
+
+
+def test_recognition_error_stays_visible_when_other_cards_exist(tmp_path, qapp):
+    widget = PeopleDashboardWidget()
+    widget._service.set_library_root(tmp_path)
+    widget._summaries = [PersonSummary("alice", "Alice", "face-a", 2, None, "2024-01-01")]
+    widget._populate_cards()
+    card = widget._board.visible_cards()[0]
+    detail = "Install the optional ONNX recognition runtime"
+
+    widget.set_pet_status_message(PetScanStatus(PetScanStatusCode.RUNTIME_UNAVAILABLE, detail))
+
+    assert "Pets: recognition cannot run right now" in widget._message.text()
+    assert detail not in widget._message.text()
+    assert detail in widget._message.toolTip()
+    assert widget._board.visible_cards()[0] is card
+    widget.shutdown()
+
+
+def test_live_status_updates_while_a_dashboard_read_preserves_cards(tmp_path, qapp):
+    widget = PeopleDashboardWidget()
+    widget._service.set_library_root(tmp_path)
+    person = PersonSummary("alice", "Alice", "face-a", 2, None, "2024-01-01")
+    widget._on_load_completed(0, 0, True, [person], [], [], 0, 0, None)
+    card = widget._board.visible_cards()[0]
+    widget._loading = True
+
+    widget.set_status_message(FaceScanStatus(FaceScanStatusCode.RUNTIME_UNAVAILABLE, "old failure"))
+    assert "cannot run right now" in widget._message.text()
+    widget.set_status_message(FaceScanStatus(FaceScanStatusCode.PREPARING))
+
+    assert "preparing recognition" in widget._message.text()
+    assert "cannot run right now" not in widget._message.text()
+    assert widget._message.toolTip() == ""
+    assert widget._board.visible_cards()[0] is card
+    widget.shutdown()
+
+
+@pytest.mark.parametrize("retryable", [True, False])
+def test_empty_load_error_is_not_duplicated_in_the_header(tmp_path, qapp, retryable):
+    widget = PeopleDashboardWidget()
+    widget._service.set_library_root(tmp_path)
+    widget._empty.setToolTip("old model error")
+
+    widget._on_load_failed(0, 0, RuntimeError("read failed"), retryable)
+
+    assert widget._message.isHidden()
+    assert not widget._empty.isHidden()
+    assert widget._empty.toolTip() == ""
+    widget.shutdown()
+
+
+def test_empty_completed_dashboard_does_not_request_another_scan(tmp_path, qapp):
+    widget = PeopleDashboardWidget()
+    widget._service.set_library_root(tmp_path)
+    widget.set_status_message(FaceScanStatus(FaceScanStatusCode.COMPLETED))
+    widget.set_pet_status_message(PetScanStatus(PetScanStatusCode.COMPLETED))
+
+    assert widget._empty.text() == "No people or pets to show yet."
+    assert widget._message.isHidden()
+    widget.shutdown()
+
+
+def test_unstructured_status_does_not_guess_a_failure_state(tmp_path, qapp):
+    widget = PeopleDashboardWidget()
+    widget._service.set_library_root(tmp_path)
+    widget.set_status_message("Starting a custom recognition worker")
+
+    assert "point to this message" in widget._empty.text()
+    assert "paused" not in widget._empty.text()
+    assert "unavailable" not in widget._empty.text()
+    assert widget._empty.toolTip() == "Starting a custom recognition worker"
+    widget.shutdown()
+
+
+@pytest.mark.parametrize("code", list(FaceScanStatusCode))
+def test_every_scan_state_retranslates_without_reloading_cards(
+    tmp_path, dashboard_translations, monkeypatch, code,
+):
+    widget = PeopleDashboardWidget()
+    widget._service.set_library_root(tmp_path)
+    dashboard_translations.languageChanged.connect(widget.retranslate_ui)
+    reload = Mock()
+    monkeypatch.setattr(widget, "reload", reload)
+    detail = "Install diagnostic at C:/model files"
+    widget.set_status_message(FaceScanStatus(code, detail))
+
+    for language in ("zh-CN", "de"):
+        dashboard_translations.set_language(language)
+        text = widget._empty.text()
+        assert "No people or pets to show yet." not in text
+        assert "People:" not in text
+        assert detail not in text
+        assert widget._empty.toolTip() == detail
+    reload.assert_not_called()
+    widget.shutdown()

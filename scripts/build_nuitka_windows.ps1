@@ -349,11 +349,19 @@ $arguments = @(
     "--include-data-file=$(Join-Path $srcRoot 'iPhoto\gui\ui\widgets\video_renderer.vert')=iPhoto/gui/ui/widgets/video_renderer.vert",
     "--include-data-file=$(Join-Path $srcRoot 'iPhoto\gui\ui\widgets\video_renderer.vert.qsb')=iPhoto/gui/ui/widgets/video_renderer.vert.qsb",
     "--include-data-file=$(Join-Path $srcRoot 'maps\style.json')=maps/style.json",
+    "--include-data-file=$(Join-Path $srcRoot 'maps\tiles\metadata.json')=maps/tiles/metadata.json",
+    "--include-data-file=$(Join-Path $srcRoot 'maps\tiles\tiles.json')=maps/tiles/tiles.json",
     "--include-data-dir=$(Join-Path $srcRoot 'maps\map_widget\qml')=maps/map_widget/qml"
 )
 
+# Low-zoom tiles are required in the base package independently of the extension.
+foreach ($zoom in 0..6) {
+    $tileSource = Join-Path $srcRoot "maps\tiles\$zoom"
+    $arguments += "--include-data-dir=$tileSource=maps/tiles/$zoom"
+}
+
 if ($IncludeOptionalAssets) {
-    $arguments += "--include-data-dir=$(Join-Path $srcRoot 'maps\tiles')=maps/tiles"
+    $arguments += "--include-data-dir=$(Join-Path $srcRoot 'maps\tiles\extension')=maps/tiles/extension"
 }
 
 if ($stagedModels) {

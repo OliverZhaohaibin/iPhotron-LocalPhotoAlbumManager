@@ -22,6 +22,7 @@
     <id>com.github.OliverZhaohaibin.iPhotron</id>
   </replaces>
   <releases>
+    <release version="7.0.0" date="2026-12-03" />
     <release version="6.6.8" date="2026-06-24" />
   </releases>
   <url type="homepage">https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager</url>

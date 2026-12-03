@@ -111,9 +111,14 @@ def test_shell_geocoding_preflight_with_installed_database(tmp_path: Path, drive
         ("present", "iPhoto/gui/ui/icon/chevron.right.svg", "empty"),
         ("present", "iPhoto/gui/ui/qml/BranchIndicator.qml", "missing"),
         ("present", "iPhoto/schemas/album.schema.json", "missing"),
+        ("present", "maps/tiles/6/0/0.pbf", "missing"),
+        ("present", "maps/tiles/0/0/0.pbf", "empty"),
+        ("present", "maps/tiles/metadata.json", "missing"),
+        ("present", "maps/tiles/tiles.json", "missing"),
     ],
     ids=["no-database", "empty-database", "complete", "missing-icon", "empty-icon",
-         "missing-qml", "missing-schema"],
+         "missing-qml", "missing-schema", "missing-tile", "empty-tile",
+         "missing-tile-metadata", "missing-tile-manifest"],
 )
 def test_linux_build_collects_required_resources_and_rejects_incomplete_output(
     tmp_path: Path, packaged_database: str, resource_path: str, resource_state: str,
@@ -125,6 +130,13 @@ def test_linux_build_collects_required_resources_and_rejects_incomplete_output(
     resource_directories = ("iPhoto/gui/ui/icon", "iPhoto/gui/ui/qml", "iPhoto/schemas")
     for directory in resource_directories:
         shutil.copytree(ROOT / "src" / directory, tmp_path / "src" / directory)
+    tiles = tmp_path / "src/maps/tiles"
+    for zoom in range(7):
+        tile = tiles / str(zoom) / "0/0.pbf"
+        tile.parent.mkdir(parents=True)
+        tile.write_bytes(f"tile-{zoom}".encode())
+    for filename in ("metadata.json", "tiles.json"):
+        (tiles / filename).write_text('{"fixture": true}', encoding="utf-8")
     database_path = _package(tmp_path, "lat,lon,name\n")
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
@@ -150,7 +162,7 @@ def test_linux_build_collects_required_resources_and_rejects_incomplete_output(
         "                    destination.write_bytes(b'')\n"
         "        elif argument.startswith('--include-data-dir='):\n"
         "            source, target = argument.removeprefix('--include-data-dir=').split('=')\n"
-        "            if target in ('iPhoto/gui/ui/icon', 'iPhoto/gui/ui/qml', 'iPhoto/schemas'):\n"
+        "            if target in ('iPhoto/gui/ui/icon', 'iPhoto/gui/ui/qml', 'iPhoto/schemas', 'maps/tiles'):\n"
         "                shutil.copytree(source, output / target,\n"
         "                    ignore=shutil.ignore_patterns('*.py', '__pycache__'))\n"
         "    if os.environ['PACKAGED_RESOURCE_PATH']:\n"
@@ -203,6 +215,10 @@ def test_linux_build_collects_required_resources_and_rejects_incomplete_output(
                 if source.suffix in {".svg", ".qml", ".json"}:
                     packaged = tmp_path / "dist/entrypoint.dist" / source.relative_to(tmp_path / "src")
                     assert packaged.read_bytes() == source.read_bytes()
+        for source in tiles.rglob("*"):
+            if source.is_file():
+                packaged = tmp_path / "dist/entrypoint.dist/maps/tiles" / source.relative_to(tiles)
+                assert packaged.read_bytes() == source.read_bytes()
     elif resource_path:
         assert result.returncode != 0
         assert "Required packaged application resource is missing or empty" in result.stderr

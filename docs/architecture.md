@@ -481,13 +481,19 @@ reappearance use the same content-ID rule; a filename alone cannot restore an
 identity. Recognition scan replacement is scoped to content IDs: reusing a path
 for different media preserves the former content's native facts and completion
 for a later return. A returning ID can reuse its saved completion even when the
-destination path still indexes another ID. Dashboard refresh is requested
+destination path still indexes another ID. Scan merge preserves a now-active
+copy's committed recognition status rather than applying an earlier restore
+marker over a concurrent retry or reset. Dashboard refresh is requested
 immediately after committed asset availability changes, without the regular
 500 ms debounce, recognition models, or a whole-library scan. Missing crops
 initially use placeholders and are rebuilt on the cover worker from saved
-geometry. A restored active pinned gallery also
-refreshes without reopening its entry. Legacy assets lacking trusted automatic
-completion evidence retain the existing pending/worker activation policy.
+geometry. Crop repair verifies the source content ID and rejects source changes
+during decode or crop publication, trying another indexed copy when available.
+A restored active pinned gallery also refreshes without reopening its entry.
+Navigation subscribes to asset availability as soon as a pin opens, independently
+of the lazy People/Info surfaces, and detaches on session changes and shutdown.
+Legacy assets lacking trusted automatic completion evidence retain the existing
+pending/worker activation policy.
 
 Runtime projection readiness is an explicit versioned marker written only after
 complete replay/backfill. Neither a detection nor an ordinary runtime commit

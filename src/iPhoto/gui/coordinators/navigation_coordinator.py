@@ -6,7 +6,7 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Optional
 
-from PySide6.QtCore import QObject, QTimer, QThreadPool, Signal
+from PySide6.QtCore import QObject, QTimer, QThreadPool, Signal, Qt
 
 from iPhoto.application.contracts.runtime_entry_contract import RuntimeEntryContract
 from iPhoto.config import ALL_PHOTOS_TITLE
@@ -31,6 +31,7 @@ class NavigationCoordinator(QObject):
     """Thin binder around gallery navigation and location flows."""
 
     bindLibraryRequested = Signal()
+    _identityAssetsChanged = Signal(object)
     _logger = logging.getLogger(__name__)
 
     def __init__(
@@ -64,6 +65,11 @@ class NavigationCoordinator(QObject):
         self._identity_refresh_pool.setMaxThreadCount(1)
         self._pin_check_signals = IdentityAvailabilitySignals(self)
         self._pin_check_signals.finished.connect(self._handle_pin_availability)
+        self._identity_queries = None
+        self._is_shutting_down = False
+        self._identityAssetsChanged.connect(
+            self._handle_identity_assets_changed, Qt.ConnectionType.QueuedConnection
+        )
 
         self._connect_signals()
 
@@ -120,6 +126,7 @@ class NavigationCoordinator(QObject):
 
         queries = self._recognition_queries(library_root)
         if queries is not None:
+            self.bind_identity_queries(queries)
             self._check_pinned_identity(pinned_item, queries, "open")
             return
 
@@ -224,6 +231,29 @@ class NavigationCoordinator(QObject):
                 entity_id=pinned_item.item_id,
             )
 
+    def bind_identity_queries(self, queries) -> None:
+        if self._identity_queries is queries:
+            return
+        self.cancel_pending_identity_navigation()
+        unsubscribe = getattr(self._identity_queries, "unsubscribe_assets_changed", None)
+        if callable(unsubscribe):
+            unsubscribe(self._identityAssetsChanged.emit)
+        self._identity_queries = None if self._is_shutting_down else queries
+        subscribe = getattr(self._identity_queries, "subscribe_assets_changed", None)
+        if callable(subscribe):
+            subscribe(self._identityAssetsChanged.emit)
+
+    def shutdown(self) -> None:
+        self._is_shutting_down = True
+        self.cancel_pending_identity_navigation()
+        self.bind_identity_queries(None)
+
+    def _handle_identity_assets_changed(self, queries) -> None:
+        if self._is_shutting_down or queries is not self._identity_queries:
+            return
+        if queries is self._recognition_queries(self._context.library.root()):
+            self.refresh_active_identity(queries)
+
     def _recognition_queries(self, root):
         session = getattr(self._context, "library_session", None)
         if session is None or getattr(session, "library_root", None) != root:
@@ -237,6 +267,8 @@ class NavigationCoordinator(QObject):
         )
 
     def _check_pinned_identity(self, item, queries, phase):
+        if self._is_shutting_down:
+            return
         if phase == "refresh":
             self._identity_refresh_serial += 1
             serial = self._identity_refresh_serial
@@ -263,6 +295,8 @@ class NavigationCoordinator(QObject):
         self._check_pinned_identity(PinnedSidebarItem(kind, entity_id, ""), queries, "refresh")
 
     def _handle_pin_availability(self, serial, context, result) -> None:
+        if self._is_shutting_down:
+            return
         item, queries, phase = context
         expected = self._identity_refresh_serial if phase == "refresh" else self._pin_check_serial
         root = self._context.library.root()

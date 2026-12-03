@@ -50,6 +50,7 @@ def navigation(tmp_path, monkeypatch, qapp):
         "iPhoto.gui.coordinators.navigation_coordinator.dialogs.show_warning", warning
     )
     yield coordinator, queries, gallery, pins, jobs, warning, context
+    coordinator.shutdown()
     coordinator._pin_check_pool.waitForDone(1000)
     coordinator._identity_refresh_pool.waitForDone(1000)
 
@@ -255,6 +256,78 @@ def bind_real_queries(navigation, library):
     context.library_session = library.session
     coordinator._pinned_items_service = library.pins
     return coordinator, library.session.recognition_queries, gallery, jobs, warning
+
+
+@pytest.mark.parametrize("kind", ["person", "pet", "group"])
+def test_cold_empty_pin_refreshes_from_background_asset_notification(
+    navigation, pinned_library, monkeypatch, qapp, kind
+):
+    library = pinned_library
+    assets = get_global_repository(library.root)
+    assets.remove_rows([library.photo.name])
+    library.photo.unlink()
+    coordinator, queries, gallery, jobs, warning = bind_real_queries(navigation, library)
+    confirm = Mock(return_value=False)
+    monkeypatch.setattr(MergeConfirmDialog, "confirm_action", confirm)
+    monkeypatch.setattr(
+        "iPhoto.people.pipeline.FaceClusterPipeline.__init__",
+        Mock(side_effect=AssertionError("pin refresh activated a model")),
+    )
+    monkeypatch.setattr(
+        "iPhoto.pets.pipeline.PetClusterPipeline.__init__",
+        Mock(side_effect=AssertionError("pin refresh activated a model")),
+    )
+    item = PinnedSidebarItem(kind, library.ids[kind], "Saved pin")
+    gallery.active_identity_selection.return_value = (kind, item.item_id)
+
+    coordinator.open_pinned_item(item)
+    jobs.pop(0).run()
+    jobs.pop(0).run()
+    gallery.open_pinned_people_query.assert_called_once_with(
+        AssetQuery(asset_ids=[]), kind=kind, entity_id=item.item_id
+    )
+    gallery.refresh_identity_selection.assert_not_called()
+
+    Image.new("RGB", (100, 100)).save(library.photo)
+    writer = threading.Thread(target=lambda: assets.append_rows([
+        {"id": "asset", "rel": library.photo.name, "media_type": 0}
+    ]))
+    writer.start()
+    writer.join(3)
+    assert not writer.is_alive()
+    qapp.processEvents()
+    assert len(jobs) == 1
+    jobs.pop(0).run()
+
+    gallery.refresh_identity_selection.assert_called_once_with(AssetQuery(asset_ids=["asset"]))
+    assert library.pins.is_pinned(kind=kind, item_id=item.item_id, library_root=library.root)
+    confirm.assert_called_once()
+    warning.assert_not_called()
+
+
+@pytest.mark.parametrize("stop", ["unbind", "shutdown", "replace_session"])
+def test_identity_notifications_reject_old_bindings(navigation, pinned_library, qapp, stop):
+    coordinator, queries, gallery, jobs, _ = bind_real_queries(navigation, pinned_library)
+    coordinator.bind_identity_queries(queries)
+    coordinator.bind_identity_queries(queries)
+    assert len(queries._asset_listeners) == 1
+    gallery.active_identity_selection.return_value = ("person", "A")
+    queries._on_assets_changed()
+
+    if stop == "shutdown":
+        coordinator.shutdown()
+    elif stop == "unbind":
+        coordinator.bind_identity_queries(None)
+    else:
+        navigation[-1].library_session = SimpleNamespace(
+            library_root=pinned_library.root, recognition_queries=object()
+        )
+    qapp.processEvents()
+
+    assert jobs == []
+    gallery.refresh_identity_selection.assert_not_called()
+    if stop != "replace_session":
+        assert not queries._asset_listeners
 
 
 def prepare_on_reader(session):

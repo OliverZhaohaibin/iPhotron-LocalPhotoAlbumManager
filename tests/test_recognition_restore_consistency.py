@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import multiprocessing
+import os
 import sqlite3
 import threading
 from contextlib import closing
@@ -11,6 +12,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from PIL import Image
 
 from iPhoto.bootstrap.library_recognition_restore import restore_saved_statuses
 from iPhoto.bootstrap.library_session import create_headless_library_session
@@ -21,6 +23,7 @@ from iPhoto.pets.index_coordinator import PetSnapshotCommittedError
 from iPhoto.pets.pipeline import DetectedAssetPets, build_pet_records_from_detections
 from iPhoto.pets.records import PetDetectionRecord
 from iPhoto.recognition import restore_snapshot
+from iPhoto.utils.hashutils import compute_file_id
 
 
 def _row(asset="a"):
@@ -184,6 +187,146 @@ def test_active_unchanged_content_does_not_reuse_prior_completion(tmp_path, kind
         prepared = restore_saved_statuses(tmp_path, [_row()], assets)
         assert prepared[0][f"{kind}_status"] == "pending"
         assert "_recognition_restore" not in prepared[0]
+    finally:
+        session.shutdown()
+
+
+@pytest.mark.parametrize("kind", ["pet", "face"])
+@pytest.mark.parametrize("status", ["retry", "pending", "failed", "skipped"])
+@pytest.mark.parametrize("published_rel", ["a.jpg", "moved/a.jpg"])
+def test_prepared_restore_preserves_newer_active_recognition_status(
+    tmp_path, kind, status, published_rel
+):
+    assets = get_global_repository(tmp_path)
+    assets.write_rows([_row()])
+    session = create_headless_library_session(tmp_path)
+    try:
+        assert _submit(session, kind)
+        assets.remove_rows(["a.jpg"])
+        prepared = restore_saved_statuses(tmp_path, [_row()], assets)
+        assert prepared[0][f"{kind}_status"] == "done"
+
+        # Another scan publishes the returning copy before the older chunk,
+        # then a user retry or a worker status change revokes its completion.
+        assets.append_rows([dict(_row(), rel=published_rel)])
+        service = session.pets if kind == "pet" else session.people
+        assert service.mark_asset_retry("a")
+        update = assets.update_pet_status if kind == "pet" else assets.update_face_status
+        update("a", status)
+        with closing(service.repository().state_repository._connect()) as state:
+            assert state.execute(
+                "SELECT completed FROM recognition_restore_assets WHERE asset_id = 'a'"
+            ).fetchone()[0] == 0
+
+        assets.merge_scan_rows(prepared)
+
+        assert assets.get_rows_by_rels(["a.jpg"])["a.jpg"][f"{kind}_status"] == status
+    finally:
+        session.shutdown()
+
+
+@pytest.mark.parametrize("kind", ["pet", "face"])
+@pytest.mark.parametrize("replacement_stage", ["before_decode", "during_decode", "during_crop"])
+def test_crop_repair_rejects_replaced_source_and_recovers_original(
+    tmp_path, monkeypatch, kind, replacement_stage
+):
+    source = tmp_path / "a.png"
+    Image.new("RGB", (100, 100), "red").save(source)
+    original = source.read_bytes()
+    original_stat = source.stat()
+    asset_id = f"as_{compute_file_id(source)}"
+    assets = get_global_repository(tmp_path)
+    assets.write_rows([
+        {"id": asset_id, "rel": source.name, "source_mtime_ns": original_stat.st_mtime_ns}
+    ])
+    session = create_headless_library_session(tmp_path)
+    try:
+        repository = _repository(session, kind)
+        detection = replace(
+            _detection(kind, identity="saved"),
+            asset_id=asset_id,
+            asset_rel=source.name,
+            thumbnail_path="thumbnails/cover.png",
+        )
+        if kind == "pet":
+            repository.replace_all([detection], build_pet_records_from_detections([detection]))
+        else:
+            repository.replace_all([detection], build_person_records_from_faces([detection]))
+        crop = repository.db_path.parent / "thumbnails/cover.png"
+
+        def replace_source():
+            Image.new("RGB", (100, 100), "blue").save(source)
+            # A preserved mtime must not substitute for checking content.
+            os.utime(source, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+
+        with monkeypatch.context() as patch:
+            if replacement_stage == "before_decode":
+                replace_source()
+            elif replacement_stage == "during_decode":
+                from iPhoto.people import image_utils
+
+                load = image_utils.load_image_rgb
+
+                def load_replaced(path):
+                    replace_source()
+                    return load(path)
+
+                patch.setattr(image_utils, "load_image_rgb", load_replaced)
+            else:
+                from iPhoto.people import image_utils as face_images
+                from iPhoto.pets import image_utils as pet_images
+
+                module = pet_images if kind == "pet" else face_images
+                writer_name = "save_pet_thumbnail" if kind == "pet" else "save_face_thumbnail"
+                write = getattr(module, writer_name)
+
+                def write_then_replace(*args, **kwargs):
+                    result = write(*args, **kwargs)
+                    replace_source()
+                    return result
+
+                patch.setattr(module, writer_name, write_then_replace)
+
+            assert not session.recognition_queries.repair_cover_thumbnail(crop)
+            assert not crop.exists()
+            assert not list(crop.parent.glob("tmp*.png"))
+
+        source.write_bytes(original)
+        assert session.recognition_queries.repair_cover_thumbnail(crop)
+        with Image.open(crop) as repaired:
+            assert repaired.convert("RGB").getpixel((0, 0)) == (255, 0, 0)
+    finally:
+        session.shutdown()
+
+
+@pytest.mark.parametrize("kind", ["pet", "face"])
+def test_crop_repair_uses_verified_duplicate_after_path_replacement(tmp_path, kind):
+    source = tmp_path / "a.png"
+    duplicate = tmp_path / "z.png"
+    Image.new("RGB", (100, 100), "red").save(source)
+    duplicate.write_bytes(source.read_bytes())
+    asset_id = f"as_{compute_file_id(source)}"
+    assets = get_global_repository(tmp_path)
+    assets.write_rows([{"id": asset_id, "rel": path.name} for path in (source, duplicate)])
+    session = create_headless_library_session(tmp_path)
+    try:
+        repository = _repository(session, kind)
+        detection = replace(
+            _detection(kind, identity="saved"),
+            asset_id=asset_id,
+            asset_rel=source.name,
+            thumbnail_path="thumbnails/cover.png",
+        )
+        if kind == "pet":
+            repository.replace_all([detection], build_pet_records_from_detections([detection]))
+        else:
+            repository.replace_all([detection], build_person_records_from_faces([detection]))
+        crop = repository.db_path.parent / "thumbnails/cover.png"
+        Image.new("RGB", (100, 100), "blue").save(source)
+
+        assert session.recognition_queries.repair_cover_thumbnail(crop)
+        with Image.open(crop) as repaired:
+            assert repaired.convert("RGB").getpixel((0, 0)) == (255, 0, 0)
     finally:
         session.shutdown()
 

@@ -8,6 +8,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 import os
+import stat
 import tempfile
 
 from ..sqlite_utils import connect_sqlite
@@ -196,26 +197,53 @@ def repair_saved_crop(root: Path, path: Path, repository) -> bool:
                     break
         if record is None:
             return False
+        from ..utils.hashutils import compute_file_id
+        from ..people.image_utils import load_image_rgb, save_face_thumbnail
+        from ..pets.image_utils import save_pet_thumbnail
+
         for row in repository.get_all_rows_by_ids((str(record["asset_id"]),)):
             if row.get("is_deleted") or not row.get("rel"):
                 continue
             source = root / str(row["rel"])
-            if not source.is_file():
-                continue
-            from ..people.image_utils import load_image_rgb, save_face_thumbnail
-            from ..pets.image_utils import save_pet_thumbnail
-
-            image = load_image_rgb(source)
-            bounds = tuple(int(record[key]) for key in ("box_x", "box_y", "box_w", "box_h"))
-            target.parent.mkdir(parents=True, exist_ok=True)
-            descriptor, temporary = tempfile.mkstemp(suffix=".png", dir=target.parent)
-            os.close(descriptor)
             try:
-                writer = save_face_thumbnail if kind == "person" else save_pet_thumbnail
-                writer(image, bounds, Path(temporary))
-                os.replace(temporary, target)
-                return True
+                version = _crop_source_version(source)
+                if (
+                    version is None
+                    or str(record["asset_id"]) != f"as_{compute_file_id(source)}"
+                ):
+                    continue
+                image = load_image_rgb(source)
+            except OSError:
+                continue
+
+            try:
+                if _crop_source_version(source) != version:
+                    continue
+                bounds = tuple(
+                    int(record[key]) for key in ("box_x", "box_y", "box_w", "box_h")
+                )
+                target.parent.mkdir(parents=True, exist_ok=True)
+                descriptor, temporary = tempfile.mkstemp(suffix=".png", dir=target.parent)
+                os.close(descriptor)
+                try:
+                    writer = save_face_thumbnail if kind == "person" else save_pet_thumbnail
+                    writer(image, bounds, Path(temporary))
+                    # The pathname may be replaced while decoding or cropping.
+                    if _crop_source_version(source) != version:
+                        continue
+                    os.replace(temporary, target)
+                    return True
+                finally:
+                    Path(temporary).unlink(missing_ok=True)
+            except OSError:
+                continue
             finally:
                 image.close()
-                Path(temporary).unlink(missing_ok=True)
     return False
+
+
+def _crop_source_version(path: Path) -> tuple[int, int, int, int, int] | None:
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns

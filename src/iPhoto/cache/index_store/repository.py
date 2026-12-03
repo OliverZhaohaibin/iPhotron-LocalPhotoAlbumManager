@@ -31,6 +31,7 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 from ...config import GLOBAL_INDEX_DB_NAME
 from ...domain.models.core import normalise_content_id
 from ...domain.models.query import CollectionQuery, PageCursor, PageResult, SortDirection, WindowResult
+from ...domain.recognition_availability import RecognitionRestoreStatus
 from ...infrastructure.services.performance_events import (
     audit_full_scan_query,
     emit_perf_event,
@@ -427,6 +428,9 @@ class AssetRepository:
                         materialized_rows,
                         existing_rows,
                         current_thumbnail_revisions=current_revisions,
+                        active_recognition_rows_by_id=self._scan_merge_recognition_rows(
+                            conn, materialized_rows
+                        ),
                     )
                     former_partners = self._clear_replaced_live_partners(merged_rows, existing_rows)
                     self._insert_rows(conn, merged_rows)
@@ -487,6 +491,30 @@ class AssetRepository:
         finally:
             conn.row_factory = previous_factory
         return rows
+
+    def _scan_merge_recognition_rows(
+        self, conn: sqlite3.Connection, rows: list[dict[str, Any]]
+    ) -> dict[str, dict[str, Any]]:
+        """Read current statuses for returning content at any active indexed path."""
+        asset_ids = tuple(dict.fromkeys(
+            restored.asset_id
+            for row in rows
+            if isinstance(restored := row.get("_recognition_restore"), RecognitionRestoreStatus)
+            and (restored.face or restored.pet)
+        ))
+        active = {}
+        for start in range(0, len(asset_ids), _SQLITE_PARAM_CHUNK_SIZE):
+            chunk = asset_ids[start : start + _SQLITE_PARAM_CHUNK_SIZE]
+            for asset_id, face_status, pet_status in conn.execute(
+                "SELECT id, face_status, pet_status FROM assets "
+                "WHERE COALESCE(is_deleted, 0) = 0 "
+                f"AND id IN ({', '.join('?' for _ in chunk)})",
+                chunk,
+            ):
+                active.setdefault(str(asset_id), {
+                    "face_status": face_status, "pet_status": pet_status,
+                })
+        return active
 
     def _current_thumbnail_revision(self, rel: str) -> str | None:
         from ...infrastructure.services.thumbnail_artifact import thumbnail_revision

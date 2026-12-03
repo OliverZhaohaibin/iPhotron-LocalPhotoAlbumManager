@@ -117,7 +117,6 @@ class RecognitionCoordinator(QObject):
         recognition_merge_getter: Callable[..., object | None] | None = None,
         recognition_edit_getter: Callable[..., object | None] | None = None,
         recognition_activation_callback: Callable[[], None] | None = None,
-        asset_availability_callback: Callable[[object], None] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -131,7 +130,6 @@ class RecognitionCoordinator(QObject):
         self._recognition_merge_getter = recognition_merge_getter
         self._recognition_edit_getter = recognition_edit_getter
         self._recognition_activation_callback = recognition_activation_callback
-        self._asset_availability_callback = asset_availability_callback
         self._cluster_callback = cluster_callback
         self._group_callback = group_callback
         self._pet_callback = pet_callback
@@ -251,8 +249,6 @@ class RecognitionCoordinator(QObject):
             return
         self._invalidate_dashboard_snapshot()
         self._refresh_dashboard_immediately()
-        if self._asset_availability_callback is not None:
-            self._asset_availability_callback(query_service)
 
     def handle_asset_move_completed(
         self,

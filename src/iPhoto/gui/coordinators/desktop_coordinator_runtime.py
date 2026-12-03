@@ -522,6 +522,7 @@ class DesktopCoordinatorRuntime(QObject):
                 location_info.drain()
 
             # 1. Stop UI-owned workers and widgets before their QObject graph is destroyed.
+            self._navigation.shutdown()
             if self._playback:
                 self._playback.shutdown()
 
@@ -861,12 +862,12 @@ class DesktopCoordinatorRuntime(QObject):
             recognition_merge_getter=self._recognition_merge_service,
             recognition_edit_getter=self._recognition_edit_service,
             recognition_activation_callback=self._recognition_extension.check_people_upgrade,
-            asset_availability_callback=self._navigation.refresh_active_identity,
             cluster_callback=self._on_people_cluster_activated,
             group_callback=self._on_people_group_activated,
             pet_callback=self._on_pet_activated,
             parent=self,
         )
+        self._navigation.bind_identity_queries(self._recognition_query_service())
         self._facade.moveCompletedDetailed.connect(self._recognition.handle_asset_move_completed)
         return self._recognition
 
@@ -903,6 +904,7 @@ class DesktopCoordinatorRuntime(QObject):
         session_changed = library_epoch != previous_epoch
         self._observed_library_epoch = library_epoch
         if session_changed:
+            self._navigation.bind_identity_queries(None)
             recognition_extension = getattr(self, "_recognition_extension", None)
             if recognition_extension is not None:
                 recognition_extension.library_changed()
@@ -933,6 +935,7 @@ class DesktopCoordinatorRuntime(QObject):
         recognition = getattr(self, "_recognition", None)
         if recognition is not None:
             recognition.rebind_library()
+            self._navigation.bind_identity_queries(self._recognition_query_service())
         location_info = getattr(self, "_location_info", None)
         if location_info is not None:
             location_info.rebind_library()

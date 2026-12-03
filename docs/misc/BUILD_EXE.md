@@ -484,8 +484,8 @@ powershell -ExecutionPolicy Bypass -File scripts\build_windows_installer.ps1
 The wrapper reads `[project].version` from `pyproject.toml`, takes the complete
 `build\entrypoint.dist` directory, and writes
 `dist\installer\iPhotron-<version>-windows-x64-setup.exe`. The installer script
-keeps the historical filename `scripts/v7.00.iss`; that filename no longer sets
-the release version. Use a fresh Nuitka output directory for each release and
+is `scripts/windows_installer.iss`; the release version comes from
+`pyproject.toml`. Use a fresh Nuitka output directory for each release and
 compile only a build verified against the current checkout and project version.
 The wrapper packages existing output; it does not run Nuitka or prove that the
 output is current. Retain the Nuitka manifest and recognition reports alongside
@@ -532,7 +532,7 @@ For direct IDE/ISCC builds, define `MyAppVersion` explicitly and optionally
 
 ```powershell
 & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" `
-  /DMyAppVersion=6.6.8 scripts\v7.00.iss
+  /DMyAppVersion=6.6.8 scripts\windows_installer.iss
 ```
 
 The installer requires Windows 10+ on x64-compatible systems and administrator

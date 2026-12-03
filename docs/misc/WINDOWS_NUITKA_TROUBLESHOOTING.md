@@ -125,7 +125,7 @@ process-scoped Maps installation. [Maps extension workflow](MAP_EXTENSION_INSTAL
 After validating the standalone app, use
 `scripts/build_windows_installer.ps1`; see the
 [installer procedure](BUILD_EXE.md#step-4-build-the-windows-installer-inno-setup).
-The historical `v7.00.iss` filename does not select the release version.
+It compiles `scripts/windows_installer.iss` with the release version from `pyproject.toml`.
 
 English, Simplified Chinese, and German are enabled by default. All required
 project language and license files are checked in under `scripts/Languages`;

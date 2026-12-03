@@ -98,7 +98,7 @@ def test_installer_compiles_spaced_paths_from_another_working_directory(tmp_path
 
 
 def test_default_installer_languages_and_license_mapping():
-    script = (ROOT / "scripts" / "v7.00.iss").read_text(encoding="utf-8-sig")
+    script = (ROOT / "scripts" / "windows_installer.iss").read_text(encoding="utf-8-sig")
     languages = script.split("[Languages]", 1)[1].split("[Tasks]", 1)[0]
     entries = [line for line in languages.splitlines() if line.startswith("Name:")]
     assert len(entries) == 3
@@ -122,7 +122,7 @@ def test_default_installer_languages_and_license_mapping():
 
 
 def _installer_script():
-    return (ROOT / "scripts" / "v7.00.iss").read_text(encoding="utf-8-sig")
+    return (ROOT / "scripts" / "windows_installer.iss").read_text(encoding="utf-8-sig")
 
 
 def _download_entries(script):

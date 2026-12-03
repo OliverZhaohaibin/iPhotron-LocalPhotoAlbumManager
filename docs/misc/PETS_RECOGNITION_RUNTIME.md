@@ -307,6 +307,16 @@ have written crops for an in-flight batch that has not committed yet.
 
 ## People & Pets Composition
 
+Recognition progress is distinct from failures. Preparing models, waiting for
+indexed photos and waiting for saved projection recovery do not mean Pets is
+unavailable. The worker clears recovery/batch warnings when it resumes and
+publishes current remaining retry/failure counts on completion. The dashboard
+shows People and Pets states separately, retains errors alongside existing
+cards, and displays model installation as automatic recovery progress.
+Primary status sentences are translated at render time; raw diagnostics remain
+available in tooltips and logs. See the architecture's
+[dashboard status contract](../architecture.md#recognition-dashboard-status).
+
 The dashboard supports person, pet, and identity-group cards. Pets can be
 pinned, opened as gallery queries, hidden, named, merged, and used in groups.
 Cross-kind person/pet merges are represented as durable identity redirects;
@@ -351,6 +361,8 @@ IPHOTO_RUN_PETS_SCALE_CONTRACT=1 QT_QPA_PLATFORM=offscreen .venv/bin/python -m p
 .venv/bin/python -m pytest -q tests/test_pet_remediation_contracts.py
 .venv/bin/python -m pytest -q tests/test_people_service.py tests/test_people_repository.py
 .venv/bin/python -m pytest -q tests/gui/widgets/test_people_dashboard_widget.py
+.venv/bin/python -m pytest -q tests/test_recognition_scan_status.py \
+  tests/gui/ui/controllers/test_recognition_extension_controller.py
 .venv/bin/python -m pytest -q tests/test_navigation_coordinator_cluster_gallery.py \
   tests/test_album_sidebar.py tests/ui/controllers/test_context_menu_cover.py
 .venv/bin/python -m pytest -q tests/gui/coordinators/test_playback_coordinator.py

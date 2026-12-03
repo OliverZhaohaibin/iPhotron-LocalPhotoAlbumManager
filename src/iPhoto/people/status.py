@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from typing import Any
 
+from iPhoto.domain.recognition_status import RecognitionScanStatus, RecognitionScanStatusCode
 from iPhoto.utils.pathutils import tolerant_int
+
+FaceScanStatusCode = RecognitionScanStatusCode
+FaceScanStatus = RecognitionScanStatus
+type FaceScanMessage = FaceScanStatus | str
 
 FACE_STATUS_PENDING = "pending"
 FACE_STATUS_DONE = "done"

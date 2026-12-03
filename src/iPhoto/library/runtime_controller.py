@@ -66,6 +66,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from ..people.service import PeopleService
     from ..pets.index_coordinator import PetIndexCoordinator
     from ..pets.service import PetService
+    from ..people.status import FaceScanMessage
     from ..pets.status import PetScanMessage
     from .workers.face_scan_worker import FaceScanWorker
     from .workers.pet_scan_worker import PetScanWorker
@@ -93,11 +94,12 @@ class LibraryRuntimeController(
     scanBatchFailed = Signal(Path, int)
     peopleIndexUpdated = Signal()
     peopleSnapshotCommitted = Signal(object)
-    faceScanStatusChanged = Signal(str)
+    faceScanStatusChanged = Signal(object)
     petIndexUpdated = Signal()
     petSnapshotCommitted = Signal(object)
     petScanStatusChanged = Signal(object)
     recognitionModelUnavailable = Signal(object)
+    recognitionModelsInstallingChanged = Signal(bool)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -140,8 +142,9 @@ class LibraryRuntimeController(
         self._scan_buffer_lock = QMutex()
         self._geotagged_assets_cache: Optional[List[GeotaggedAsset]] = None
         self._geotagged_assets_cache_root: Optional[Path] = None
-        self._face_scan_status_message: Optional[str] = None
+        self._face_scan_status_message: FaceScanMessage | None = None
         self._pet_scan_status_message: PetScanMessage | None = None
+        self._recognition_models_installing = False
         self._people_index_coordinator: PeopleIndexCoordinator | None = None
         self._pet_index_coordinator: PetIndexCoordinator | None = None
         self._recognition_services_root: Path | None = None
@@ -439,7 +442,7 @@ class LibraryRuntimeController(
             self._queue_watcher_scan_roots(reconcile_scopes, rescan_after_active=True)
         self._start_watcher_scans(changed)
 
-    def face_scan_status_message(self) -> str | None:
+    def face_scan_status_message(self) -> FaceScanMessage | None:
         return self._face_scan_status_message
 
     def pet_scan_status_message(self) -> PetScanMessage | None:
@@ -737,6 +740,17 @@ class LibraryRuntimeController(
         """Resume workers paused on models after the verified package is committed."""
         self._recognition_model_revision += 1
         self._resume_recognition_model_workers()
+
+    def recognition_models_installing(self) -> bool:
+        return self._recognition_models_installing
+
+    def set_recognition_models_installing(self, installing: bool) -> None:
+        """Publish process-wide model provisioning without activating recognition."""
+
+        installing = bool(installing)
+        if self._recognition_models_installing != installing:
+            self._recognition_models_installing = installing
+            self.recognitionModelsInstallingChanged.emit(installing)
 
     def activate_recognition_services(
         self,

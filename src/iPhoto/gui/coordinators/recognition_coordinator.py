@@ -11,6 +11,7 @@ from PySide6.QtCore import QObject, QRunnable, QThread, QThreadPool, QTimer, Sig
 
 if TYPE_CHECKING:
     from iPhoto.gui.coordinators.contracts import RecognitionDetailPort
+    from iPhoto.people.status import FaceScanMessage
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,7 +25,7 @@ class _DashboardSnapshot:
     pet_summaries: tuple[object, ...]
     pending: int
     pet_pending: int
-    status_message: str | None
+    status_message: FaceScanMessage | None
     identity_order: tuple[str, ...] = ()
 
 
@@ -44,7 +45,7 @@ class _DashboardWarmupWorker(QRunnable):
         people_service: object,
         pet_service: object,
         query_service: object | None,
-        status_message: str | None,
+        status_message: FaceScanMessage | None,
         signals: _DashboardWarmupSignals,
     ) -> None:
         super().__init__()
@@ -313,6 +314,10 @@ class RecognitionCoordinator(QObject):
         library.faceScanStatusChanged.connect(people_page.set_status_message)
         if hasattr(people_page, "set_pet_status_message"):
             library.petScanStatusChanged.connect(people_page.set_pet_status_message)
+        if hasattr(people_page, "set_models_installing"):
+            signal = getattr(library, "recognitionModelsInstallingChanged", None)
+            if signal is not None:
+                signal.connect(people_page.set_models_installing)
 
     def warm_dashboard_snapshot(self) -> None:
         """Read cached People/Pet summaries without creating widgets or AI models."""
@@ -501,6 +506,9 @@ class RecognitionCoordinator(QObject):
             people_page.set_pet_status_message(
                 self._context.library.pet_scan_status_message()
             )
+        if hasattr(people_page, "set_models_installing"):
+            getter = getattr(self._context.library, "recognition_models_installing", None)
+            people_page.set_models_installing(callable(getter) and getter() is True)
         if snapshot_matches and snapshot is not None:
             self._apply_snapshot(people_page, snapshot)
 

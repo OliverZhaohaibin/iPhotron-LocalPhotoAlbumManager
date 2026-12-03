@@ -13,9 +13,15 @@ from ..application.ports.recognition_extension import (
     RecognitionModelFailure,
 )
 from ..bootstrap.startup_profile import mark
+from ..domain.recognition_status import (
+    ACTIVE_SCAN_STATUS_CODES,
+    RecognitionScanStatus,
+    RecognitionScanStatusCode,
+)
 from ..utils.logging import get_logger
 
 if TYPE_CHECKING:
+    from ..people.status import FaceScanMessage
     from ..pets.status import PetScanMessage
     from .workers.face_scan_worker import FaceScanWorker
     from .workers.pet_scan_worker import PetScanWorker
@@ -200,6 +206,9 @@ class ScanCoordinatorMixin:
                 set_face_name("FaceScanWorker")
             self._connect_recognition_worker(face_worker, "face")
             self._current_face_scanner = face_worker
+            self._on_face_scan_status_changed(
+                RecognitionScanStatus(RecognitionScanStatusCode.PREPARING)
+            )
             started.append(face_worker)
 
         if "pet" in available and self._current_pet_scanner is None:
@@ -215,6 +224,9 @@ class ScanCoordinatorMixin:
                 set_pet_name("PetScanWorker")
             self._connect_recognition_worker(pet_worker, "pet")
             self._current_pet_scanner = pet_worker
+            self._on_pet_scan_status_changed(
+                RecognitionScanStatus(RecognitionScanStatusCode.PREPARING)
+            )
             started.append(pet_worker)
 
         if startup and kinds is None:
@@ -225,12 +237,15 @@ class ScanCoordinatorMixin:
                 if startup and self._current_scanner_worker is None:
                     worker.finish_input()
                 worker.start()
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
                 all_started = False
+                status = RecognitionScanStatus(RecognitionScanStatusCode.PAUSED, str(exc))
                 if self._current_face_scanner is worker:
                     self._current_face_scanner = None
+                    self._on_face_scan_status_changed(status)
                 if self._current_pet_scanner is worker:
                     self._current_pet_scanner = None
+                    self._on_pet_scan_status_changed(status)
                 LOGGER.exception(
                     "Failed to start recognition worker %s for %s",
                     type(worker).__name__,
@@ -262,6 +277,9 @@ class ScanCoordinatorMixin:
         worker.setObjectName("PetBackfillWorker")
         self._connect_recognition_worker(worker, "pet")
         self._current_pet_scanner = worker
+        self._on_pet_scan_status_changed(
+            RecognitionScanStatus(RecognitionScanStatusCode.PREPARING)
+        )
         worker.finish_input()
         worker.start(QThread.Priority.LowestPriority)
 
@@ -312,6 +330,16 @@ class ScanCoordinatorMixin:
             self._retiring_recognition_workers.add(self._current_pet_scanner)
             self._current_pet_scanner = None
         del _locker
+
+        # Retired workers cannot publish completion, so end their visible state here.
+        for status, set_status in (
+            (self._face_scan_status_message, self._on_face_scan_status_changed),
+            (self._pet_scan_status_message, self._on_pet_scan_status_changed),
+        ):
+            if isinstance(status, RecognitionScanStatus) and status.code in ACTIVE_SCAN_STATUS_CODES:
+                set_status(RecognitionScanStatus(
+                    RecognitionScanStatusCode.PAUSED, "Recognition scan cancelled."
+                ))
 
         if wait:
             self._wait_for_scan_workers(
@@ -720,7 +748,7 @@ class ScanCoordinatorMixin:
             root_only=root_only,
         )
 
-    def _on_face_scan_status_changed(self, message: str) -> None:
+    def _on_face_scan_status_changed(self, message: FaceScanMessage | None) -> None:
         self._face_scan_status_message = message or None
         self.faceScanStatusChanged.emit(message)
 
@@ -728,6 +756,17 @@ class ScanCoordinatorMixin:
         if worker is not None:
             self._retiring_recognition_workers.discard(worker)
         if worker is None or self._current_face_scanner is worker:
+            status = self._face_scan_status_message
+            if (
+                isinstance(status, RecognitionScanStatus)
+                and status.code in ACTIVE_SCAN_STATUS_CODES
+            ):
+                self._on_face_scan_status_changed(
+                    RecognitionScanStatus(
+                        RecognitionScanStatusCode.PAUSED,
+                        "Recognition worker exited before reporting completion.",
+                    )
+                )
             self._current_face_scanner = None
             self._resume_recognition_model_workers()
             self._start_next_deferred_scan()
@@ -740,6 +779,17 @@ class ScanCoordinatorMixin:
         if worker is not None:
             self._retiring_recognition_workers.discard(worker)
         if worker is None or self._current_pet_scanner is worker:
+            status = self._pet_scan_status_message
+            if (
+                isinstance(status, RecognitionScanStatus)
+                and status.code in ACTIVE_SCAN_STATUS_CODES
+            ):
+                self._on_pet_scan_status_changed(
+                    RecognitionScanStatus(
+                        RecognitionScanStatusCode.PAUSED,
+                        "Recognition worker exited before reporting completion.",
+                    )
+                )
             self._current_pet_scanner = None
             self._resume_recognition_model_workers()
             self._start_next_deferred_scan()
@@ -748,14 +798,23 @@ class ScanCoordinatorMixin:
         self,
         worker: QThread,
         kind: str,
-        message: PetScanMessage,
+        message: FaceScanMessage | None,
     ) -> None:
         if int(getattr(worker, "_recognition_generation_token", -1)) != int(
             getattr(self, "_recognition_generation", 0)
         ):
             return
+        current = self._current_face_scanner if kind == "face" else self._current_pet_scanner
+        if worker is not current:
+            return
+        if (
+            isinstance(message, RecognitionScanStatus)
+            and message.code == RecognitionScanStatusCode.MODELS_REQUIRED
+            and worker._recognition_model_revision < self._recognition_model_revision
+        ):
+            return
         if kind == "face":
-            self._on_face_scan_status_changed(str(message))
+            self._on_face_scan_status_changed(message)
         else:
             self._on_pet_scan_status_changed(message)
 

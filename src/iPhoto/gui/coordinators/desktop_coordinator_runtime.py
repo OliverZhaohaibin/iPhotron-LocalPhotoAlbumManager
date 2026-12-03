@@ -715,6 +715,13 @@ class DesktopCoordinatorRuntime(QObject):
                 self._context.library.petScanStatusChanged.connect(
                     ui.people_page.set_pet_status_message
                 )
+            if hasattr(ui.people_page, "set_models_installing"):
+                self._context.library.recognitionModelsInstallingChanged.connect(
+                    ui.people_page.set_models_installing
+                )
+                ui.people_page.set_models_installing(
+                    self._context.library.recognition_models_installing()
+                )
 
         # Navigation
         self._navigation.bindLibraryRequested.connect(self._dialog.bind_library_dialog)

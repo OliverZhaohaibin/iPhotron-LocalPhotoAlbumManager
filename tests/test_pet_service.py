@@ -3226,16 +3226,17 @@ def test_pet_scan_worker_missing_runtime_keeps_pending(tmp_path: Path, monkeypat
 
     row = repo.get_rows_by_ids(["asset-a"])["asset-a"]
     assert row["pet_status"] == "pending"
-    assert messages[-1] == "missing dependency"
+    assert messages[-1] == PetScanStatus(PetScanStatusCode.RUNTIME_UNAVAILABLE, "missing dependency")
 
 
 @pytest.mark.parametrize(
     ("error", "expected_message"),
     [
         (RuntimeError("program bug"), PetScanStatus(PetScanStatusCode.PAUSED, "program bug")),
-        (PetRuntimeUnavailableError("missing dependency"), "missing dependency"),
-        (PetModelUnavailableError("missing model"), "missing model"),
-        (PetModelUnavailableError("download failed", reason="download_failed"), "download failed"),
+        (PetRuntimeUnavailableError("missing dependency"), PetScanStatus(PetScanStatusCode.RUNTIME_UNAVAILABLE, "missing dependency")),
+        (PetModelUnavailableError("missing model"), PetScanStatus(PetScanStatusCode.MODELS_REQUIRED, "missing model")),
+        (PetModelUnavailableError("download failed", reason="download_failed"), PetScanStatus(PetScanStatusCode.MODELS_REQUIRED, "download failed")),
+        (PetModelUnavailableError("invalid configured folder", reason="invalid_override"), PetScanStatus(PetScanStatusCode.INVALID_MODEL_OVERRIDE, "invalid configured folder")),
     ],
 )
 def test_pet_scan_worker_only_typed_availability_errors_use_unavailable_path(
@@ -3274,4 +3275,4 @@ def test_pet_scan_worker_only_typed_availability_errors_use_unavailable_path(
 
     assert repo.get_rows_by_ids(["asset-a"])["asset-a"]["pet_status"] == "pending"
     assert messages[-1] == expected_message
-    assert failures == (["download_failed"] if expected_message == "download failed" else [])
+    assert failures == (["download_failed"] if expected_message.reason == "download failed" else [])

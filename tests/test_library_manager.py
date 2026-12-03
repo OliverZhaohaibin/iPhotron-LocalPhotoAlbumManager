@@ -21,6 +21,7 @@ from iPhoto.bootstrap.library_scan_service import LibraryScanService
 from iPhoto.bootstrap.library_session import LibrarySession
 from iPhoto.cache.index_store import get_global_repository
 from iPhoto.domain.models.query import AssetQuery
+from iPhoto.domain.recognition_status import RecognitionScanStatus, RecognitionScanStatusCode
 from iPhoto.gui.facade import AppFacade
 from iPhoto.errors import AlbumDepthError, AlbumOperationError, LibraryUnavailableError
 from iPhoto.library.runtime_controller import LibraryRuntimeController
@@ -1104,6 +1105,128 @@ def test_library_switch_retires_pet_worker_and_rejects_late_status(
 
     manager._on_pet_scan_finished(worker)
     assert worker not in manager._retiring_recognition_workers
+
+
+def test_model_install_progress_does_not_activate_recognition(qapp, monkeypatch):
+    manager = LibraryRuntimeController()
+    start = Mock()
+    monkeypatch.setattr(manager, "_start_ai_scan_workers", start)
+    changed = QSignalSpy(manager.recognitionModelsInstallingChanged)
+
+    manager.set_recognition_models_installing(True)
+    manager.set_recognition_models_installing(True)
+    assert manager.recognition_models_installing() is True
+    manager.stop_scanning(wait=False)
+    assert manager.recognition_models_installing() is True
+    manager.set_recognition_models_installing(False)
+
+    assert changed.count() == 2
+    assert changed.at(0)[0] is True
+    assert changed.at(1)[0] is False
+    start.assert_not_called()
+
+
+def test_retired_worker_cannot_replace_current_status_in_same_library(qapp):
+    manager = LibraryRuntimeController()
+    retired = Mock()
+    retired._recognition_generation_token = manager._recognition_generation
+    manager._current_face_scanner = Mock()
+    current = RecognitionScanStatus(RecognitionScanStatusCode.SCANNING)
+    manager._on_face_scan_status_changed(current)
+
+    manager._on_recognition_worker_status(retired, "face", RecognitionScanStatus(
+        RecognitionScanStatusCode.MODELS_REQUIRED, "stale model failure",
+    ))
+
+    assert manager.face_scan_status_message() == current
+
+
+def test_old_model_revision_cannot_restore_install_advice(qapp):
+    manager = LibraryRuntimeController()
+    worker = Mock()
+    worker._recognition_generation_token = manager._recognition_generation
+    worker._recognition_model_revision = 0
+    manager._recognition_model_revision = 1
+    manager._current_face_scanner = worker
+    current = RecognitionScanStatus(RecognitionScanStatusCode.PREPARING)
+    manager._on_face_scan_status_changed(current)
+
+    manager._on_recognition_worker_status(worker, "face", RecognitionScanStatus(
+        RecognitionScanStatusCode.MODELS_REQUIRED, "failure from replaced models",
+    ))
+
+    assert manager.face_scan_status_message() == current
+
+
+@pytest.mark.parametrize("kind", ["face", "pet"])
+def test_worker_exit_without_terminal_status_does_not_leave_scanning(qapp, kind):
+    manager = LibraryRuntimeController()
+    worker = Mock()
+    setattr(manager, f"_current_{kind}_scanner", worker)
+    setter = getattr(manager, f"_on_{kind}_scan_status_changed")
+    setter(RecognitionScanStatus(RecognitionScanStatusCode.SCANNING))
+
+    getattr(manager, f"_on_{kind}_scan_finished")(worker)
+
+    getter = getattr(manager, f"{kind}_scan_status_message")
+    assert getter().code == RecognitionScanStatusCode.PAUSED
+
+
+@pytest.mark.parametrize("kind", ["face", "pet"])
+@pytest.mark.parametrize("wait", [False, True])
+@pytest.mark.parametrize("code", [
+    RecognitionScanStatusCode.PREPARING,
+    RecognitionScanStatusCode.WAITING,
+    RecognitionScanStatusCode.RECOVERING,
+    RecognitionScanStatusCode.SCANNING,
+])
+def test_stop_scanning_pauses_recognition_before_retired_worker_exits(qapp, kind, wait, code):
+    manager = LibraryRuntimeController()
+    worker = Mock()
+    worker.isRunning.return_value = False
+    worker._recognition_generation_token = manager._recognition_generation
+    setattr(manager, f"_current_{kind}_scanner", worker)
+    setter = getattr(manager, f"_on_{kind}_scan_status_changed")
+    getter = getattr(manager, f"{kind}_scan_status_message")
+    setter(RecognitionScanStatus(code))
+    changed = QSignalSpy(getattr(manager, f"{kind}ScanStatusChanged"))
+
+    manager.stop_scanning(wait=wait)
+
+    paused = getter()
+    assert paused.code == RecognitionScanStatusCode.PAUSED
+    assert changed.count() == 1
+    assert changed.at(0)[0] == paused
+    assert getattr(manager, f"_current_{kind}_scanner") is None
+    worker.cancel.assert_called_once_with()
+
+    manager._on_recognition_worker_status(
+        worker, kind, RecognitionScanStatus(RecognitionScanStatusCode.SCANNING),
+    )
+    getattr(manager, f"_on_{kind}_scan_finished")(worker)
+
+    assert getter() == paused
+    assert changed.count() == 1
+
+
+@pytest.mark.parametrize("kind", ["face", "pet"])
+@pytest.mark.parametrize("code", [
+    RecognitionScanStatusCode.COMPLETED,
+    RecognitionScanStatusCode.MODELS_REQUIRED,
+    RecognitionScanStatusCode.RUNTIME_UNAVAILABLE,
+    RecognitionScanStatusCode.ASSET_FAILED,
+])
+def test_stop_scanning_preserves_terminal_recognition_status(qapp, kind, code):
+    manager = LibraryRuntimeController()
+    setattr(manager, f"_current_{kind}_scanner", Mock())
+    status = RecognitionScanStatus(code, "Existing recognition details")
+    getattr(manager, f"_on_{kind}_scan_status_changed")(status)
+    changed = QSignalSpy(getattr(manager, f"{kind}ScanStatusChanged"))
+
+    manager.stop_scanning()
+
+    assert getattr(manager, f"{kind}_scan_status_message")() == status
+    assert changed.count() == 0
 
 
 def test_map_activation_binds_location_runtime_and_interaction_services() -> None:

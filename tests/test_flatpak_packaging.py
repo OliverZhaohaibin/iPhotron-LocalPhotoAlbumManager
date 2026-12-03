@@ -193,7 +193,10 @@ def test_flatpak_wrapper_orchestrates_staging_and_writes_reports(tmp_path, overr
         icon = tmp_path / "custom icon.png"
         _png(icon)
         icon_args = ["--icon", str(icon)]
-    output = tmp_path / f"{APP_ID}-6.6.8-x86_64.flatpak"
+    project_version = tomllib.loads(
+        (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    )["project"]["version"]
+    output = tmp_path / f"{APP_ID}-{project_version}-x86_64.flatpak"
 
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()

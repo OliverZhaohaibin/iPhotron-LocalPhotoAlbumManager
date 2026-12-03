@@ -118,13 +118,15 @@ GEOCODING_DATABASE="$ROOT_DIR/dist/entrypoint.dist/reverse_geocoder/rg_cities100
 python -B - <<'PY'
 from pathlib import Path
 
-source_root = Path('src/iPhoto')
-bundle_root = Path('dist/entrypoint.dist/iPhoto')
+source_root = Path('src')
+bundle_root = Path('dist/entrypoint.dist')
 for directory, pattern in (
-    ('gui/ui/icon', '*.svg'),
-    ('gui/ui/qml', '*.qml'),
-    ('schemas', '*.json'),
-):
+    ('iPhoto/gui/ui/icon', '*.svg'),
+    ('iPhoto/gui/ui/qml', '*.qml'),
+    ('iPhoto/schemas', '*.json'),
+    ('maps/tiles', 'metadata.json'),
+    ('maps/tiles', 'tiles.json'),
+) + tuple((f'maps/tiles/{zoom}', '*.pbf') for zoom in range(7)):
     resources = sorted((source_root / directory).rglob(pattern))
     if not resources:
         raise SystemExit(f'Required application resource source is empty: {source_root / directory}')

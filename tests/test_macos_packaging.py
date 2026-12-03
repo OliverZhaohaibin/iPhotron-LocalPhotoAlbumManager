@@ -5,6 +5,7 @@ import plistlib
 import shutil
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -26,6 +27,13 @@ def test_postbuild_checks_geocoding_and_signs_the_entrypoint_bundle(
     (tmp_path / "logo.png").symlink_to(source / "logo.png")
     native = tmp_path / "src/maps/tiles/extension/bin"
     native.mkdir(parents=True)
+    tiles = tmp_path / "src/maps/tiles"
+    for zoom in range(7):
+        tile = tiles / str(zoom) / "0/0.pbf"
+        tile.parent.mkdir(parents=True)
+        tile.write_bytes(f"tile-{zoom}".encode())
+    for filename in ("metadata.json", "tiles.json"):
+        (tiles / filename).write_text('{"fixture": true}', encoding="utf-8")
     for entry in ("iPhoto", "entrypoint.py", "maps/map_widget", "maps/style.json"):
         (tmp_path / "src" / entry).symlink_to(source / "src" / entry)
 
@@ -120,7 +128,20 @@ def test_postbuild_checks_geocoding_and_signs_the_entrypoint_bundle(
         return
     assert result.returncode == 0, result.stdout + result.stderr
     assert list(old_bundle.iterdir()) == []
-    assert (bundle / "Contents/Resources/maps/extension.tar").is_file()
+    packaged_tiles = bundle / "Contents/Resources/maps/tiles"
+    for source_tile in tiles.rglob("*.pbf"):
+        packaged = packaged_tiles / source_tile.relative_to(tiles)
+        assert packaged.read_bytes() == source_tile.read_bytes()
+    for filename in ("metadata.json", "tiles.json"):
+        assert (packaged_tiles / filename).read_bytes() == (tiles / filename).read_bytes()
+    assert not (packaged_tiles / "extension").exists()
+    archive_path = bundle / "Contents/Resources/maps/extension.tar"
+    with tarfile.open(archive_path) as archive:
+        assert "extension/bin/osmand_render_helper" in archive.getnames()
+        assert all(
+            member.name == "extension" or member.name.startswith("extension/")
+            for member in archive.getmembers()
+        )
     subprocess.run(["codesign", "--verify", "--strict", str(bundle)], check=True)
     manifest = json.loads((output / "build-manifest.json").read_text())
     assert manifest["artifact_sha256"] == hashlib.sha256(binary.read_bytes()).hexdigest()

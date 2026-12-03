@@ -45,6 +45,12 @@ base builds omit this large extension and can install it through Settings;
 scripts include staged map assets. Runtime discovery keeps managed user targets
 separate from read-only bundled fallbacks.
 
+All maintained Nuitka scripts bundle `src/maps/tiles/0` through
+`src/maps/tiles/6`, plus `metadata.json` and `tiles.json`, under `maps/tiles`.
+These base tiles are included on Windows without `-IncludeOptionalAssets`.
+On macOS they live in `Contents/Resources/maps/tiles`; only the large
+`extension/` subtree is archived as `Contents/Resources/maps/extension.tar`.
+
 Keep all required QSB shaders and translations in every enabled media/UI
 configuration. Test the packaged app on the target OS using the
 [Map installation matrix](../requirements/MAP_EXTENSION_INSTALL_VALIDATION.md)
@@ -265,8 +271,8 @@ before invoking Nuitka:
 2. it copies the required runtime binaries from
    `tools\osmand_render_helper_native\dist-msvc` into
    `src/maps/tiles/extension/bin`
-3. it includes `src/maps/tiles` in the standalone bundle so the packaged app
-   ships with the extension
+3. it adds `src/maps/tiles/extension` to the standalone bundle alongside the
+   always-bundled zoom 0–6 tiles and tile metadata
 
 The sync step currently requires these files to exist in
 `tools\osmand_render_helper_native\dist-msvc`:
@@ -541,7 +547,7 @@ For direct IDE/ISCC builds, define `MyAppVersion` explicitly and optionally
 
 ```powershell
 & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" `
-  /DMyAppVersion=6.6.8 scripts\windows_installer.iss
+  /DMyAppVersion=7.0.0 scripts\windows_installer.iss
 ```
 
 The installer requires Windows 10+ on x64-compatible systems and administrator

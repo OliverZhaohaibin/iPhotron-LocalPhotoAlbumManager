@@ -102,11 +102,15 @@ stage_map_tiles_into_app() {
 
   require_path "$app_macos_dir"
 
-  echo "Staging map extension for dependency repair..."
+  echo "Staging map tiles and extension for dependency repair..."
   mkdir -p "$app_maps_dir"
   rm -rf "$staged_tiles_dir"
   rm -f "$archive_path"
   mkdir -p "$staged_tiles_dir"
+  for zoom in {0..6}; do
+    cp -R "$ROOT_DIR/src/maps/tiles/$zoom" "$staged_tiles_dir/"
+  done
+  cp "$ROOT_DIR/src/maps/tiles/metadata.json" "$ROOT_DIR/src/maps/tiles/tiles.json" "$staged_tiles_dir/"
   cp -R "$ROOT_DIR/src/maps/tiles/extension" "$staged_tiles_dir/"
   # Finder/download provenance can be copied with map resources and is not
   # valid signing metadata inside an app bundle. Clear it before signing the
@@ -145,7 +149,7 @@ archive_staged_map_extension() {
   echo "Archiving map extension as one lazily installed resource..."
   COPYFILE_DISABLE=1 /usr/bin/tar -cf "$archive_path" \
     -C "$staged_tiles_dir" extension
-  rm -rf "$staged_tiles_dir"
+  rm -rf "$staged_tiles_dir/extension"
   require_path "$archive_path"
   /usr/bin/shasum -a 256 "$archive_path" | cut -d " " -f 1 > "$archive_path.sha256"
 }
@@ -283,6 +287,11 @@ require_path "$ROOT_DIR/src/iPhoto/schemas"
 require_path "$ROOT_DIR/src/iPhoto/gui/ui/icon"
 require_path "$ROOT_DIR/src/iPhoto/gui/ui/qml"
 require_path "$ROOT_DIR/src/maps/tiles"
+for zoom in {0..6}; do
+  require_path "$ROOT_DIR/src/maps/tiles/$zoom"
+done
+require_path "$ROOT_DIR/src/maps/tiles/metadata.json"
+require_path "$ROOT_DIR/src/maps/tiles/tiles.json"
 require_path "$ROOT_DIR/src/maps/style.json"
 require_path "$ROOT_DIR/src/maps/map_widget/qml"
 

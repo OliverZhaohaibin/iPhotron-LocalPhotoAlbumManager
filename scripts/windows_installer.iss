@@ -41,6 +41,8 @@ AppUpdatesURL={#MyAppURL}/releases
 ; Keep the historical directory; Inno also remembers an existing installation.
 DefaultDirName={autopf}\iPhoto
 UsePreviousAppDir=yes
+DisableDirPage=no
+AlwaysShowDirOnReadyPage=yes
 UninstallDisplayIcon={app}\{#MyAppExeName}
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -111,7 +113,7 @@ english.OptionalInstallFailed=iPhotron was installed, but a selected optional pa
 english.OptionalInstallFailedHeading=Optional package installation incomplete
 english.RecognitionVerifyFailed=People & Pets model verification failed.
 english.MapVerifyFailed=Map extension verification failed.
-english.UpgradeNotice=An existing iPhotron installation was found. Continuing will replace application files in the selected folder with version %1. Your photo libraries and settings will be kept.
+english.UpgradeNotice=An existing iPhotron installation was found. Replace application files in %2 with version %1? Choose No to select an installation folder instead. Your photo libraries and settings will be kept.
 
 chinesesimp.OptionalDownloads=可选下载（供所有 Windows 用户使用）：
 chinesesimp.MapTask=下载并安装地图扩展（约 514 MB）
@@ -125,7 +127,7 @@ chinesesimp.OptionalInstallFailed=iPhotron 已安装，但选中的可选包不�
 chinesesimp.OptionalInstallFailedHeading=可选包安装未完成
 chinesesimp.RecognitionVerifyFailed=人物与宠物模型校验失败。
 chinesesimp.MapVerifyFailed=地图扩展校验失败。
-chinesesimp.UpgradeNotice=检测到已有 iPhotron 安装。继续将使用版本 %1 覆盖所选文件夹中的应用文件。照片图库和设置将保留。
+chinesesimp.UpgradeNotice=检测到已有 iPhotron 安装。是否使用版本 %1 覆盖安装到 %2？选择“否”可改为选择安装位置。照片图库和设置将保留。
 
 german.OptionalDownloads=Optionale Downloads (für alle Windows-Benutzer verfügbar):
 german.MapTask=Kartenerweiterung herunterladen und installieren (ca. 514 MB)
@@ -139,11 +141,12 @@ german.OptionalInstallFailed=iPhotron wurde installiert, aber ein ausgewähltes 
 german.OptionalInstallFailedHeading=Installation optionaler Pakete unvollständig
 german.RecognitionVerifyFailed=Die Prüfung der Personen- und Haustiermodelle ist fehlgeschlagen.
 german.MapVerifyFailed=Die Prüfung der Kartenerweiterung ist fehlgeschlagen.
-german.UpgradeNotice=Eine vorhandene iPhotron-Installation wurde gefunden. Wenn Sie fortfahren, werden die Anwendungsdateien im gewählten Ordner durch Version %1 ersetzt. Ihre Fotobibliotheken und Einstellungen bleiben erhalten.
+german.UpgradeNotice=Eine vorhandene iPhotron-Installation wurde gefunden. Sollen die Anwendungsdateien in %2 durch Version %1 ersetzt werden? Wählen Sie Nein, um stattdessen einen Installationsordner auszuwählen. Ihre Fotobibliotheken und Einstellungen bleiben erhalten.
 
 [Code]
 var
   OptionalInstallFailed: Boolean;
+  OverwriteExistingInstallation: Boolean;
   MapPreviewTitle, MapPreviewText, DownloadNotice: TNewStaticText;
   WithoutLabel, WithLabel: TNewStaticText;
   WithoutImage, WithImage: TBitmapImage;
@@ -164,10 +167,24 @@ procedure ShowUpgradeNotice;
 begin
   if not HasExistingInstallation() then Exit;
   Log('Existing iPhotron installation detected; selected version: {#MyAppVersion}');
-  if not WizardSilent then
-    SuppressibleMsgBox(
-      FmtMessage(CustomMessage('UpgradeNotice'), ['{#MyAppVersion}']),
-      mbInformation, MB_OK, IDOK);
+  if WizardSilent then
+  begin
+    OverwriteExistingInstallation := True;
+    Exit;
+  end;
+  OverwriteExistingInstallation := SuppressibleMsgBox(
+    FmtMessage(CustomMessage('UpgradeNotice'), ['{#MyAppVersion}', WizardDirValue]),
+    mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES;
+  if OverwriteExistingInstallation then
+    Log('Existing installation overwrite accepted.')
+  else
+    Log('Overwrite declined; continuing to installation folder selection.');
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  // Declining the overwrite keeps the normal destination page available.
+  Result := (PageID = wpSelectDir) and OverwriteExistingInstallation;
 end;
 
 function CanLaunchApplication(): Boolean;

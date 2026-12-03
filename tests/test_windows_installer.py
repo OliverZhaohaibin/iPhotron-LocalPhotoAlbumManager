@@ -148,24 +148,46 @@ def test_upgrade_detection_uses_the_installer_app_id_and_both_registry_views():
     assert "UsePreviousAppDir=yes" in script
 
 
-def test_upgrade_notice_runs_after_language_selection_and_skips_silent_dialogs():
+def test_upgrade_choice_runs_after_language_selection_and_keeps_silent_upgrades():
     script = _installer_script()
     wizard = script.split("procedure InitializeWizard;", 1)[1].split("procedure CurPageChanged", 1)[
         0
     ]
     assert "ShowUpgradeNotice;" in wizard
-    notice = script.split("procedure ShowUpgradeNotice;", 1)[1].split(
-        "function CanLaunchApplication", 1
-    )[0]
+    notice = script.split("procedure ShowUpgradeNotice;", 1)[1].split("function ShouldSkipPage", 1)[
+        0
+    ]
     assert notice.index("if not HasExistingInstallation() then Exit;") < notice.index("Log(")
-    assert notice.index("if not WizardSilent then") < notice.index("SuppressibleMsgBox(")
-    assert "FmtMessage(CustomMessage('UpgradeNotice'), ['{#MyAppVersion}'])" in notice
-    assert "mbInformation, MB_OK, IDOK" in notice
+    silent = notice.split("if WizardSilent then", 1)[1].split("end;", 1)[0]
+    assert "OverwriteExistingInstallation := True;" in silent
+    assert "Exit;" in silent
+    assert notice.index("if WizardSilent then") < notice.index("SuppressibleMsgBox(")
+    assert (
+        "FmtMessage(CustomMessage('UpgradeNotice'), ['{#MyAppVersion}', WizardDirValue])" in notice
+    )
+    assert "mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES" in notice
     translations = re.findall(
         r"^(english|chinesesimp|german)\.UpgradeNotice=(.+)$", script, re.MULTILINE
     )
     assert {language for language, _ in translations} == {"english", "chinesesimp", "german"}
     assert all(message.count("%1") == 1 for _, message in translations)
+    assert all(message.count("%2") == 1 for _, message in translations)
+
+
+def test_declining_upgrade_continues_to_normal_destination_selection():
+    script = _installer_script()
+    assert "DisableDirPage=no" in script
+    assert "AlwaysShowDirOnReadyPage=yes" in script
+    page_policy = script.split("function ShouldSkipPage(PageID: Integer): Boolean;", 1)[1].split(
+        "function CanLaunchApplication", 1
+    )[0]
+    assert "Result := (PageID = wpSelectDir) and OverwriteExistingInstallation;" in page_policy
+    notice = script.split("procedure ShowUpgradeNotice;", 1)[1].split("function ShouldSkipPage", 1)[
+        0
+    ]
+    assert "Abort" not in notice
+    assert "WizardForm.Close" not in notice
+    assert "DirEdit.Text :=" not in notice
 
 
 def test_optional_archives_match_the_runtime_release_contracts():

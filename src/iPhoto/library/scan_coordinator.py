@@ -331,6 +331,16 @@ class ScanCoordinatorMixin:
             self._current_pet_scanner = None
         del _locker
 
+        # Retired workers cannot publish completion, so end their visible state here.
+        for status, set_status in (
+            (self._face_scan_status_message, self._on_face_scan_status_changed),
+            (self._pet_scan_status_message, self._on_pet_scan_status_changed),
+        ):
+            if isinstance(status, RecognitionScanStatus) and status.code in ACTIVE_SCAN_STATUS_CODES:
+                set_status(RecognitionScanStatus(
+                    RecognitionScanStatusCode.PAUSED, "Recognition scan cancelled."
+                ))
+
         if wait:
             self._wait_for_scan_workers(
                 scanner_worker=scanner_worker,

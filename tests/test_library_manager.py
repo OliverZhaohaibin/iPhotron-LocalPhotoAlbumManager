@@ -1172,6 +1172,63 @@ def test_worker_exit_without_terminal_status_does_not_leave_scanning(qapp, kind)
     assert getter().code == RecognitionScanStatusCode.PAUSED
 
 
+@pytest.mark.parametrize("kind", ["face", "pet"])
+@pytest.mark.parametrize("wait", [False, True])
+@pytest.mark.parametrize("code", [
+    RecognitionScanStatusCode.PREPARING,
+    RecognitionScanStatusCode.WAITING,
+    RecognitionScanStatusCode.RECOVERING,
+    RecognitionScanStatusCode.SCANNING,
+])
+def test_stop_scanning_pauses_recognition_before_retired_worker_exits(qapp, kind, wait, code):
+    manager = LibraryRuntimeController()
+    worker = Mock()
+    worker.isRunning.return_value = False
+    worker._recognition_generation_token = manager._recognition_generation
+    setattr(manager, f"_current_{kind}_scanner", worker)
+    setter = getattr(manager, f"_on_{kind}_scan_status_changed")
+    getter = getattr(manager, f"{kind}_scan_status_message")
+    setter(RecognitionScanStatus(code))
+    changed = QSignalSpy(getattr(manager, f"{kind}ScanStatusChanged"))
+
+    manager.stop_scanning(wait=wait)
+
+    paused = getter()
+    assert paused.code == RecognitionScanStatusCode.PAUSED
+    assert changed.count() == 1
+    assert changed.at(0)[0] == paused
+    assert getattr(manager, f"_current_{kind}_scanner") is None
+    worker.cancel.assert_called_once_with()
+
+    manager._on_recognition_worker_status(
+        worker, kind, RecognitionScanStatus(RecognitionScanStatusCode.SCANNING),
+    )
+    getattr(manager, f"_on_{kind}_scan_finished")(worker)
+
+    assert getter() == paused
+    assert changed.count() == 1
+
+
+@pytest.mark.parametrize("kind", ["face", "pet"])
+@pytest.mark.parametrize("code", [
+    RecognitionScanStatusCode.COMPLETED,
+    RecognitionScanStatusCode.MODELS_REQUIRED,
+    RecognitionScanStatusCode.RUNTIME_UNAVAILABLE,
+    RecognitionScanStatusCode.ASSET_FAILED,
+])
+def test_stop_scanning_preserves_terminal_recognition_status(qapp, kind, code):
+    manager = LibraryRuntimeController()
+    setattr(manager, f"_current_{kind}_scanner", Mock())
+    status = RecognitionScanStatus(code, "Existing recognition details")
+    getattr(manager, f"_on_{kind}_scan_status_changed")(status)
+    changed = QSignalSpy(getattr(manager, f"{kind}ScanStatusChanged"))
+
+    manager.stop_scanning()
+
+    assert getattr(manager, f"{kind}_scan_status_message")() == status
+    assert changed.count() == 0
+
+
 def test_map_activation_binds_location_runtime_and_interaction_services() -> None:
     manager = LibraryRuntimeController.__new__(LibraryRuntimeController)
     manager.bind_location_service = Mock()

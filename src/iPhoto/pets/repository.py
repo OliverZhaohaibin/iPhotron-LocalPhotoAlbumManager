@@ -10,7 +10,7 @@ import sqlite3
 import threading
 import uuid
 from collections.abc import Callable, Iterable
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -26,6 +26,8 @@ from iPhoto.recognition.restore_snapshot import (
     open_snapshot_read,
     prepare_projection,
     require_projection_ready,
+    projection_ready as runtime_projection_ready,
+    ProjectionNotReadyError,
 )
 
 from iPhoto.domain.recognition_edits import IdentityRef
@@ -184,6 +186,30 @@ class PetRepository:
     @property
     def state_repository(self) -> PetStateRepository | None:
         return self._state_repo
+
+    @property
+    def projection_ready(self) -> bool:
+        if self._mutation_coordinator is not None:
+            with self._mutation_coordinator.projection_read_scope() as complete:
+                return complete is True
+        if not self._db_path.is_file():
+            return False
+        with closing(self._connect()) as conn:
+            return self._state_repo is None or runtime_projection_ready(conn)
+
+    @contextmanager
+    def _projection_metadata_write_scope(self):
+        coordinator = self._mutation_coordinator
+        if coordinator is None:
+            yield
+            return
+        with coordinator.try_mutation_scope() as acquired:
+            if not acquired or not coordinator.projections_ready():
+                raise ProjectionNotReadyError("Recognition projection recovery must finish before writing metadata")
+            pending = coordinator.unfinished_head()
+            if pending is not None and str(pending.kind).endswith("_restore_projection"):
+                raise ProjectionNotReadyError("Recognition projection recovery must finish before writing metadata")
+            yield
 
     @property
     def last_mutation_failure(self) -> PetMutationFailure | None:
@@ -1785,7 +1811,9 @@ class PetRepository:
         if not normalized_key:
             return
         self.initialize()
-        with closing(self._connect()) as conn:
+        with self._projection_metadata_write_scope(), closing(self._connect()) as conn:
+            if self._state_repo is not None:
+                require_projection_ready(conn)
             conn.execute(
                 """
                 INSERT INTO scan_metadata (key, value)
@@ -1795,9 +1823,9 @@ class PetRepository:
                 (normalized_key, str(value)),
             )
             conn.commit()
-        if self._state_repo is not None:
-            with closing(self._connect()) as runtime, closing(self._state_repo._connect()) as state:
-                capture_metadata(runtime, state, assets=(), owners=())
+            if self._state_repo is not None:
+                with closing(self._state_repo._connect()) as state:
+                    capture_metadata(conn, state, assets=(), owners=())
 
     def set_scan_metadata_many(self, values: dict[str, object]) -> None:
         """Persist related scan metadata in one SQLite transaction."""
@@ -1808,7 +1836,9 @@ class PetRepository:
         if not normalized:
             return
         self.initialize()
-        with closing(self._connect()) as conn:
+        with self._projection_metadata_write_scope(), closing(self._connect()) as conn:
+            if self._state_repo is not None:
+                require_projection_ready(conn)
             conn.executemany(
                 """
                 INSERT INTO scan_metadata (key, value)
@@ -1818,9 +1848,9 @@ class PetRepository:
                 normalized,
             )
             conn.commit()
-        if self._state_repo is not None:
-            with closing(self._connect()) as runtime, closing(self._state_repo._connect()) as state:
-                capture_metadata(runtime, state, assets=(), owners=())
+            if self._state_repo is not None:
+                with closing(self._state_repo._connect()) as state:
+                    capture_metadata(conn, state, assets=(), owners=())
 
     @staticmethod
     def _set_scan_metadata_in_connection(
@@ -1881,7 +1911,9 @@ class PetRepository:
         generation_id: int | None = None,
     ) -> int:
         self.initialize()
-        with self._mutation_lock, closing(self._connect()) as conn:
+        with self._projection_metadata_write_scope(), self._mutation_lock, closing(self._connect()) as conn:
+            if self._state_repo is not None:
+                require_projection_ready(conn)
             effective_generation = generation_id
             if effective_generation is None:
                 row = conn.execute(
@@ -1905,7 +1937,9 @@ class PetRepository:
         if not target:
             return 0
         self.initialize()
-        with self._mutation_lock, closing(self._connect()) as conn:
+        with self._projection_metadata_write_scope(), self._mutation_lock, closing(self._connect()) as conn:
+            if self._state_repo is not None:
+                require_projection_ready(conn)
             generation_row = conn.execute(
                 "SELECT value FROM scan_metadata WHERE key = ?",
                 ("active_generation_id",),

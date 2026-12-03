@@ -417,6 +417,19 @@ click. Removal is revalidated after confirmation and only unpins the entry.
 Unavailable libraries, incomplete index moves and read errors are unknown, not
 empty; they preserve pins and the last confirmed dashboard. Merge redirects and
 explicit group disbanding retain their existing semantics.
+Pin availability and its post-confirmation recheck require complete People and
+Pets projections and no unfinished recognition journal head. Membership and
+source completeness are read under the shared lease; incomplete or busy reads
+return `unknown`. Filesystem presence checks run outside that lease, followed by
+a fresh completeness/membership check so edits and shutdown do not wait on IO.
+A restore table's existence, nonempty runtime or cached empty
+group is not completeness evidence. Group availability computes current member
+intersection rather than trusting a cache produced during partial recovery.
+Historical fallback data remains usable for presentation, and an empty unfilled
+restore table cannot obscure existing native observations. Partial group reads
+do not replace caches containing durable cover choices. Background projection
+preparation stays outside the authoritative read scope; interactive writes
+receive busy while membership SQL holds the lease.
 
 People, Pets and group dashboard cards require at least one active indexed media
 asset; group cards require a common active asset. This presentation filter never
@@ -482,6 +495,10 @@ fallback; they cannot perform bulk replay. The same cached repository may retry
 preparation on a background reader. Headless sessions explicitly allow foreground
 preparation. Unbound helpers may read fallback rows but cannot replay a nonempty
 projection outside the session lease/journal.
+Public Pet metadata and consolidation-preparation writers use the same lease
+and readiness gate, preventing an empty native cache from replacing saved model
+metadata. A scan worker waits off the GUI thread before detector migration when
+projection preparation is still pending, and can cancel without resetting rows.
 
 Durable, bounded operation receipts commit with facts and completion before the
 native sync acknowledgment. They reconstruct native commit bookkeeping after

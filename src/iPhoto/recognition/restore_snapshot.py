@@ -679,6 +679,16 @@ def open_snapshot_read(
     ).fetchone():
         saved.close()
         return runtime
+    has_saved_facts = saved.execute(
+        f"SELECT 1 FROM {_quote('restore_' + tables[0])} LIMIT 1"
+    ).fetchone()
+    if not has_saved_facts and runtime.execute(
+        f"SELECT 1 FROM {_quote(tables[0])} LIMIT 1"
+    ).fetchone():
+        # Schema creation and partial backfill must not hide a legacy runtime.
+        # This is a display preference, never a proof of complete membership.
+        saved.close()
+        return runtime
     for table in tables:
         saved.execute(
             f"CREATE TEMP VIEW {_quote(table)} AS SELECT * FROM {_quote('restore_' + table)}"

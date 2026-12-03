@@ -184,6 +184,11 @@ class PetService:
         )
         return self._repository
 
+    def prepare_projection_read(self) -> None:
+        repository = self.repository()
+        if repository is not None:
+            repository.initialize()
+
     def list_pets(
         self,
         *,

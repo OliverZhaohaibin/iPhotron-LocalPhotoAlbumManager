@@ -483,6 +483,15 @@ class PeopleService:
         coordinator = self.coordinator
         return bool(coordinator and coordinator.recovery_pending)
 
+    def recognition_availability_scope(self):
+        """Share the library lease and completeness proof with composed queries."""
+        return self._ensure_mutation_coordinator().projection_read_scope()
+
+    def prepare_projection_read(self) -> None:
+        repository = self.repository()
+        if repository is not None:
+            repository.initialize()
+
     def merge_identities(
         self, source_identity: str, target_identity: str
     ) -> IdentityMergeResult | None:
@@ -491,6 +500,9 @@ class PeopleService:
         journal = self._ensure_mutation_coordinator()
         with journal.try_mutation_scope() as acquired:
             if not acquired or not journal.projections_ready():
+                return None
+            pending = journal.unfinished_head()
+            if pending is not None and str(pending.kind).endswith("_restore_projection"):
                 return None
             return self._merge_identities_locked(source_identity, target_identity)
 
@@ -706,11 +718,13 @@ class PeopleService:
             for summary in repository.get_person_summaries(include_hidden=True)
         )
 
-    def group_asset_ids(self, group_id: str, *, include_unavailable: bool = False) -> list[str]:
+    def group_asset_ids(
+        self, group_id: str, *, include_unavailable: bool = False, use_cache: bool = True,
+    ) -> list[str]:
         repository = self.repository()
         if repository is None or self._library_root is None:
             return []
-        asset_ids = repository.get_common_asset_ids_for_group(group_id)
+        asset_ids = repository.get_common_asset_ids_for_group(group_id, use_cache=use_cache)
         return asset_ids if include_unavailable else self._valid_asset_ids(asset_ids)
 
     def build_group_query(self, group_id: str) -> AssetQuery:

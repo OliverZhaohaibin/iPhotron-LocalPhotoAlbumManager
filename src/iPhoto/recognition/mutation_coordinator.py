@@ -185,6 +185,26 @@ class RecognitionMutationCoordinator:
 
         return library_projections_ready(self._library_root)
 
+    @contextmanager
+    def projection_read_scope(self) -> Iterator[bool | None]:
+        """Authorize complete membership reads without running recovery.
+
+        None means busy/closed; False allows a background reader to prepare and
+        retry outside this lease. Only True may prove an identity empty.
+        """
+        with self.try_mutation_scope() as acquired:
+            if not acquired:
+                yield None
+                return
+            complete = self.projections_ready() and self._journal.unfinished_head() is None
+            if not complete:
+                yield False
+                return
+            # Membership SQL can also be substantial; interactive writers
+            # receive busy during that background read instead of waiting.
+            with self.restore_projection_scope():
+                yield True
+
     def register_projection_recovery(self, kind: str, handler: RecoveryHandler) -> None:
         # A fresh background reader replaces callbacks holding closed handles or
         # an earlier session's cancellation token.

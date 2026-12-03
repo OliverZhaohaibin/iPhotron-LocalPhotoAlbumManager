@@ -32,6 +32,7 @@ from ...pets.status import (
     is_pet_scan_candidate,
     normalize_pet_status,
 )
+from ...recognition.restore_snapshot import ProjectionNotReadyError
 from ...utils.logging import get_logger
 
 LOGGER = get_logger()
@@ -100,7 +101,17 @@ class PetScanWorker(QThread):
         try:
             if self._cancelled:
                 return
-            self._prepare_detector_migration()
+            waiting_for_projection = False
+            while not self._cancelled:
+                try:
+                    self._prepare_detector_migration()
+                    break
+                except ProjectionNotReadyError:
+                    if not waiting_for_projection:
+                        waiting_for_projection = True
+                        self.statusChanged.emit(PetScanStatus(PetScanStatusCode.UNAVAILABLE))
+                    if not self._cancelled:
+                        time.sleep(0.1)
             if self._cancelled:
                 return
             self._prepare_clustering_pipeline()
@@ -178,6 +189,9 @@ class PetScanWorker(QThread):
                     reason = str(exc).strip() or exc.__class__.__name__
                     self.statusChanged.emit(PetScanStatus(PetScanStatusCode.PAUSED, reason))
                     return
+        except ProjectionNotReadyError:
+            LOGGER.info("Pet scanning is waiting for recognition projection recovery.")
+            self.statusChanged.emit(PetScanStatus(PetScanStatusCode.UNAVAILABLE))
         finally:
             close = getattr(pipeline, "close", None)
             if close is not None:

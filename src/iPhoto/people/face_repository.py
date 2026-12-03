@@ -32,6 +32,7 @@ from iPhoto.recognition.restore_snapshot import (
     open_context_read,
     open_snapshot_read,
     prepare_projection,
+    projection_ready,
     require_projection_ready,
 )
 
@@ -2369,10 +2370,16 @@ class FaceRepository:
                         )
         return result
 
-    def get_common_asset_ids_for_group(self, group_id: str) -> list[str]:
+    def get_common_asset_ids_for_group(self, group_id: str, *, use_cache: bool = True) -> list[str]:
         if self._state_repo is None:
             return []
         self.initialize()
+        if not use_cache:
+            group = self.get_group(group_id)
+            return (
+                [asset_id for asset_id, _ in self._common_asset_rows_for_group_members(group.member_entities)]
+                if group is not None else []
+            )
         if self._state_repo.has_group_asset_cache(group_id):
             return self._state_repo.get_group_asset_ids(group_id)
         return self.refresh_group_assets(group_id)
@@ -2397,7 +2404,13 @@ class FaceRepository:
         if group is None:
             return []
         asset_rows = self._common_asset_rows_for_group_members(group.member_entities)
-        self._state_repo.replace_group_assets(group.group_id, asset_rows)
+        # Partial display reads cannot replace a cache containing user covers.
+        with closing(self._connect()) as runtime:
+            complete = projection_ready(runtime)
+        if complete and (
+            self._mutation_coordinator is None or self._mutation_coordinator.projections_ready()
+        ):
+            self._state_repo.replace_group_assets(group.group_id, asset_rows)
         return [asset_id for asset_id, _last_detected_at in asset_rows]
 
     def refresh_group_assets_for_identity_refs(

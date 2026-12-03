@@ -120,23 +120,37 @@ class RecognitionQueryService:
                 return IdentityAvailability(
                     self._library_root, key, "unknown", recognition_revision=revision
                 )
-            kind, entity_id = key.split(":", 1)
-            if kind == "person":
-                ids = self._people_service.cluster_asset_ids(entity_id, include_unavailable=True)
-            elif kind == "pet":
-                ids = self._pet_service.pet_asset_ids(entity_id, include_unavailable=True)
-            elif kind == "group":
-                ids = self._people_service.group_asset_ids(entity_id, include_unavailable=True)
-            else:
-                raise ValueError("Unsupported identity")
-            if self._asset_queries is None:
-                return IdentityAvailability(
-                    self._library_root, key, "unknown", recognition_revision=revision
-                )
+            # A partial fallback remains useful for display, but its absence of
+            # members cannot authorize removing a pin. Capture membership under
+            # the same lease as native writes and recovery.
+            ids = None
+            with self._people_service.recognition_availability_scope() as complete:
+                if complete:
+                    ids = self._identity_asset_ids(key)
+                elif complete is None:
+                    return IdentityAvailability(
+                        self._library_root, key, "unknown", recognition_revision=revision
+                    )
+            # Pin checks are feature-reader work too. Preserve model-free cold
+            # restore outside the read lease; desktop foreground preparation is
+            # still forbidden by the session's projection_work_allowed policy.
+            if ids is None:
+                self._people_service.prepare_projection_read()
+                self._pet_service.prepare_projection_read()
+                with self._people_service.recognition_availability_scope() as complete:
+                    if not complete:
+                        return IdentityAvailability(
+                            self._library_root, key, "unknown", recognition_revision=revision
+                        )
+                    ids = self._identity_asset_ids(key)
+            # Filesystem IO must not hold up GUI edits or session shutdown.
+            # Recheck source completeness and membership after that IO instead.
             presence = self._asset_queries.check_asset_presence(ids)
+            with self._people_service.recognition_availability_scope() as complete:
+                stable = complete is True and set(ids) == set(self._identity_asset_ids(key))
             state = (
                 "unknown"
-                if presence.unknown or revision != self.revision
+                if not stable or presence.unknown or revision != self.revision
                 else ("available" if presence.asset_ids else "empty")
             )
             return IdentityAvailability(
@@ -146,6 +160,22 @@ class RecognitionQueryService:
             return IdentityAvailability(
                 self._library_root, key, "unknown", recognition_revision=revision
             )
+
+    def _identity_asset_ids(self, key: str) -> list[str]:
+        kind, entity_id = key.split(":", 1)
+        if kind == "person":
+            ids = self._people_service.cluster_asset_ids(entity_id, include_unavailable=True)
+        elif kind == "pet":
+            ids = self._pet_service.pet_asset_ids(entity_id, include_unavailable=True)
+        elif kind == "group":
+            ids = self._people_service.group_asset_ids(
+                entity_id,
+                include_unavailable=True,
+                use_cache=False,
+            )
+        else:
+            raise ValueError("Unsupported identity")
+        return ids
 
     @property
     def library_root(self) -> Path:
@@ -265,11 +295,7 @@ class RecognitionQueryService:
             self._revision += 1
             self._dashboard_cache.clear()
             self._candidate_cache.clear()
-            normalized_ids = {
-                str(value)
-                for value in (changed_asset_ids or ())
-                if str(value)
-            }
+            normalized_ids = {str(value) for value in (changed_asset_ids or ()) if str(value)}
             if normalized_ids:
                 for asset_id in normalized_ids:
                     self._annotation_cache.pop(asset_id, None)
@@ -292,8 +318,12 @@ class RecognitionQueryService:
             previous = self._last_dashboard.get(include_hidden)
             if previous is None:
                 raise OSError("Library is unavailable")
-            return replace(previous, revision=revision), self._candidates(list(previous.people), list(previous.pets))
-        all_pets, pending_pets = self._pet_service.load_dashboard(include_hidden=True, include_empty=True)
+            return replace(previous, revision=revision), self._candidates(
+                list(previous.people), list(previous.pets)
+            )
+        all_pets, pending_pets = self._pet_service.load_dashboard(
+            include_hidden=True, include_empty=True
+        )
         pets = (
             list(all_pets)
             if include_hidden

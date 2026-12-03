@@ -649,6 +649,8 @@ class LibraryRuntimeController(
             repository = pet_service.repository()
             store = pet_service.asset_repository
             if repository is not None and store is not None:
+                if getattr(repository, "projection_ready", True) is False:
+                    return
                 required_value = repository.get_scan_metadata("pet_backfill_required")
                 previous_version = repository.get_scan_metadata("detector_pipeline_version")
                 migration_target = repository.get_scan_metadata("detector_migration_target")

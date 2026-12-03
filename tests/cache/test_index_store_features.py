@@ -600,6 +600,31 @@ def test_collection_page_keeps_duplicate_content_ids(store: IndexStore) -> None:
     ]
 
 
+@pytest.mark.parametrize("deleted_first", [False, True])
+def test_asset_id_lookup_prefers_active_copy_without_hiding_deleted_assets(
+    store: IndexStore, deleted_first: bool
+) -> None:
+    copies = [
+        {"id": "shared", "rel": "Album/active.jpg"},
+        {"id": "shared", "rel": f"{RECENTLY_DELETED_DIR_NAME}/copy.jpg", "is_deleted": 1},
+    ]
+    if deleted_first:
+        copies.reverse()
+    deleted_rel = f"{RECENTLY_DELETED_DIR_NAME}/only-deleted.jpg"
+    store.write_rows([*copies, {"id": "deleted", "rel": deleted_rel, "is_deleted": 1}])
+
+    rows = store.get_rows_by_ids(["shared", "deleted", "missing"])
+
+    assert set(rows) == {"shared", "deleted"}
+    assert rows["shared"]["rel"] == "Album/active.jpg"
+    assert rows["shared"]["is_deleted"] == 0
+    assert rows["deleted"]["rel"] == deleted_rel
+    assert rows["deleted"]["is_deleted"] == 1
+    assert store.get_rows_by_rels([copies[0]["rel"], copies[1]["rel"]]).keys() == {
+        copy["rel"] for copy in copies
+    }
+
+
 def test_find_row_by_path_uses_collection_lookup(store: IndexStore, tmp_path: Path) -> None:
     library_root = store.library_root
     base = datetime(2024, 1, 1)
@@ -621,6 +646,66 @@ def test_find_row_by_path_uses_collection_lookup(store: IndexStore, tmp_path: Pa
     assert store.find_row_by_path(query, library_root / "Album" / "photo-3.jpg") == 0
     assert store.find_row_by_path(query, library_root / "Album" / "photo-1.jpg") == 2
     assert store.find_row_by_path(query, tmp_path / "outside.jpg") is None
+
+
+def test_asset_availability_notifications_follow_commits_and_skip_thumbnail_updates(
+    store: IndexStore,
+) -> None:
+    observed = []
+    store.subscribe_asset_changes(
+        lambda: observed.append(tuple(store.get_rows_by_ids(["a"]).values()))
+    )
+    store.append_rows([{"id": "a", "rel": "Album/a.jpg"}])
+    assert len(observed) == 1
+    assert observed[0][0]["rel"] == "Album/a.jpg"
+    with pytest.raises(RuntimeError):
+        with store.transaction():
+            store.remove_rows(["Album/a.jpg"])
+            raise RuntimeError("rollback")
+    assert len(observed) == 1
+    with store.transaction() as conn:
+        conn.execute("UPDATE assets SET thumb_updated_at = 123 WHERE id = 'a'")
+    assert len(observed) == 1
+    with store.defer_asset_notifications():
+        store.remove_rows(["Album/a.jpg"])
+        assert len(observed) == 1
+        store.append_rows([{"id": "a", "rel": "Moved/a.jpg"}])
+        assert len(observed) == 1
+    assert len(observed) == 2
+    assert observed[-1][0]["rel"] == "Moved/a.jpg"
+
+
+def test_recognition_membership_queries_do_not_load_thumbnail_payloads(store, monkeypatch) -> None:
+    store.write_rows(
+        [
+            {"id": "active", "rel": "Album/a.jpg", "micro_thumbnail": b"thumbnail-payload"},
+            {"id": "deleted", "rel": f"{RECENTLY_DELETED_DIR_NAME}/b.jpg", "is_deleted": 1},
+        ]
+    )
+    monkeypatch.setattr(
+        store, "_db_row_to_dict", lambda _row: pytest.fail("full asset mapping is unnecessary")
+    )
+    ids = [*(f"missing-{index}" for index in range(1000)), "active", "deleted"]
+    assert store.get_active_asset_ids(ids) == {"active"}
+    paths = store.get_all_rows_by_ids(ids)
+    assert {row["id"] for row in paths} == {"active", "deleted"}
+    assert all("micro_thumbnail" not in row for row in paths)
+
+
+def test_asset_observers_survive_repository_reopen_and_remain_library_scoped(tmp_path) -> None:
+    first = IndexStore(tmp_path / "First")
+    second = IndexStore(tmp_path / "Second")
+    events = []
+    first.subscribe_asset_changes(lambda: events.append("first"))
+    second.append_rows([{"id": "b", "rel": "b.jpg"}])
+    assert events == []
+    reopened = IndexStore(tmp_path / "First")
+    reopened.append_rows([{"id": "a", "rel": "a.jpg"}])
+    assert events == ["first"]
+    first.mark_asset_availability_uncertain()
+    assert reopened.asset_availability_uncertain
+    reopened.confirm_asset_availability()
+    assert not first.asset_availability_uncertain
 
 
 def test_find_row_by_path_distinguishes_duplicate_content_ids(store: IndexStore) -> None:

@@ -351,91 +351,11 @@ class PinnedSidebarStateService:
             entries = self._dedupe_entries(rewritten)
             payload[library_key] = entries
 
-        pinned_items = [
-            PinnedSidebarItem(
-                kind=str(entry.get("kind") or "").strip(),
-                item_id=str(entry.get("item_id") or "").strip(),
-                label=str(entry.get("label") or "").strip(),
-                custom_label=bool(entry.get("custom_label", False)),
-            )
-            for entry in entries
-            if isinstance(entry, dict)
-            and str(entry.get("kind") or "").strip() in {"person", "pet", "group"}
-            and str(entry.get("item_id") or "").strip()
-            and str(entry.get("label") or "").strip()
-        ]
-        pinned_person_ids = {
-            item.item_id
-            for item in pinned_items
-            if item.kind == "person" and item.item_id in target_person_ids
-        }
-        pinned_group_ids = {
-            item.item_id
-            for item in pinned_items
-            if item.kind == "group" and item.item_id in target_group_ids
-        }
-        pinned_pet_ids = {
-            item.item_id
-            for item in pinned_items
-            if item.kind == "pet" and item.item_id in target_pet_ids
-        }
-        root = Path(library_key)
-        people_resolver = (
-            self._people_resolver_for_library(root) if pinned_person_ids or pinned_group_ids else None
-        )
-        pet_resolver = (
-            self._pet_resolver_getter(root) if pinned_pet_ids and self._pet_resolver_getter else None
-        )
-        stale_person_ids = [
-            person_id
-            for person_id in pinned_person_ids
-            if people_resolver is not None and not people_resolver.has_cluster(person_id)
-        ]
-        stale_group_ids = [
-            group_id
-            for group_id in pinned_group_ids
-            if people_resolver is not None and not people_resolver.has_group(group_id)
-        ]
-        stale_pet_ids = [
-            pet_id
-            for pet_id in pinned_pet_ids
-            if pet_resolver is not None and not pet_resolver.has_pet_identity(pet_id)
-        ]
-        if not stale_person_ids and not stale_pet_ids and not stale_group_ids:
-            if updated:
-                self._persist(payload)
-                return True
-            return False
-
-        filtered = [
-            entry
-            for entry in entries
-            if not (
-                isinstance(entry, dict)
-                and (
-                    (
-                        str(entry.get("kind") or "").strip() == "person"
-                        and str(entry.get("item_id") or "").strip() in stale_person_ids
-                    )
-                    or (
-                        str(entry.get("kind") or "").strip() == "pet"
-                        and str(entry.get("item_id") or "").strip() in stale_pet_ids
-                    )
-                    or (
-                        str(entry.get("kind") or "").strip() == "group"
-                        and str(entry.get("item_id") or "").strip() in stale_group_ids
-                    )
-                )
-            )
-        ]
-        if len(filtered) == len(entries):
-            if updated:
-                self._persist(payload)
-                return True
-            return False
-        payload[library_key] = filtered
-        self._persist(payload)
-        return True
+        # Empty media and missing runtime projections do not revoke user pins.
+        # Explicit merge/group redirects above still retain their existing semantics.
+        if updated:
+            self._persist(payload)
+        return updated
 
     def _people_resolver_for_library(self, library_root: Path) -> PinnedPeopleEntityResolverPort | None:
         if self._people_resolver_getter is None:

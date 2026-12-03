@@ -38,6 +38,16 @@ contract.
 
 - Use `MergeConfirmDialog` for People/Pets dashboard confirmation flows that should
   visually match the merge confirmation popup.
+- Empty pinned People, Pets and groups use the same confirmation family with
+  `Keep Pin` and `Remove Pin`. Keep is the default; Escape/window close also
+  keeps the pin. Keeping opens an empty gallery and repeats the question on the
+  next confirmed empty click. Confirmation is followed by a fresh asynchronous
+  availability check so a concurrent restore preserves the pin. Changing the
+  cancel label or default action must not change existing merge confirmations.
+  Both availability checks require complete recognition membership and no
+  unfinished recovery journal. Incomplete/busy projections yield `unknown`,
+  preserve the pin and must not open the removal confirmation. Presentation
+  fallback rows and cached empty groups cannot prove an identity empty.
 
 ### Dashboard drag and reorder
 

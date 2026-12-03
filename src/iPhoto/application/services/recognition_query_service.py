@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass
+import sqlite3
+from dataclasses import dataclass, replace
 from pathlib import Path
+from iPhoto.domain.recognition_availability import IdentityAvailability
+from iPhoto.application.ports.recognition_queries import RecognitionAssetQueryPort
 
 from iPhoto.people.repository import AssetFaceAnnotation, PeopleGroupSummary, PersonSummary
 from iPhoto.people.service import PeopleService
@@ -66,6 +69,7 @@ class RecognitionQueryService:
         *,
         people_service: PeopleService,
         pet_service: PetService,
+        asset_queries: RecognitionAssetQueryPort | None = None,
     ) -> None:
         self._library_root = Path(library_root)
         self._people_service = people_service
@@ -77,6 +81,101 @@ class RecognitionQueryService:
         self._lock = threading.RLock()
         self._cache_changed = threading.Condition(self._lock)
         self._dashboard_loads: set[tuple[bool, int]] = set()
+        self._asset_queries = asset_queries
+        self._asset_listeners = set()
+        self._last_dashboard = {}
+        if asset_queries is not None:
+            asset_queries.subscribe_asset_changes(self._on_assets_changed)
+
+    def close(self) -> None:
+        if self._asset_queries is not None:
+            self._asset_queries.unsubscribe_asset_changes(self._on_assets_changed)
+        self._asset_listeners.clear()
+
+    def repair_cover_thumbnail(self, path: Path) -> bool:
+        return self._asset_queries is not None and self._asset_queries.repair_recognition_thumbnail(
+            path
+        )
+
+    def subscribe_assets_changed(self, callback) -> None:
+        with self._lock:
+            self._asset_listeners.add(callback)
+
+    def unsubscribe_assets_changed(self, callback) -> None:
+        with self._lock:
+            self._asset_listeners.discard(callback)
+
+    def _on_assets_changed(self) -> None:
+        self.invalidate()
+        with self._lock:
+            callbacks = tuple(self._asset_listeners)
+        for callback in callbacks:
+            callback(self)
+
+    def validate_identity_availability(self, identity) -> IdentityAvailability:
+        key = str(getattr(identity, "key", identity))
+        revision = self.revision
+        try:
+            if self._asset_queries is None or self._asset_queries.check_asset_presence(()).unknown:
+                return IdentityAvailability(
+                    self._library_root, key, "unknown", recognition_revision=revision
+                )
+            # A partial fallback remains useful for display, but its absence of
+            # members cannot authorize removing a pin. Capture membership under
+            # the same lease as native writes and recovery.
+            ids = None
+            with self._people_service.recognition_availability_scope() as complete:
+                if complete:
+                    ids = self._identity_asset_ids(key)
+                elif complete is None:
+                    return IdentityAvailability(
+                        self._library_root, key, "unknown", recognition_revision=revision
+                    )
+            # Pin checks are feature-reader work too. Preserve model-free cold
+            # restore outside the read lease; desktop foreground preparation is
+            # still forbidden by the session's projection_work_allowed policy.
+            if ids is None:
+                self._people_service.prepare_projection_read()
+                self._pet_service.prepare_projection_read()
+                with self._people_service.recognition_availability_scope() as complete:
+                    if not complete:
+                        return IdentityAvailability(
+                            self._library_root, key, "unknown", recognition_revision=revision
+                        )
+                    ids = self._identity_asset_ids(key)
+            # Filesystem IO must not hold up GUI edits or session shutdown.
+            # Recheck source completeness and membership after that IO instead.
+            presence = self._asset_queries.check_asset_presence(ids)
+            with self._people_service.recognition_availability_scope() as complete:
+                stable = complete is True and set(ids) == set(self._identity_asset_ids(key))
+            state = (
+                "unknown"
+                if not stable or presence.unknown or revision != self.revision
+                else ("available" if presence.asset_ids else "empty")
+            )
+            return IdentityAvailability(
+                self._library_root, key, state, presence.asset_ids, presence.revision, revision
+            )
+        except (OSError, sqlite3.Error, ValueError, RuntimeError):
+            return IdentityAvailability(
+                self._library_root, key, "unknown", recognition_revision=revision
+            )
+
+    def _identity_asset_ids(self, key: str) -> list[str]:
+        kind, entity_id = key.split(":", 1)
+        if kind == "person":
+            ids = self._people_service.cluster_asset_ids(entity_id, include_unavailable=True)
+        elif kind == "pet":
+            ids = self._pet_service.pet_asset_ids(entity_id, include_unavailable=True)
+        elif kind == "group":
+            ids = self._people_service.group_asset_ids(
+                entity_id,
+                include_unavailable=True,
+                use_cache=False,
+            )
+        else:
+            raise ValueError("Unsupported identity")
+        return ids
 
     @property
     def library_root(self) -> Path:
@@ -117,6 +216,7 @@ class RecognitionQueryService:
                 if revision == self._revision:
                     self._dashboard_cache[key] = snapshot
                     self._candidate_cache[key] = candidates
+                    self._last_dashboard[include_hidden] = snapshot
                     self._cache_changed.notify_all()
                     return snapshot
                 self._cache_changed.notify_all()
@@ -195,11 +295,7 @@ class RecognitionQueryService:
             self._revision += 1
             self._dashboard_cache.clear()
             self._candidate_cache.clear()
-            normalized_ids = {
-                str(value)
-                for value in (changed_asset_ids or ())
-                if str(value)
-            }
+            normalized_ids = {str(value) for value in (changed_asset_ids or ()) if str(value)}
             if normalized_ids:
                 for asset_id in normalized_ids:
                     self._annotation_cache.pop(asset_id, None)
@@ -218,7 +314,16 @@ class RecognitionQueryService:
         tuple[RecognitionIdentityCandidate, ...],
     ]:
         # Pets are calculated once, then reused by mixed People/Pets groups.
-        all_pets, pending_pets = self._pet_service.load_dashboard(include_hidden=True)
+        if self._asset_queries is not None and self._asset_queries.check_asset_presence(()).unknown:
+            previous = self._last_dashboard.get(include_hidden)
+            if previous is None:
+                raise OSError("Library is unavailable")
+            return replace(previous, revision=revision), self._candidates(
+                list(previous.people), list(previous.pets)
+            )
+        all_pets, pending_pets = self._pet_service.load_dashboard(
+            include_hidden=True, include_empty=True
+        )
         pets = (
             list(all_pets)
             if include_hidden
@@ -227,14 +332,15 @@ class RecognitionQueryService:
         people, groups, pending_people = self._people_service.load_dashboard(
             include_hidden=include_hidden,
             pet_summaries=list(all_pets),
+            include_empty=True,
         )
         snapshot = RecognitionDashboardSnapshot(
             library_root=self._library_root,
             revision=revision,
             include_hidden=include_hidden,
-            people=tuple(people),
-            groups=tuple(groups),
-            pets=tuple(pets),
+            people=tuple(row for row in people if row.asset_count > 0),
+            groups=tuple(row for row in groups if row.asset_count > 0),
+            pets=tuple(row for row in pets if row.asset_count > 0),
             pending_people=int(pending_people),
             pending_pets=int(pending_pets),
             identity_order=self._people_service.get_identity_card_order(),

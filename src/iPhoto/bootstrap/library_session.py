@@ -64,6 +64,7 @@ class LibrarySession:
     edit: EditServicePort | None = None
     locations: LocationAssetServicePort | None = None
     bind_asset_runtime: bool = True
+    allow_foreground_recognition_restore: bool = False
     _shutdown: bool = field(default=False, init=False, repr=False)
 
     _LAZY_SERVICE_NAMES = frozenset(
@@ -150,11 +151,19 @@ class LibrarySession:
 
     def _create_lazy_service(self, name: str):
         if name == "recognition_mutations":
+            import threading
+
             from ..recognition.mutation_coordinator import (
                 RecognitionMutationCoordinator,
             )
 
-            return RecognitionMutationCoordinator(self.library_root)
+            return RecognitionMutationCoordinator(
+                self.library_root,
+                projection_work_allowed=lambda: (
+                    self.allow_foreground_recognition_restore
+                    or threading.current_thread() is not threading.main_thread()
+                ),
+            )
         if name == "people":
             from .library_people_service import create_people_service
 
@@ -178,6 +187,7 @@ class LibrarySession:
                 self.library_root,
                 people_service=self.people,
                 pet_service=self.pets,
+                asset_queries=self.asset_queries,
             )
         if name == "recognition_merges":
             from ..application.services.recognition_merge_service import (
@@ -229,6 +239,12 @@ class LibrarySession:
         people = object.__getattribute__(self, "people")
         pets = object.__getattribute__(self, "pets")
         mutations = object.__getattribute__(self, "recognition_mutations")
+        recognition_queries = object.__getattribute__(self, "recognition_queries")
+        for service in (people, pets):
+            if service is not None:
+                service.begin_shutdown()
+        if recognition_queries is not None:
+            recognition_queries.close()
         if people is not None:
             people.shutdown()
         if pets is not None:
@@ -296,6 +312,7 @@ def create_headless_library_session(root: Path) -> LibrarySession:
         library_root,
         asset_runtime=LibraryAssetRuntime(library_root),
         bind_asset_runtime=False,
+        allow_foreground_recognition_restore=True,
     )
 
 

@@ -14,6 +14,7 @@ def _person(person_id: str, name: str = "Alice") -> SimpleNamespace:
         name=name,
         thumbnail_path=None,
         face_count=3,
+        asset_count=3,
     )
 
 
@@ -23,6 +24,7 @@ def _pet(pet_id: str, *, hidden: bool = False, name: str = "Milo") -> SimpleName
         name=name,
         thumbnail_path=None,
         detection_count=4,
+        asset_count=4,
         is_hidden=hidden,
     )
 
@@ -34,7 +36,7 @@ def test_dashboard_cache_reuses_single_pet_summary_read() -> None:
     pet_service = Mock()
     pet_service.load_dashboard.return_value = ([visible_pet, hidden_pet], 2)
     people_service = Mock()
-    people_service.load_dashboard.return_value = ([_person("person-a")], [object()], 1)
+    people_service.load_dashboard.return_value = ([_person("person-a")], [SimpleNamespace(asset_count=1)], 1)
     people_service.get_identity_card_order.return_value = ("pet:pet-visible", "person:person-a")
     service = RecognitionQueryService(
         root,
@@ -48,10 +50,11 @@ def test_dashboard_cache_reuses_single_pet_summary_read() -> None:
     assert second is first
     assert first.pets == (visible_pet,)
     assert first.identity_order == ("pet:pet-visible", "person:person-a")
-    pet_service.load_dashboard.assert_called_once_with(include_hidden=True)
+    pet_service.load_dashboard.assert_called_once_with(include_hidden=True, include_empty=True)
     people_service.load_dashboard.assert_called_once_with(
         include_hidden=False,
         pet_summaries=[visible_pet, hidden_pet],
+        include_empty=True,
     )
 
 
@@ -117,7 +120,7 @@ def test_invalidation_does_not_wait_for_inflight_dashboard_read() -> None:
     invalidation_done = threading.Event()
     pet_calls = 0
 
-    def _load_pets(*, include_hidden: bool):
+    def _load_pets(*, include_hidden: bool, include_empty: bool):
         nonlocal pet_calls
         assert include_hidden is True
         pet_calls += 1

@@ -199,7 +199,7 @@ def test_pinned_child_album_path_remaps_when_parent_is_renamed(tmp_path: Path) -
     assert items[0].custom_label is False
 
 
-def test_prune_missing_people_entities_removes_only_stale_items(
+def test_prune_missing_people_entities_preserves_pins_without_redirects(
     tmp_path: Path,
     qapp: QApplication,
 ) -> None:
@@ -213,10 +213,15 @@ def test_prune_missing_people_entities_removes_only_stale_items(
         def has_group(self, group_id: str) -> bool:
             return group_id != "group-stale"
 
+    class _StubPetService:
+        def has_pet_identity(self, pet_id: str) -> bool:
+            return pet_id != "pet-stale"
+
     manager.load()
     service = PinnedItemsService(
         manager,
         people_service_getter=lambda library_root: _StubPeopleService(),
+        pet_service_getter=lambda library_root: _StubPetService(),
     )
     spy = QSignalSpy(service.changed)
 
@@ -224,23 +229,41 @@ def test_prune_missing_people_entities_removes_only_stale_items(
     library_root.mkdir()
     service.pin_person("person-stale", "Ghost", library_root=library_root)
     service.pin_person("person-ok", "Alice", library_root=library_root)
+    service.pin_pet("pet-stale", "Missing Pet", library_root=library_root)
+    service.pin_pet("pet-ok", "Miso", library_root=library_root)
     service.pin_group("group-stale", "Old Group", library_root=library_root)
     service.pin_group("group-ok", "New Group", library_root=library_root)
     qapp.processEvents()
+    original_items = service.items_for_library(library_root)
+    original_settings = settings_path.read_bytes()
 
-    assert service.prune_missing_people_entities(
+    # Snapshot absence cannot revoke a saved pin; removal follows the explicit
+    # empty-pin confirmation flow, while redirects are covered separately.
+    assert not service.prune_missing_people_entities(
         library_root,
         person_ids=("person-stale", "person-ok"),
+        pet_ids=("pet-stale", "pet-ok"),
         group_ids=("group-stale", "group-ok"),
     )
     qapp.processEvents()
 
     items = {(item.kind, item.item_id) for item in service.items_for_library(library_root)}
-    assert ("person", "person-stale") not in items
-    assert ("group", "group-stale") not in items
-    assert ("person", "person-ok") in items
-    assert ("group", "group-ok") in items
-    assert spy.count() == 5
+    assert items == {
+        ("person", "person-stale"),
+        ("person", "person-ok"),
+        ("pet", "pet-stale"),
+        ("pet", "pet-ok"),
+        ("group", "group-stale"),
+        ("group", "group-ok"),
+    }
+    assert service.items_for_library(library_root) == original_items
+    assert settings_path.read_bytes() == original_settings
+    assert spy.count() == 6
+
+    reloaded_settings = SettingsManager(path=settings_path)
+    reloaded_settings.load()
+    reloaded_service = PinnedItemsService(reloaded_settings)
+    assert reloaded_service.items_for_library(library_root) == original_items
 
 
 def test_prune_missing_people_entities_remaps_redirected_pins(

@@ -1,6 +1,6 @@
 # 启动链路人工实机验收包
 
-更新日期：2026-11-19
+更新日期：2026-12-03
 
 > 当前启动合同以 [`docs/architecture.md`](../architecture.md) 为准。Windows、
 > macOS、Linux 均必须在 top-level `show()` 前完成隐藏 Detail shell 和三个
@@ -52,6 +52,12 @@
   重新启动已取消的工作。记录实际 revision、artifact 和通过/失败结果。
 - 在图库或媒体错误回调已入队时关闭窗口。确认关窗时和关窗后均无错误弹窗，
   且已关闭的图库不会被刷新。
+- 在空固定入口校验、封面恢复或识别投影恢复进行时关闭窗口或切换图库（含同路径重开）。
+  确认旧结果不弹确认框、不解除固定、不刷新旧卡片；大图库的首次恢复资料回填及投影
+  重建只在后台读取任务中执行，不阻塞 GUI 绑定或绕过识别 quiet gate。
+- 关闭详情人名显示后重启，直接打开空固定人物、宠物或群组入口并选择保留，不访问
+  People 或 Info 面板。媒体返回后当前画廊应自动刷新；切库、同路径重开及关窗后不应
+  遗留旧会话的可用性监听或应用已排队的刷新。
 
 ## macOS Apple Silicon / Intel
 
@@ -129,6 +135,9 @@ Silicon 本轮由工程任务执行；Intel 保持 `pending_manual_validation`�
 | 真实照片识别 | 多宠照片、小目标 tile、People overlap、抱宠照片、墙面人像、大狗+远处小猫、重叠 cat/dog | 类别、bbox、去重和 overlap 层级符合契约；明显更大且占图低于阈值的 pet body 包含小人脸时保留，mural-shaped 冲突仍抑制；旧 source annotation 与 canonical identity 显示一致 | `pending_manual_validation` |
 | Windows Live Photo 静态图方向 | Windows packaged，优先复测 `IMG_3684.HEIC` 的脱敏副本，并覆盖 iPhone Orientation 5/6/7/8 的 HEIC+MOV/JPEG+MOV | 静态图与动态视频视觉方向一致；静态图无二次 EXIF 旋转；JPEG 等 WIC 未预转正格式仍正确应用 EXIF；首次展示、Live Motion 返回静帧和连续切换均通过 | `user_verified_original_sample_pass / formal_artifact_evidence_pending` |
 | 取消、切库与恢复 | 扫描中快速取消、连续切库、journal 各提交点进程 kill/restart | GUI 不阻塞；旧 worker 不写新库或发迟到事件；重启最终 `finalized`；无 redirect/detection/rejection/cover/group-cache split-brain | `pending_manual_validation` |
+| Durable Restore 写入准入 | 删除隔离副本的 runtime cache；恢复前立即触发识别提交、身份编辑和跨 People/Pets 操作 | 完整投影与其 journal 收尾前拒绝/延后写入；历史身份可读；不在 GUI 线程同步回放；后台完成后可编辑；Pin、cover、order 不变 | `pending_manual_validation` |
+| Durable Restore 状态证据 | 历史检测后 Retry/Failed；Pending 手动人脸；成功空结果；detector/generation 升级后移走并恢复媒体 | 仅有可信且匹配 detector target 的自动完成证据复用 Done；Retry、手动标注和退役记录不绕过 gate；模型缺失时仍可展示合法历史身份 | `pending_manual_validation` |
+| Durable Restore 中断 | 回放中关闭、同路径重开、切换图库；state 写完/native ack 或 journal finalize 前 kill/restart | 已提交 receipt 幂等恢复；未持久化批次仅重排受影响资产；旧会话不污染新库；无 UI 卡死或持久化身份丢失 | `pending_manual_validation` |
 | 50k packaged 报告 | 上述四类平台各自正式产物，已有 50k 再新增 2 个 | 记录耗时、峰值 RAM、WAL 增量、取消延迟、退出线程与后台恢复；满足 `pets-scale-contract` 阈值 | `pending_manual_validation` |
 
 每条结果必须记录以下字段，任一缺失都不能改为 pass：

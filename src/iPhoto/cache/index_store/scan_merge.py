@@ -1,6 +1,7 @@
 """Helpers for merging scan rows with persisted library state."""
 
 from __future__ import annotations
+from iPhoto.domain.recognition_availability import RecognitionRestoreStatus
 
 import json
 from collections.abc import Iterable, Mapping
@@ -42,14 +43,17 @@ def merge_scan_rows(
     existing_rows_by_rel: Mapping[str, dict[str, Any]],
     *,
     current_thumbnail_revisions: Mapping[str, str | None],
+    active_recognition_rows_by_id: Mapping[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Merge freshly scanned rows with persisted library-managed state."""
 
+    active_recognition_rows_by_id = active_recognition_rows_by_id or {}
     return [
         merge_scan_row(
             row,
             existing_rows_by_rel.get(str(row.get("rel") or "")),
             current_thumbnail_revision=current_thumbnail_revisions.get(str(row.get("rel") or "")),
+            active_recognition_row=active_recognition_rows_by_id.get(str(row.get("id"))),
         )
         for row in scanned_rows
     ]
@@ -60,11 +64,20 @@ def merge_scan_row(
     existing_row: dict[str, Any] | None,
     *,
     current_thumbnail_revision: str | None,
+    active_recognition_row: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Merge one scanned row with an existing persisted row."""
 
     merged = dict(scanned_row)
+    restored = merged.pop("_recognition_restore", None)
+    if (
+        not isinstance(restored, RecognitionRestoreStatus)
+        or restored.asset_id != str(merged.get("id"))
+    ):
+        restored = None
     identity_unchanged = existing_row is not None and _asset_identity_unchanged(existing_row, merged)
+    if identity_unchanged and not existing_row.get("is_deleted"):
+        active_recognition_row = existing_row
     # Pairing is computed from the indexed media. Cached scan rows can carry
     # old links, and a replacement must be visible even if pairing is skipped.
     if identity_unchanged and existing_row is not None:
@@ -118,6 +131,23 @@ def merge_scan_row(
     else:
         merged["pet_status"] = initial_pet_status(merged)
 
+    # A committed active copy supersedes a restore prepared before its scan or
+    # status update. Check that boundary inside the index merge transaction.
+    if restored is not None:
+        if restored.face and merged["face_status"] != FACE_STATUS_SKIPPED:
+            merged["face_status"] = (
+                normalize_face_status(active_recognition_row.get("face_status"))
+                or initial_face_status(merged)
+                if active_recognition_row is not None
+                else FACE_STATUS_DONE
+            )
+        if restored.pet and merged["pet_status"] != PET_STATUS_SKIPPED:
+            merged["pet_status"] = (
+                normalize_pet_status(active_recognition_row.get("pet_status"))
+                or initial_pet_status(merged)
+                if active_recognition_row is not None
+                else PET_STATUS_DONE
+            )
     return merged
 
 

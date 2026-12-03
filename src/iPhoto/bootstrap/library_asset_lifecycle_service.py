@@ -7,6 +7,7 @@ import os
 import sqlite3
 import uuid
 from collections.abc import Callable, Iterable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -59,6 +60,49 @@ class LibraryAssetLifecycleService:
         self._album_root_cache: dict[str, Path | None] = {}
 
     def apply_move(
+        self,
+        *,
+        moved: Iterable[tuple[Path, Path]],
+        source_root: Path,
+        destination_root: Path,
+        trash_root: Path | None = None,
+        is_restore: bool = False,
+    ) -> AssetLifecycleResult:
+        repository = self._repository(self.library_root) if self.library_root is not None else None
+        moved = list(moved)
+        rels = [
+            rel
+            for source, _target in moved
+            if (rel := self._relative_for_index(Path(source), base=Path(source_root))) is not None
+        ]
+        try:
+            affected_ids = (
+                {
+                    str(row["id"])
+                    for row in repository.get_rows_by_rels(rels).values()
+                    if row.get("id")
+                }
+                if repository is not None
+                else set()
+            )
+        except (IPhotoError, sqlite3.Error, OSError):
+            affected_ids = set()
+        defer = getattr(repository, "defer_asset_notifications", None)
+        with defer() if callable(defer) else nullcontext():
+            result = self._apply_move(
+                moved=moved,
+                source_root=source_root,
+                destination_root=destination_root,
+                trash_root=trash_root,
+                is_restore=is_restore,
+            )
+            if not (result.source_index_ok and result.destination_index_ok):
+                mark_unknown = getattr(repository, "mark_asset_availability_uncertain", None)
+                if callable(mark_unknown):
+                    mark_unknown(affected_ids)
+            return result
+
+    def _apply_move(
         self,
         *,
         moved: Iterable[tuple[Path, Path]],
@@ -410,6 +454,10 @@ class LibraryAssetLifecycleService:
         ]
 
         if new_rows:
+            if self.library_root is not None:
+                from .library_recognition_restore import restore_saved_statuses
+
+                new_rows = restore_saved_statuses(self.library_root, new_rows, repository)
             repository.append_rows(new_rows)
 
     def _normalise_destination_row(

@@ -39,6 +39,10 @@
             <source>No</source>
             <translation>否</translation>
         </message>
+        <message>
+            <source>Finish the current edit with Done, or press Escape to cancel it, before switching libraries.</source>
+            <translation>切换图库前，请点击“完成”保存当前编辑，或按 Escape 取消编辑。</translation>
+        </message>
     </context>
     <context>
         <name>MainHeader</name>
@@ -1469,6 +1473,10 @@
             <source>A pet identity cannot contain two detections from the same photo. Choose another identity for this detection.</source>
             <translation>同一宠物身份不能包含同一张照片中的两个标记。请为当前标记选择其他身份。</translation>
         </message>
+        <message>
+            <source>Unable to load this video.</source>
+            <translation>无法载入此视频。</translation>
+        </message>
     </context>
     <context>
         <name>PlayerBar</name>
@@ -1759,6 +1767,10 @@
         <message>
             <source>Please place the circle on the face before saving.</source>
             <translation>请先将圆圈放在人脸上再存储。</translation>
+        </message>
+        <message>
+            <source>%1 · previous generation</source>
+            <translation>%1 · 上一代</translation>
         </message>
     </context>
     <context>
@@ -2328,6 +2340,33 @@ Select a tile directory to switch back to the legacy backend.</source>
         <message>
             <source>Installed</source>
             <translation>已安装</translation>
+        </message>
+    </context>
+    <context>
+        <name>PinnedItems</name>
+        <message>
+            <source>This pinned item's photos could not be checked. Please try again.</source>
+            <translation>无法检查此固定项目的照片，请稍后重试。</translation>
+        </message>
+        <message>
+            <source>Unable to Check Photos</source>
+            <translation>无法检查照片</translation>
+        </message>
+        <message>
+            <source>Remove Empty Pin?</source>
+            <translation>解除空项目的固定？</translation>
+        </message>
+        <message>
+            <source>No photos are currently available for "{name}". Remove this pin from the sidebar?</source>
+            <translation>“{name}”目前没有可用照片。是否从侧边栏解除固定？</translation>
+        </message>
+        <message>
+            <source>Remove Pin</source>
+            <translation>解除固定</translation>
+        </message>
+        <message>
+            <source>Keep Pin</source>
+            <translation>保留固定</translation>
         </message>
     </context>
 </TS>

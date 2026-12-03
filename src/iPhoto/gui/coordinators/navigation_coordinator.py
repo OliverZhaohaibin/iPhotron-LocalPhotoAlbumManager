@@ -6,7 +6,7 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Optional
 
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QObject, QTimer, QThreadPool, Signal, Qt
 
 from iPhoto.application.contracts.runtime_entry_contract import RuntimeEntryContract
 from iPhoto.config import ALL_PHOTOS_TITLE
@@ -15,6 +15,11 @@ from iPhoto.gui.services.people_service_resolver import resolve_people_service
 from iPhoto.gui.coordinators.view_router import ViewRouter
 from iPhoto.gui.facade import AppFacade
 from iPhoto.gui.ui.widgets import dialogs
+from iPhoto.gui.i18n import tr
+from iPhoto.domain.models.query import AssetQuery
+from iPhoto.gui.ui.tasks.identity_availability_worker import (
+    IdentityAvailabilitySignals, IdentityAvailabilityWorker,
+)
 from iPhoto.gui.ui.widgets.album_sidebar import AlbumSidebar
 from iPhoto.gui.viewmodels.gallery_viewmodel import GalleryViewModel
 
@@ -26,6 +31,7 @@ class NavigationCoordinator(QObject):
     """Thin binder around gallery navigation and location flows."""
 
     bindLibraryRequested = Signal()
+    _identityAssetsChanged = Signal(object)
     _logger = logging.getLogger(__name__)
 
     def __init__(
@@ -51,6 +57,19 @@ class NavigationCoordinator(QObject):
         self._tree_refresh_suppression_reason: Optional[Literal["edit", "operation"]] = None
         self._pending_navigation: tuple[str, tuple[Any, ...]] | None = None
         self._navigation_flush_scheduled = False
+        self._pin_check_serial = 0
+        self._identity_refresh_serial = 0
+        self._pin_check_pool = QThreadPool(self)
+        self._pin_check_pool.setMaxThreadCount(1)
+        self._identity_refresh_pool = QThreadPool(self)
+        self._identity_refresh_pool.setMaxThreadCount(1)
+        self._pin_check_signals = IdentityAvailabilitySignals(self)
+        self._pin_check_signals.finished.connect(self._handle_pin_availability)
+        self._identity_queries = None
+        self._is_shutting_down = False
+        self._identityAssetsChanged.connect(
+            self._handle_identity_assets_changed, Qt.ConnectionType.QueuedConnection
+        )
 
         self._connect_signals()
 
@@ -103,6 +122,12 @@ class NavigationCoordinator(QObject):
 
         if library_root is None:
             self.bindLibraryRequested.emit()
+            return
+
+        queries = self._recognition_queries(library_root)
+        if queries is not None:
+            self.bind_identity_queries(queries)
+            self._check_pinned_identity(pinned_item, queries, "open")
             return
 
         if pinned_item.kind == "pet":
@@ -206,6 +231,149 @@ class NavigationCoordinator(QObject):
                 entity_id=pinned_item.item_id,
             )
 
+    def bind_identity_queries(self, queries) -> None:
+        if self._identity_queries is queries:
+            return
+        self.cancel_pending_identity_navigation()
+        unsubscribe = getattr(self._identity_queries, "unsubscribe_assets_changed", None)
+        if callable(unsubscribe):
+            unsubscribe(self._identityAssetsChanged.emit)
+        self._identity_queries = None if self._is_shutting_down else queries
+        subscribe = getattr(self._identity_queries, "subscribe_assets_changed", None)
+        if callable(subscribe):
+            subscribe(self._identityAssetsChanged.emit)
+
+    def shutdown(self) -> None:
+        self._is_shutting_down = True
+        self.cancel_pending_identity_navigation()
+        self.bind_identity_queries(None)
+
+    def _handle_identity_assets_changed(self, queries) -> None:
+        if self._is_shutting_down or queries is not self._identity_queries:
+            return
+        if queries is self._recognition_queries(self._context.library.root()):
+            self.refresh_active_identity(queries)
+
+    def _recognition_queries(self, root):
+        session = getattr(self._context, "library_session", None)
+        if session is None or getattr(session, "library_root", None) != root:
+            return None
+        try:
+            queries = getattr(session, "recognition_queries", None)
+        except RuntimeError:
+            return None
+        return (
+            queries if callable(getattr(queries, "validate_identity_availability", None)) else None
+        )
+
+    def _check_pinned_identity(self, item, queries, phase):
+        if self._is_shutting_down:
+            return
+        if phase == "refresh":
+            self._identity_refresh_serial += 1
+            serial = self._identity_refresh_serial
+            pool = self._identity_refresh_pool
+        else:
+            self._pin_check_serial += 1
+            serial = self._pin_check_serial
+            pool = self._pin_check_pool
+        pool.clear()
+        pool.start(
+            IdentityAvailabilityWorker(
+                serial,
+                (item, queries, phase),
+                self._pin_check_signals,
+            )
+        )
+
+    def refresh_active_identity(self, queries) -> None:
+        getter = getattr(self._gallery_vm, "active_identity_selection", None)
+        selection = getter() if callable(getter) else None
+        if not isinstance(selection, tuple) or len(selection) != 2:
+            return
+        kind, entity_id = selection
+        self._check_pinned_identity(PinnedSidebarItem(kind, entity_id, ""), queries, "refresh")
+
+    def _handle_pin_availability(self, serial, context, result) -> None:
+        if self._is_shutting_down:
+            return
+        item, queries, phase = context
+        expected = self._identity_refresh_serial if phase == "refresh" else self._pin_check_serial
+        root = self._context.library.root()
+        if serial != expected or queries is not self._recognition_queries(root):
+            return
+        if result is None:
+            if phase != "refresh":
+                dialogs.show_warning(
+                    self._sidebar,
+                    tr(
+                        "PinnedItems",
+                        "This pinned item's photos could not be checked. Please try again.",
+                    ),
+                )
+            return
+        if result.library_root != root:
+            return
+        if result.recognition_revision != queries.revision:
+            self._check_pinned_identity(item, queries, phase)
+            return
+        if phase == "refresh":
+            if self._gallery_vm.active_identity_selection() != (item.kind, item.item_id):
+                return
+            if result.state != "unknown":
+                self._gallery_vm.refresh_identity_selection(
+                    AssetQuery(asset_ids=list(result.asset_ids))
+                )
+            return
+        if (
+            self._pinned_items_service is not None
+            and self._pinned_items_service.is_pinned(
+                kind=item.kind,
+                item_id=item.item_id,
+                library_root=root,
+            )
+            is False
+        ):
+            return
+        if result.state == "unknown":
+            dialogs.show_warning(
+                self._sidebar,
+                tr(
+                    "PinnedItems",
+                    "This pinned item's photos could not be checked. Please try again.",
+                ),
+                title=tr("PinnedItems", "Unable to Check Photos"),
+            )
+            return
+        if result.state == "available" or phase == "keep":
+            self._gallery_vm.open_pinned_people_query(
+                AssetQuery(asset_ids=list(result.asset_ids)),
+                kind=item.kind,
+                entity_id=item.item_id,
+            )
+            return
+        if phase == "unpin":
+            if self._pinned_items_service is not None:
+                self._pinned_items_service.unpin(
+                    kind=item.kind, item_id=item.item_id, library_root=root
+                )
+            return
+        from iPhoto.gui.ui.widgets.people_dashboard_dialogs import MergeConfirmDialog
+
+        remove = MergeConfirmDialog.confirm_action(
+            item_count=1,
+            parent=self._sidebar,
+            title_text=tr("PinnedItems", "Remove Empty Pin?"),
+            body_text=tr(
+                "PinnedItems",
+                'No photos are currently available for "{name}". Remove this pin from the sidebar?',
+            ).format(name=item.label),
+            confirm_text=tr("PinnedItems", "Remove Pin"),
+            cancel_text=tr("PinnedItems", "Keep Pin"),
+            default_to_cancel=True,
+        )
+        self._check_pinned_identity(item, queries, "unpin" if remove else "keep")
+
     def _handle_missing_pinned_item(
         self,
         pinned_item: PinnedSidebarItem,
@@ -213,6 +381,13 @@ class NavigationCoordinator(QObject):
         library_root: Path | None,
         message: str,
     ) -> None:
+        if pinned_item.kind != "album":
+            dialogs.show_warning(
+                self._sidebar,
+                tr("PinnedItems", "This pinned item's photos could not be checked. Please try again."),
+                title=tr("PinnedItems", "Unable to Check Photos"),
+            )
+            return
         dialogs.show_warning(self._sidebar, message)
         if self._pinned_items_service is None:
             return
@@ -229,11 +404,18 @@ class NavigationCoordinator(QObject):
         )
 
     def _schedule_navigation(self, kind: str, *args: Any) -> None:
+        self.cancel_pending_identity_navigation()
         self._pending_navigation = (kind, args)
         if self._navigation_flush_scheduled:
             return
         self._navigation_flush_scheduled = True
         QTimer.singleShot(0, self._flush_scheduled_navigation)
+
+    def cancel_pending_identity_navigation(self) -> None:
+        self._pin_check_serial += 1
+        self._identity_refresh_serial += 1
+        self._pin_check_pool.clear()
+        self._identity_refresh_pool.clear()
 
     def _flush_scheduled_navigation(self) -> None:
         pending = self._pending_navigation

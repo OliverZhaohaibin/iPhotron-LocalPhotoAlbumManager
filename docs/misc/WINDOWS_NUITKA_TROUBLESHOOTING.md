@@ -125,7 +125,7 @@ process-scoped Maps installation. [Maps extension workflow](MAP_EXTENSION_INSTAL
 After validating the standalone app, use
 `scripts/build_windows_installer.ps1`; see the
 [installer procedure](BUILD_EXE.md#step-4-build-the-windows-installer-inno-setup).
-The historical `v7.00.iss` filename does not select the release version.
+It compiles `scripts/windows_installer.iss` with the release version from `pyproject.toml`.
 
 English, Simplified Chinese, and German are enabled by default. All required
 project language and license files are checked in under `scripts/Languages`;
@@ -150,3 +150,11 @@ The entries below describe possible build errors, not outstanding missing files.
 
 Use `/LOG=setup.log` for installation diagnostics. Packaging compiler tests
 build fixture installers only; they never install or run the packaged app.
+
+Optional Maps and People & Pets downloads are installed as read-only package
+fallbacks for all users. They do not use the elevated Setup account's user
+directory. A failed component verification changes the final page, disables
+automatic launch and returns exit code 1; inspect the setup log or retry via
+Settings. Do not copy model directories between Windows user profiles. The
+base standalone build must still contain the Python/native recognition
+runtime; downloading models does not supply missing runtime dependencies.

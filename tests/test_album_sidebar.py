@@ -13,7 +13,7 @@ from PySide6.QtCore import QSize
 from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionViewItem
 
-from iPhoto.gui.i18n import TranslationManager, font_policy
+from iPhoto.gui.i18n import TranslationManager, font_policy, formatters
 from iPhoto.gui.coordinators.navigation_coordinator import NavigationCoordinator
 from iPhoto.gui.coordinators.desktop_coordinator_runtime import DesktopCoordinatorRuntime
 from iPhoto.gui.services.pinned_items_service import PinnedItemsService
@@ -50,6 +50,17 @@ def _settings(tmp_path: Path) -> SettingsManager:
     settings = SettingsManager(path=tmp_path / "settings.json")
     settings.load()
     return settings
+
+
+@pytest.fixture()
+def sidebar_translations(tmp_path: Path, qapp: QApplication):
+    original_locale = formatters.current_locale().name()
+    translations = TranslationManager(_settings(tmp_path))
+    try:
+        yield translations
+    finally:
+        translations._remove_installed_translator(qapp)
+        formatters.set_current_locale(original_locale)
 
 
 def test_programmatic_selection_suppresses_signals(tmp_path: Path, qapp: QApplication) -> None:
@@ -93,6 +104,7 @@ def test_programmatic_selection_suppresses_signals(tmp_path: Path, qapp: QApplic
 def test_sidebar_retranslate_updates_title_and_menu_labels(
     tmp_path: Path,
     qapp: QApplication,
+    sidebar_translations: TranslationManager,
 ) -> None:
     root = tmp_path / "Library"
     album_dir = root / "Trip"
@@ -102,7 +114,7 @@ def test_sidebar_retranslate_updates_title_and_menu_labels(
     manager.bind_path(root)
     qapp.processEvents()
 
-    translations = TranslationManager(_settings(tmp_path))
+    translations = sidebar_translations
     sidebar = AlbumSidebar(manager)
     sidebar.select_static_node("People")
     assert sidebar._tree.currentIndex().data() == "People&pets"
@@ -133,13 +145,12 @@ def test_sidebar_retranslate_updates_title_and_menu_labels(
         "在文件管理器中显示",
     ]
 
-    translations._remove_installed_translator(qapp)
-
 
 def test_sidebar_existing_widgets_sync_windows_chinese_font(
     tmp_path: Path,
     qapp: QApplication,
     monkeypatch: pytest.MonkeyPatch,
+    sidebar_translations: TranslationManager,
 ) -> None:
     root = tmp_path / "Library"
     root.mkdir()
@@ -154,7 +165,7 @@ def test_sidebar_existing_widgets_sync_windows_chinese_font(
     monkeypatch.setattr(font_policy.sys, "platform", "win32")
     monkeypatch.setattr(font_policy, "_available_font_families", lambda: ["微软雅黑"])
     sidebar = AlbumSidebar(manager)
-    translations = TranslationManager(_settings(tmp_path))
+    translations = sidebar_translations
 
     try:
         translations.apply_language("zh-CN")
@@ -168,8 +179,6 @@ def test_sidebar_existing_widgets_sync_windows_chinese_font(
         assert delegate._font_for_node(QFont("Segoe UI", 12), NodeType.HEADER).family() == "微软雅黑"
     finally:
         sidebar.close()
-        translations.apply_language("de")
-        translations._remove_installed_translator(qapp)
         qapp.setFont(original_font)
         font_policy._STATE.app_id = None
         font_policy._STATE.original_font = None

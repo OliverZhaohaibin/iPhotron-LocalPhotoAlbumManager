@@ -52,6 +52,8 @@ class MergeConfirmDialog(QDialog):
         title_text: str | None = None,
         body_text: str | None = None,
         confirm_text: str | None = None,
+        cancel_text: str | None = None,
+        default_to_cancel: bool = False,
     ) -> None:
         super().__init__(parent.window() if parent is not None else None)
         self._people_count = max(2, int(people_count))
@@ -150,7 +152,7 @@ class MergeConfirmDialog(QDialog):
             """
         )
 
-        cancel_button = QPushButton(tr("PeopleDashboard", "Cancel"))
+        cancel_button = QPushButton(cancel_text or tr("PeopleDashboard", "Cancel"))
         cancel_button.setCursor(Qt.CursorShape.PointingHandCursor)
         cancel_button.setFixedHeight(40)
         cancel_background = (
@@ -189,6 +191,10 @@ class MergeConfirmDialog(QDialog):
 
         merge_button.clicked.connect(self.accept)
         cancel_button.clicked.connect(self.reject)
+        if default_to_cancel:
+            merge_button.setAutoDefault(False)
+            cancel_button.setDefault(True)
+            cancel_button.setFocus()
 
         panel_layout.addWidget(title_label)
         panel_layout.addWidget(body_label)
@@ -244,6 +250,8 @@ class MergeConfirmDialog(QDialog):
         title_text: str,
         body_text: str,
         confirm_text: str,
+        cancel_text: str | None = None,
+        default_to_cancel: bool = False,
     ) -> bool:
         dialog = cls(
             item_count,
@@ -251,6 +259,8 @@ class MergeConfirmDialog(QDialog):
             title_text=title_text,
             body_text=body_text,
             confirm_text=confirm_text,
+            cancel_text=cancel_text,
+            default_to_cancel=default_to_cancel,
         )
         return dialog.exec() == QDialog.DialogCode.Accepted
 

@@ -484,8 +484,8 @@ powershell -ExecutionPolicy Bypass -File scripts\build_windows_installer.ps1
 The wrapper reads `[project].version` from `pyproject.toml`, takes the complete
 `build\entrypoint.dist` directory, and writes
 `dist\installer\iPhotron-<version>-windows-x64-setup.exe`. The installer script
-keeps the historical filename `scripts/v7.00.iss`; that filename no longer sets
-the release version. Use a fresh Nuitka output directory for each release and
+is `scripts/windows_installer.iss`; the release version comes from
+`pyproject.toml`. Use a fresh Nuitka output directory for each release and
 compile only a build verified against the current checkout and project version.
 The wrapper packages existing output; it does not run Nuitka or prove that the
 output is current. Retain the Nuitka manifest and recognition reports alongside
@@ -532,7 +532,7 @@ For direct IDE/ISCC builds, define `MyAppVersion` explicitly and optionally
 
 ```powershell
 & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" `
-  /DMyAppVersion=6.6.8 scripts\v7.00.iss
+  /DMyAppVersion=6.6.8 scripts\windows_installer.iss
 ```
 
 The installer requires Windows 10+ on x64-compatible systems and administrator
@@ -551,14 +551,37 @@ available on the target user's `PATH` before using workflows that need them
 (or configure `IPHOTO_EXIFTOOL_PATH` for ExifTool). Setup does not modify system
 or user `PATH`, and it does not require the old `tools\*.zip` archives.
 
-Maps and People & Pets provisioning uses Settings and the existing verified
-extension installers, including browser download and offline import. For a
-fully offline distribution, build with the staged Maps assets and verified
-recognition models using the Nuitka flags described above. Setup preserves
-those bundled assets. Upgrade/uninstall only manages installed application
-files; it does not remove photo libraries, settings, or managed extensions in
-`%LOCALAPPDATA%\iPhoto`. The old installer-specific download pages, archive
-extraction, and global PATH changes have been retired.
+Setup offers optional Maps (~514 MB) and People & Pets v2 models (~96 MB)
+downloads on the tasks page, with the map comparison preview. Both options are
+unchecked by default and have English, Simplified Chinese and German text.
+They can also be selected for unattended deployment with
+`/TASKS="downloadmapextension,downloadrecognition"`.
+
+Inno's native download/extraction workflow verifies the pinned archive SHA-256
+and installs package-owned read-only fallbacks: models under
+`{app}\extension\models`, and the map ZIP's `extension/` directory under
+`{app}\maps\tiles`. They are readable by all Windows users, including when a
+standard user supplied a different administrator's credentials to Setup.
+Setup never writes recognition models into the administrator's LocalAppData.
+It does not replace, delete or lock any user's managed extension directory.
+The app's existing model/map lookup and recognition activation gate apply.
+Changing a payload identity requires updating the installer constants and
+passing the contract checks in `tests/test_windows_installer.py`.
+
+Download/extraction errors use Inno's retry/cancel UI. After installation,
+Setup verifies all five recognition files against their release hashes and
+checks the map runtime's required paths. If a selected component is incomplete,
+the completion page reports that failure, automatic launch is disabled, and
+Setup returns exit code 1. Check `/LOG=setup.log`; a completed base application
+install is not reported as a successful optional component install.
+
+Settings retains the existing user-scoped verified extension installation,
+browser download and offline import workflows. For a fully offline
+distribution, build with staged Maps assets and verified recognition models
+using the Nuitka flags described above. Setup preserves those bundled assets.
+Uninstall removes tracked application/bundled files; it does not remove photo
+libraries, settings or managed extensions in `%LOCALAPPDATA%\iPhoto`. Global
+PATH changes and installer-owned per-user archive promotion remain retired.
 
 Before release, use an isolated Windows account/library to check:
 
@@ -573,6 +596,15 @@ Before release, use an isolated Windows account/library to check:
    [Maps matrix](../requirements/MAP_EXTENSION_INSTALL_VALIDATION.md) and
    [recognition matrix](../requirements/PEOPLE_PETS_EXTENSION_INSTALL_VALIDATION.md).
 5. Uninstall: application files/shortcuts disappear and user data survives.
+6. Select each optional download and both together. Verify hash/download errors
+   can be retried/cancelled and incomplete components disable automatic launch
+   and produce exit code 1. Repeat with an installation path containing spaces,
+   Chinese text and an apostrophe; extraction must not invoke a shell.
+7. Install from a standard account with another account's administrator
+   credentials, then launch as the original account and a second standard
+   account. Both must discover the bundled models/maps without downloading
+   again or writing into another account's profile. An existing managed model
+   installation or `.backup/models` must neither block Setup nor be modified.
 
 Compiler checks and fixture installers do not establish installed GUI acceptance.
 

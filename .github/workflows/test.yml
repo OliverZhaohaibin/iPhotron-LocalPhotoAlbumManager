@@ -52,7 +52,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 libpulse0
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 libpulse0 libva-drm2 libva-x11-2 libvdpau1
       - name: Install PyTorch-free production CPU runtime
         run: python -m pip install -c packaging/recognition-cpu-constraints.txt -e ".[test,recognition]" nuitka
       - name: Check installed production dependency closure
@@ -61,6 +61,10 @@ jobs:
         with:
           name: verified-dinov2-onnx
           path: model-contract
+      - name: Verify Qt multimedia runtime
+        if: runner.os == 'Linux'
+        run: python -c "from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink"
+
       - name: Run actual CPU inference and packaging contracts
         env:
           QT_QPA_PLATFORM: offscreen
@@ -101,9 +105,13 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 libpulse0
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 libpulse0 libva-drm2 libva-x11-2 libvdpau1
       - name: Install Python dependencies with I/O recovery
         run: python tools/install_ci_dependencies.py -e ".[test]"
+      - name: Verify Qt multimedia runtime
+        if: runner.os == 'Linux'
+        run: python -c "from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink"
+
       - name: Test offline installation and download recovery
         env:
           QT_QPA_PLATFORM: offscreen
@@ -135,7 +143,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libegl1 libgl1 libxkbcommon0 libpulse0
+            libegl1 libgl1 libxkbcommon0 libpulse0 libva-drm2 libva-x11-2 libvdpau1
 
       - name: Install Maps scale-contract dependencies
         run: |
@@ -165,7 +173,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libegl1 libgl1 libxkbcommon0 libpulse0
+            libegl1 libgl1 libxkbcommon0 libpulse0 libva-drm2 libva-x11-2 libvdpau1
 
       - name: Install Pets scale-contract dependencies
         run: |
@@ -201,7 +209,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libegl1 libgl1 libxkbcommon0 libpulse0
+            libegl1 libgl1 libxkbcommon0 libpulse0 libva-drm2 libva-x11-2 libvdpau1
 
       - name: Install production-shape dependencies
         run: |
@@ -231,7 +239,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libegl1 libgl1 libxkbcommon0 libpulse0
+            libegl1 libgl1 libxkbcommon0 libpulse0 libva-drm2 libva-x11-2 libvdpau1
 
       - uses: actions/cache@v4
         with:
@@ -267,12 +275,16 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libegl1 libgl1 libxkbcommon0 libpulse0
+            libegl1 libgl1 libxkbcommon0 libpulse0 libva-drm2 libva-x11-2 libvdpau1
 
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[test]"
+
+      - name: Verify Qt multimedia runtime
+        if: runner.os == 'Linux'
+        run: python -c "from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink"
 
       - name: Run tests
         env:
@@ -306,12 +318,26 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 libpulse0
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 libpulse0 libva-drm2 libva-x11-2 libvdpau1
 
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[test]"
+
+      - name: Verify Qt multimedia runtime
+        if: runner.os == 'Linux'
+        run: python -c "from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink"
+
+      - name: Install Inno Setup for Windows installer compiler tests
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco upgrade innosetup --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed.' }
+          $compiler = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup*\ISCC.exe", "$env:ProgramFiles\Inno Setup*\ISCC.exe" -ErrorAction SilentlyContinue | Sort-Object { $_.VersionInfo.FileMajorPart }, { $_.VersionInfo.FileMinorPart }, { $_.VersionInfo.FileBuildPart } -Descending | Select-Object -First 1
+          if (-not $compiler) { throw 'ISCC.exe was not installed.' }
+          $compiler.DirectoryName >> $env:GITHUB_PATH
 
       - name: Run cross-platform startup contracts
         env:
@@ -329,6 +355,7 @@ jobs:
           tests/test_library_bind_double_scan.py
           tests/test_startup_benchmark.py
           tests/test_windows_packaging.py
+          tests/test_windows_installer.py
 
   detail-gpu-first-contracts:
     strategy:
@@ -351,12 +378,16 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 libpulse0
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 libpulse0 libva-drm2 libva-x11-2 libvdpau1
 
       - name: Install development dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
+
+      - name: Verify Qt multimedia runtime
+        if: runner.os == 'Linux'
+        run: python -c "from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink"
 
       - name: Run Detail GPU-first contracts
         env:
@@ -417,7 +448,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 libpulse0
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 libpulse0 libva-drm2 libva-x11-2 libvdpau1
 
       - name: Install benchmark dependencies
         run: |

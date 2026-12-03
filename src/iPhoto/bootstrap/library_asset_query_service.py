@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import logging
+import os
+import stat
 import threading
 import unicodedata
 from collections.abc import Callable, Iterable, Iterator
@@ -31,6 +33,7 @@ from ..domain.models.query import (
     WindowResult,
 )
 from ..domain.models.scan import ScanBatchCommitted
+from ..domain.recognition_availability import AssetPresence
 from ..infrastructure.services.thumbnail_artifact import thumbnail_artifact_lock, thumbnail_revision
 from ..io.scanner_adapter import ensure_scan_thumbnail, has_usable_published_thumbnail
 from ..path_normalizer import compute_album_path
@@ -101,6 +104,107 @@ class LibraryAssetQueryService:
         self.thumbnail_backfill_completed = _CallbackSignal()
         self.thumbnail_backfill_failed = _CallbackSignal()
         self.thumbnail_backfill_progress = _CallbackSignal()
+        self._asset_change_repositories = {}
+
+    def subscribe_asset_changes(self, callback) -> None:
+        repository = self._repository()
+        repository.subscribe_asset_changes(callback)
+        self._asset_change_repositories[callback] = repository
+
+    def unsubscribe_asset_changes(self, callback) -> None:
+        repository = self._asset_change_repositories.pop(callback, None)
+        if repository is not None:
+            repository.unsubscribe_asset_changes(callback)
+
+    def check_asset_presence(self, asset_ids: Iterable[str]) -> AssetPresence:
+        before = 0
+        try:
+            if not self.library_root.is_dir():
+                return AssetPresence(unknown=True, revision=before)
+            # Opening the directory distinguishes an inaccessible mount from an empty identity.
+            with os.scandir(self.library_root):
+                pass
+            repository = self._repository()
+            if getattr(repository, "asset_availability_uncertain", False) is True:
+                return AssetPresence(unknown=True)
+            ids = tuple(asset_ids)
+            if not ids:
+                return AssetPresence()
+            before = repository.collection_revision()
+            unknown = bool(repository.get_uncertain_asset_ids(ids))
+            indexed = repository.get_all_rows_by_ids(ids)
+            absent = set(ids) - {
+                str(row["id"])
+                for row in indexed
+                if not row.get("is_deleted") and not row.get("live_role")
+            }
+            if absent:
+                from .library_recognition_restore import saved_asset_paths
+
+                for asset_id, saved in saved_asset_paths(self.library_root, absent):
+                    try:
+                        if (
+                            saved.relative_to(self.library_root).parts[0]
+                            == RECENTLY_DELETED_DIR_NAME
+                        ):
+                            continue
+                        if stat.S_ISREG(saved.stat().st_mode):
+                            if asset_id.startswith("as_"):
+                                from ..utils.hashutils import compute_file_id
+
+                                if asset_id != f"as_{compute_file_id(saved)}":
+                                    continue
+                            unknown = True
+                    except ValueError:
+                        continue
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        unknown = True
+            rows = [
+                row for row in indexed if not row.get("is_deleted") and not row.get("live_role")
+            ]
+            indexed_ids = tuple(sorted({str(row["id"]) for row in rows}))
+            for row in rows:
+                if row.get("is_deleted") or row.get("live_role"):
+                    continue
+                rel = row.get("rel")
+                if not rel:
+                    continue
+                path = self.library_root / str(rel)
+                try:
+                    info = path.stat()
+                    if not stat.S_ISREG(info.st_mode):
+                        continue
+                    asset_id = str(row["id"])
+                    if asset_id.startswith("as_") and (
+                        not row.get("source_mtime_ns")
+                        or info.st_mtime_ns != int(row["source_mtime_ns"])
+                    ):
+                        from ..utils.hashutils import compute_file_id
+
+                        if asset_id != f"as_{compute_file_id(path)}":
+                            continue
+                    # One verified source proves non-emptiness. Keep the complete
+                    # indexed selection; checking every source is only necessary
+                    # when asking the user to remove an empty pin.
+                    after = repository.collection_revision()
+                    return AssetPresence(indexed_ids, before != after, after)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    unknown = True
+            after = repository.collection_revision()
+            return AssetPresence((), unknown or before != after, after)
+        except OSError:
+            return AssetPresence(unknown=True, revision=before)
+
+    def repair_recognition_thumbnail(self, path: Path) -> bool:
+        if self._thumbnail_backfill_shutdown:
+            return False
+        from .library_recognition_restore import repair_saved_crop
+
+        return repair_saved_crop(self.library_root, path, self._repository())
 
     def count_assets(
         self,
@@ -480,6 +584,10 @@ class LibraryAssetQueryService:
 
     def shutdown(self) -> None:
         """Stop background thumbnail backfill work during session teardown."""
+
+        for callback, repository in tuple(self._asset_change_repositories.items()):
+            repository.unsubscribe_asset_changes(callback)
+        self._asset_change_repositories.clear()
 
         with self._thumbnail_backfill_lock:
             self._thumbnail_backfill_shutdown = True

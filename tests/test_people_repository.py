@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -296,6 +297,70 @@ def test_person_cover_persists_and_custom_cover_survives_rescan(tmp_path: Path) 
         repository.get_person_summaries()[0].thumbnail_path
         == (tmp_path / "thumbnails/custom.jpg").resolve()
     )
+
+
+@pytest.mark.parametrize("source", ["auto", "manual"])
+def test_person_cover_candidates_preserve_order_across_sqlite_chunks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    repository = FaceRepository(tmp_path / "face_index.db", tmp_path / "face_state.db")
+    face_ids = [f"face-{index:04d}" for index in range(905)]
+    if source == "auto":
+        repository.replace_all(
+            [
+                _face_record(
+                    face_id=face_id,
+                    asset_id=face_id,
+                    asset_rel=f"album/{face_id}.jpg",
+                    person_id="person-a",
+                    thumbnail_path=f"thumbnails/{face_id}.jpg",
+                )
+                for face_id in face_ids
+            ],
+            [
+                _person_record(
+                    person_id="person-a", key_face_id=face_ids[-1], face_count=len(face_ids)
+                )
+            ],
+        )
+        expected_order = [face_ids[-1], *face_ids[:-1]]
+    else:
+        repository.replace_all([], [])
+        manual_face = _manual_face_record(
+            face_id="unused", asset_id="unused", asset_rel="unused.jpg", person_id="person-a"
+        )
+        for face_id in reversed(face_ids):
+            repository.state_repository.upsert_manual_face(
+                replace(
+                    manual_face,
+                    face_id=face_id,
+                    asset_id=face_id,
+                    asset_rel=f"album/{face_id}.jpg",
+                    thumbnail_path=f"thumbnails/{face_id}.jpg",
+                )
+            )
+        expected_order = face_ids
+
+    def limit_variables(connect):
+        def open_connection():
+            connection = connect()
+            connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 900)
+            return connection
+
+        return open_connection
+
+    for store in (repository, repository.state_repository):
+        monkeypatch.setattr(store, "_connect", limit_variables(store._connect))
+
+    candidates = repository.get_person_cover_candidates(["person-a"])["person-a"]
+
+    assert [candidate.asset_id for candidate in candidates] == expected_order
+    assert [candidate.thumbnail_path for candidate in candidates] == [
+        (tmp_path / f"thumbnails/{face_id}.jpg").resolve() for face_id in expected_order
+    ]
+    assert [candidate.annotation_id for candidate in candidates] == expected_order
+    assert all(candidate.source_kind == "person" for candidate in candidates)
+    assert set(repository.get_asset_ids_by_person("person-a")) == set(expected_order)
 
 
 def test_person_card_order_persists_across_reload(tmp_path: Path) -> None:

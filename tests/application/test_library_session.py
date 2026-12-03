@@ -119,3 +119,27 @@ def test_same_root_sessions_release_recognition_lease_by_reference_count(
 
     assert lease.references == 0
     assert lease.identity not in mutation_module._EXECUTION_LOCKS
+def test_recognition_binding_defers_restore_preparation_to_repository_reads(
+    tmp_path, monkeypatch, qapp
+):
+    from unittest.mock import Mock
+    from iPhoto.bootstrap.library_session import create_headless_library_session
+
+    prepare_people = Mock()
+    prepare_pets = Mock()
+    monkeypatch.setattr("iPhoto.people.face_repository.prepare_projection", prepare_people)
+    monkeypatch.setattr("iPhoto.pets.repository.prepare_projection", prepare_pets)
+    root = tmp_path / "Library"
+    root.mkdir()
+    session = create_headless_library_session(root)
+    try:
+        assert session.people.coordinator is not None
+        assert session.pets.coordinator is not None
+        prepare_people.assert_not_called()
+        prepare_pets.assert_not_called()
+        session.people.repository().initialize()
+        session.pets.repository().initialize()
+        prepare_people.assert_called_once()
+        prepare_pets.assert_called_once()
+    finally:
+        session.shutdown()

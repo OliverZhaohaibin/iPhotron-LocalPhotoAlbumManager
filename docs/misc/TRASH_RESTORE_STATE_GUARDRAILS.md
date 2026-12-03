@@ -6,6 +6,18 @@ This note protects Recently Deleted, restore metadata, and durable user state.
 
 - Normal collections must exclude Recently Deleted rows through `is_deleted`.
 - The Recently Deleted collection must still show deleted rows.
+- Empty People, Pets and group cards disappear from the dashboard without
+  deleting identities, names, order, group membership or pinned sidebar entries.
+  A pin is removed for empty media only after a worker verifies emptiness and
+  the user confirms; revalidate before unpinning. Offline/read failures and
+  incomplete index updates are unknown and must not trigger empty-state cleanup.
+- Restore and external reappearance reuse durable native recognition records
+  by content ID without detection, embedding or reclustering. Preserve successful
+  empty recognition results and saved crop geometry across runtime cache rebuilds.
+  Only missing legacy history enters normal gated recognition queues.
+- Publish availability after the entire in-app index move has finished, never
+  between removing source rows and inserting destination rows. Restore refreshes
+  bypass dashboard debounce, while retaining session/revision checks.
 - Delete-to-trash must preserve enough restore metadata:
   `original_rel_path`, `original_album_id`, and `original_album_subpath` where
   available.

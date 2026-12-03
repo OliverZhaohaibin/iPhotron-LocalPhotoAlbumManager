@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager
 from pathlib import Path
 from dataclasses import dataclass
@@ -47,6 +47,15 @@ class AssetRepositoryPort(Protocol):
 
     library_root: Path
     path: Path
+
+    def get_all_rows_by_ids(self, asset_ids: Iterable[str]) -> list[dict[str, Any]]:
+        """Return every indexed path for the requested content-derived asset IDs."""
+
+    def subscribe_asset_changes(self, callback: Callable[[], None]) -> None:
+        """Observe committed changes to asset membership and paths."""
+
+    def unsubscribe_asset_changes(self, callback: Callable[[], None]) -> None:
+        """Remove an asset membership observer."""
 
     def transaction(
         self,

@@ -78,6 +78,7 @@ def test_on_library_tree_updated_rebinds_core_domains_only() -> None:
 
 def test_shutdown_is_idempotent_and_does_not_request_app_quit(monkeypatch) -> None:
     coordinator = MainCoordinator.__new__(MainCoordinator)
+    coordinator._navigation = MagicMock()
     coordinator._is_shutting_down = False
     coordinator._shutdown_complete = False
     coordinator._logger = MagicMock()
@@ -112,6 +113,7 @@ def test_shutdown_is_idempotent_and_does_not_request_app_quit(monkeypatch) -> No
     coordinator.shutdown()
     coordinator.shutdown()
 
+    coordinator._navigation.shutdown.assert_called_once_with()
     coordinator._location_info.drain.assert_called_once_with()
     coordinator._playback.shutdown.assert_called_once_with()
     coordinator._edit.shutdown.assert_called_once_with()
@@ -198,6 +200,7 @@ def test_open_album_from_path_forwards_cross_library_switch_failure(
 
 def test_on_library_tree_updated_rebinds_created_optional_domains() -> None:
     coordinator = MainCoordinator.__new__(MainCoordinator)
+    coordinator._navigation = MagicMock()
     root = Path("/library")
     map_runtime = SimpleNamespace(package_root=lambda: Path("/session/maps"))
 
@@ -229,6 +232,7 @@ def test_on_library_tree_updated_rebinds_created_optional_domains() -> None:
         session_changed=False,
     )
     coordinator._recognition.rebind_library.assert_called_once_with()
+    coordinator._navigation.bind_identity_queries.assert_called_once_with(None)
     coordinator._location_info.rebind_library.assert_called_once_with()
     coordinator._map_extension_download.set_package_root.assert_called_once_with(
         Path("/session/maps").resolve()
@@ -237,6 +241,7 @@ def test_on_library_tree_updated_rebinds_created_optional_domains() -> None:
 
 def test_external_library_epoch_change_safely_invalidates_edit_first() -> None:
     coordinator = MainCoordinator.__new__(MainCoordinator)
+    coordinator._navigation = MagicMock()
     coordinator._context = MagicMock(library_epoch=8)
     coordinator._context.library_session = None
     coordinator._context.library.root.return_value = Path("/library-b")
@@ -254,6 +259,7 @@ def test_external_library_epoch_change_safely_invalidates_edit_first() -> None:
     coordinator._on_library_tree_updated()
 
     coordinator._edit.invalidate_library_binding.assert_called_once_with()
+    coordinator._navigation.bind_identity_queries.assert_called_once_with(None)
     coordinator.detail.rebind_library.assert_called_once_with(
         8,
         session_changed=True,

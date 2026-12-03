@@ -152,4 +152,4 @@ def test_pinned_state_service_pins_redirects_and_prunes_pets(tmp_path: Path) -> 
     assert ("pet", "pet-old") not in items
     assert ("pet", "pet-new") in items
     assert ("pet", "pet-ok") in items
-    assert ("pet", "pet-stale") not in items
+    assert ("pet", "pet-stale") in items

@@ -8,7 +8,9 @@ from contextlib import closing
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Literal
+
+from iPhoto.recognition.restore_snapshot import has_saved_snapshot, open_context_read
 
 import numpy as np
 
@@ -384,24 +386,37 @@ class FaceStateRepository:
         self,
         person_ids: Iterable[str],
     ) -> list[ManualFaceRecord]:
-        unique_ids = _unique_person_ids(person_ids)
+        return self._get_manual_faces_by("person_id", _unique_person_ids(person_ids))
+
+    def get_manual_faces_by_ids(self, face_ids: Iterable[str]) -> list[ManualFaceRecord]:
+        unique_ids = tuple(dict.fromkeys(str(face_id) for face_id in face_ids if face_id))
+        return self._get_manual_faces_by("face_id", unique_ids)
+
+    def _get_manual_faces_by(
+        self, column: Literal["person_id", "face_id"], unique_ids: tuple[str, ...]
+    ) -> list[ManualFaceRecord]:
         if not unique_ids:
             return []
         self.initialize()
-        placeholders = ", ".join(["?"] * len(unique_ids))
+        rows: list[sqlite3.Row] = []
         with closing(self._connect()) as conn:
-            rows = conn.execute(
-                f"""
-                SELECT
-                    face_id, asset_id, asset_rel, box_x, box_y, box_w, box_h,
-                    thumbnail_path, person_id, created_at, image_width, image_height
-                FROM manual_faces
-                WHERE person_id IN ({placeholders})
-                ORDER BY created_at ASC, face_id ASC
-                """,
-                unique_ids,
-            ).fetchall()
-        return [self._manual_face_from_row(row) for row in rows]
+            for start in range(0, len(unique_ids), 900):
+                chunk = unique_ids[start : start + 900]
+                placeholders = ", ".join("?" for _ in chunk)
+                rows.extend(
+                    conn.execute(
+                        f"""
+                        SELECT
+                            face_id, asset_id, asset_rel, box_x, box_y, box_w, box_h,
+                            thumbnail_path, person_id, created_at, image_width, image_height
+                        FROM manual_faces
+                        WHERE {column} IN ({placeholders})
+                        """,
+                        chunk,
+                    ).fetchall()
+                )
+        faces = [self._manual_face_from_row(row) for row in rows]
+        return sorted(faces, key=lambda face: (face.created_at, face.face_id))
 
     def get_manual_person_ids_for_asset_ids(self, asset_ids: Iterable[str]) -> set[str]:
         unique_ids = [str(asset_id) for asset_id in dict.fromkeys(asset_ids) if asset_id]
@@ -1385,6 +1400,13 @@ class FaceStateRepository:
         return group_redirects
 
     def get_person_cover_thumbnail_map(self, person_ids: Iterable[str]) -> dict[str, str]:
+        return {
+            person_id: cover.thumbnail_path
+            for person_id, cover in self.get_person_covers(person_ids).items()
+            if cover.thumbnail_path
+        }
+
+    def get_person_covers(self, person_ids: Iterable[str]) -> dict[str, PersonCoverRecord]:
         unique_ids = _unique_person_ids(person_ids)
         if not unique_ids:
             return {}
@@ -1394,41 +1416,29 @@ class FaceStateRepository:
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 f"""
-                SELECT person_id, thumbnail_path
+                SELECT person_id, face_id, face_key, asset_id, thumbnail_path, is_custom
                 FROM person_covers
                 WHERE person_id IN ({placeholders})
                 """,
                 unique_ids,
             ).fetchall()
         return {
-            str(row["person_id"]): str(row["thumbnail_path"])
+            str(row["person_id"]): PersonCoverRecord(
+                person_id=str(row["person_id"]),
+                face_id=str(row["face_id"]) if row["face_id"] else None,
+                face_key=str(row["face_key"]) if row["face_key"] else None,
+                asset_id=str(row["asset_id"]) if row["asset_id"] else None,
+                thumbnail_path=str(row["thumbnail_path"]) if row["thumbnail_path"] else None,
+                is_custom=bool(int(row["is_custom"] or 0)),
+            )
             for row in rows
-            if row["person_id"] and row["thumbnail_path"]
+            if row["person_id"]
         }
 
     def get_person_cover(self, person_id: str) -> PersonCoverRecord | None:
         if not person_id:
             return None
-        self.initialize()
-        with closing(self._connect()) as conn:
-            row = conn.execute(
-                """
-                SELECT person_id, face_id, face_key, asset_id, thumbnail_path, is_custom
-                FROM person_covers
-                WHERE person_id = ?
-                """,
-                (person_id,),
-            ).fetchone()
-        if row is None:
-            return None
-        return PersonCoverRecord(
-            person_id=str(row["person_id"]),
-            face_id=str(row["face_id"]) if row["face_id"] else None,
-            face_key=str(row["face_key"]) if row["face_key"] else None,
-            asset_id=str(row["asset_id"]) if row["asset_id"] else None,
-            thumbnail_path=str(row["thumbnail_path"]) if row["thumbnail_path"] else None,
-            is_custom=bool(int(row["is_custom"] or 0)),
-        )
+        return self.get_person_covers([person_id]).get(person_id)
 
     def sync_person_cover_defaults(
         self,
@@ -2138,12 +2148,14 @@ class FaceStateRepository:
             table, id_column, key_column = "pet_detections", "detection_id", "pet_key"
         else:
             return {}
-        if not db_path.exists():
+        state_path = db_path.with_name("face_state.db" if source_kind == "person" else "pet_state.db")
+        tables = ("faces", "persons") if source_kind == "person" else ("pet_detections", "pets")
+        if not db_path.exists() and not has_saved_snapshot(state_path, table):
             return {}
         bindings = {}
-        with closing(connect_sqlite(db_path)) as conn:
+        with closing(open_context_read(db_path, state_path, tables)) as conn:
             if conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+                "SELECT 1 FROM sqlite_master WHERE name = ? UNION ALL SELECT 1 FROM sqlite_temp_master WHERE name = ?", (table, table)
             ).fetchone() is None:
                 return {}
             for column, values in ((id_column, ids), (key_column, keys)):

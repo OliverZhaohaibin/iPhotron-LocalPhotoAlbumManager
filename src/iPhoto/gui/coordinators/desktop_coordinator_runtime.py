@@ -522,6 +522,7 @@ class DesktopCoordinatorRuntime(QObject):
                 location_info.drain()
 
             # 1. Stop UI-owned workers and widgets before their QObject graph is destroyed.
+            self._navigation.shutdown()
             if self._playback:
                 self._playback.shutdown()
 
@@ -866,6 +867,8 @@ class DesktopCoordinatorRuntime(QObject):
             pet_callback=self._on_pet_activated,
             parent=self,
         )
+        self._navigation.bind_identity_queries(self._recognition_query_service())
+        self._facade.moveCompletedDetailed.connect(self._recognition.handle_asset_move_completed)
         return self._recognition
 
     def _ensure_preview_window(self):
@@ -901,6 +904,7 @@ class DesktopCoordinatorRuntime(QObject):
         session_changed = library_epoch != previous_epoch
         self._observed_library_epoch = library_epoch
         if session_changed:
+            self._navigation.bind_identity_queries(None)
             recognition_extension = getattr(self, "_recognition_extension", None)
             if recognition_extension is not None:
                 recognition_extension.library_changed()
@@ -931,6 +935,7 @@ class DesktopCoordinatorRuntime(QObject):
         recognition = getattr(self, "_recognition", None)
         if recognition is not None:
             recognition.rebind_library()
+            self._navigation.bind_identity_queries(self._recognition_query_service())
         location_info = getattr(self, "_location_info", None)
         if location_info is not None:
             location_info.rebind_library()
@@ -1276,6 +1281,7 @@ class DesktopCoordinatorRuntime(QObject):
         self._navigation.open_location_asset(rel)
 
     def _on_people_cluster_activated(self, person_id: str) -> None:
+        self._navigation.cancel_pending_identity_navigation()
         query = self._window.ui.people_page.build_cluster_query(person_id)
         if not query.asset_ids:
             return
@@ -1287,6 +1293,7 @@ class DesktopCoordinatorRuntime(QObject):
         self._view_router.show_gallery()
 
     def _on_people_group_activated(self, group_id: str) -> None:
+        self._navigation.cancel_pending_identity_navigation()
         query = self._window.ui.people_page.build_group_query(group_id)
         if not query.asset_ids:
             return
@@ -1298,6 +1305,7 @@ class DesktopCoordinatorRuntime(QObject):
         self._view_router.show_gallery()
 
     def _on_pet_activated(self, pet_id: str) -> None:
+        self._navigation.cancel_pending_identity_navigation()
         query = self._window.ui.people_page.build_pet_query(pet_id)
         if not query.asset_ids:
             return

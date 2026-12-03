@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QObject, QRunnable, QThread, QThreadPool, QTimer, Signal
+from PySide6.QtCore import QObject, QRunnable, QThread, QThreadPool, QTimer, Signal, Qt
 
 if TYPE_CHECKING:
     from iPhoto.gui.coordinators.contracts import RecognitionDetailPort
@@ -99,6 +99,8 @@ class _DashboardWarmupWorker(QRunnable):
 class RecognitionCoordinator(QObject):
     """Bind recognition services only after a recognition surface is used."""
 
+    _assetAvailabilityChanged = Signal(object)
+
     def __init__(
         self,
         *,
@@ -149,6 +151,7 @@ class RecognitionCoordinator(QObject):
         self._people_view_shown = False
         self._first_viewport_ready = False
         self._is_shutting_down = False
+        self._assetAvailabilityChanged.connect(self._handle_asset_availability_changed, Qt.ConnectionType.QueuedConnection)
         self._context.library.peopleIndexUpdated.connect(self._invalidate_dashboard_snapshot)
         self._context.library.petIndexUpdated.connect(self._invalidate_dashboard_snapshot)
         from iPhoto.gui.ui.tasks.manual_face_add_worker import ManualFaceAddWorker
@@ -176,7 +179,14 @@ class RecognitionCoordinator(QObject):
         )
         self._people_service = people_service
         self._pet_service = pet_service
+        old_query = self._query_service
+        unsubscribe = getattr(old_query, "unsubscribe_assets_changed", None)
+        if callable(unsubscribe):
+            unsubscribe(self._assetAvailabilityChanged.emit)
         self._query_service = query_service
+        subscribe = getattr(query_service, "subscribe_assets_changed", None)
+        if callable(subscribe):
+            subscribe(self._assetAvailabilityChanged.emit)
         self._merge_service = merge_service
         bind = getattr(self._context.library, "bind_recognition_services", None)
         if callable(bind):
@@ -217,6 +227,56 @@ class RecognitionCoordinator(QObject):
 
     def handle_snapshot_committed(self, event: object) -> None:
         self._detail.handle_people_snapshot_committed(event)
+
+    def _refresh_dashboard_immediately(self) -> None:
+        if self._people_page is not None:
+            refresh = getattr(self._people_page, "request_immediate_index_refresh", None)
+            if callable(refresh):
+                refresh()
+            else:
+                self._people_page.schedule_index_refresh()
+
+    def _handle_asset_availability_changed(self, query_service) -> None:
+        if self._is_shutting_down or query_service is not self._query_service:
+            return
+        root = self._library_root_getter()
+        if root is None or query_service.library_root != root:
+            return
+        if (
+            self._recognition_query_getter is not None
+            and self._recognition_query_getter(library_root=root) is not query_service
+        ):
+            return
+        self._invalidate_dashboard_snapshot()
+        self._refresh_dashboard_immediately()
+
+    def handle_asset_move_completed(
+        self,
+        _source_root: Path,
+        _destination_root: Path,
+        moved_pairs: list,
+        _source_ok: bool,
+        _destination_ok: bool,
+        _is_trash_destination: bool,
+        _is_restore_operation: bool,
+    ) -> None:
+        """Refresh source-dependent covers after moves, deletion, or restore."""
+        if self._is_shutting_down:
+            return
+        root = self._library_root_getter()
+        if root is None:
+            return
+        for entry in moved_pairs:
+            if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+                continue
+            for path in entry:
+                try:
+                    Path(path).resolve().relative_to(root.resolve())
+                except (OSError, ValueError):
+                    continue
+                self._invalidate_dashboard_snapshot()
+                self._refresh_dashboard_immediately()
+                return
 
     def bind_people_page(self, people_page: object) -> None:
         if self._people_page is people_page:
@@ -448,6 +508,9 @@ class RecognitionCoordinator(QObject):
         if self._is_shutting_down:
             return
         self._is_shutting_down = True
+        unsubscribe = getattr(self._query_service, "unsubscribe_assets_changed", None)
+        if callable(unsubscribe):
+            unsubscribe(self._assetAvailabilityChanged.emit)
         self._warmup_generation += 1
         self._warmup_root = None
         self._dashboard_snapshot = None

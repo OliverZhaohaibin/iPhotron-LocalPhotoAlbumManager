@@ -85,6 +85,10 @@ class PeopleCoverCacheService(QObject):
         self._memory_limit_items = max(32, int(memory_limit_items))
         self._is_shutting_down = False
         self._generation = 0
+        self._source_repairer = None
+
+    def set_source_repairer(self, callback) -> None:
+        self._source_repairer = callback
 
     def shutdown(self) -> None:
         self._is_shutting_down = True
@@ -109,7 +113,9 @@ class PeopleCoverCacheService(QObject):
             return None, None
         signature = self._path_signature(path)
         if signature is None:
-            return None, None
+            if self._source_repairer is None:
+                return None, None
+            signature = "missing"
         key = self._cache_key("path", str(path.resolve()), signature, self._size_key(size))
         pixmap = self._get_or_start(
             key,
@@ -195,7 +201,8 @@ class PeopleCoverCacheService(QObject):
 
     def _render_path_thumbnail(self, path: Path, size: tuple[int, int]) -> Optional[QImage]:
         if not path.exists():
-            return None
+            if self._source_repairer is None or not self._source_repairer(path):
+                return None
         width, height = int(size[0]), int(size[1])
         if width <= 0 or height <= 0:
             return None

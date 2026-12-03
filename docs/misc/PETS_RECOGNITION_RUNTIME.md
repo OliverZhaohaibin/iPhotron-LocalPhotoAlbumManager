@@ -257,10 +257,41 @@ language switch. Technical details retain their original text.
 └── thumbnails/        # rebuildable crops, except crops retained by covers
 ```
 
-Snapshot commits replace rebuildable runtime rows but synchronize durable state
-afterward. If durable-state synchronization fails, the previous runtime
-snapshot is restored. Asset `pet_status='done'` is written only after the pet
-snapshot has committed.
+Snapshot commits replace rebuildable runtime rows and synchronize durable state
+before final bookkeeping. A committed runtime marker remains unsynced if state
+synchronization fails; the shared mutation journal recovers it forward before
+admitting another mutation. Asset `pet_status='done'` is written only after the
+snapshot and state synchronization have committed.
+
+The state database retains restore projections and per-asset completion, even
+for successful scans with no detections. Restore data and referenced crop
+geometry survive deleted media and runtime snapshot removal. Native projections
+rehydrate under the shared mutation lease/journal; existing assignments,
+redirects and rejected keys retain precedence. Incremental synchronization is
+scoped to changed assets and reuses the native/state connections. Detector and
+clustering metadata must survive too, so cache reconstruction does not schedule
+an unnecessary detector upgrade. Empty cards are excluded only at the dashboard
+boundary; pins and identity choices remain available.
+Profile-only consolidation also copies its affected owner records and consumes
+their durable queue seeds when no detection changed asset membership.
+
+Fact replacement includes every explicit changed/retired asset, including assets
+with no surviving runtime rows. Completion and revocation are independent:
+only successful automatic results establish versioned completion evidence;
+retry/failed/stale and retired assets revoke it. Existing detections and identity
+edits do not establish success. Completion records are tied to the detector
+pipeline target. Ambiguous legacy records retain displayable history but keep
+the existing recognition activation gate on media return.
+Explicit service retry/skipped requests also journal completion revocation
+before writing the asset status, including headless callers.
+
+Native writes require the explicit projection readiness marker and completion
+of any projection journal head. Binding an empty runtime does not admit writes
+over existing durable data. Foreground desktop calls use saved read projections
+and return busy for mutations while a background reader prepares the runtime.
+Durable operation receipts allow state-synced commits to recover after runtime
+cache removal. If a not-yet-persisted batch is lost too, its journal still applies
+retirement and requeues only its affected assets without claiming completion.
 
 User mutations include rename, hide/unhide, merge, set cover, delete a rejected
 detection, move a detection to another pet, and move a detection into a new pet.
@@ -299,11 +330,21 @@ coerced into a face or person record.
   belongs to the pet. The mutation checks ownership again after confirmation.
 - `Pin` in a pet card's menu saves a sidebar entry for the current library.
   Give an unnamed pet a name before pinning. A durable pet profile keeps the
-  pin valid while the runtime snapshot is empty. Its gallery shows zero photos
-  until matching detections return. See the
+  pin valid while the runtime snapshot is empty. Clicking a confirmed empty pin
+  asks whether to keep or remove it; keeping opens an empty gallery. Saved native
+  records restore its original identity without inference when media returns.
+  See the
   [persistence model](../architecture.md#persistence-model) for pin storage.
 
 ## Focused Verification
+
+Durable restore fault injection and status/admission coverage use disposable
+libraries and require no inference models:
+
+```bash
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/test_recognition_restore_consistency.py
+IPHOTO_RUN_PETS_SCALE_CONTRACT=1 QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/contracts/test_pets_scale_contract.py
+```
 
 ```bash
 .venv/bin/python -m pytest -q tests/test_pet_service.py

@@ -228,15 +228,23 @@ def test_pinned_pet_survives_an_empty_runtime_snapshot(tmp_path: Path, monkeypat
         monkeypatch.setattr(navigation_coordinator_module.dialogs, "show_warning", warn)
 
         repository.replace_all([], [])
-        assert not pets.has_pet("pet-a")
-        assert pins.prune_missing_people_entities(root, pet_ids=("pet-a", "missing"))
-        (pin,) = pins.items_for_library(root)
+        assert pets.has_pet_identity("pet-a")
+        assert not pins.prune_missing_people_entities(root, pet_ids=("pet-a", "missing"))
+        saved_pins = pins.items_for_library(root)
+        pin = next(item for item in saved_pins if item.item_id == "pet-a")
         assert pin.item_id == "pet-a"
 
-        coord.open_pinned_item(pin)
+        from iPhoto.gui.ui.widgets.people_dashboard_dialogs import MergeConfirmDialog
+        import time
 
+        monkeypatch.setattr(MergeConfirmDialog, "confirm_action", lambda **kwargs: False)
+        coord.open_pinned_item(pin)
+        deadline = time.monotonic() + 2.0
+        while gallery.current_section.value != "pinned_people_gallery" and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.005)
         warn.assert_not_called()
-        assert pins.items_for_library(root) == [pin]
+        assert pins.items_for_library(root) == saved_pins
         assert gallery.current_section.value == "pinned_people_gallery"
         assert store.count() == 0
 
@@ -253,7 +261,7 @@ def test_pinned_pet_survives_an_empty_runtime_snapshot(tmp_path: Path, monkeypat
             PetSnapshotEvent(library_root=root, revision=2, changed_pet_ids=("pet-a",))
         )
         assert store.count() == 0
-        assert pins.items_for_library(root) == [pin]
+        assert pins.items_for_library(root) == saved_pins
     finally:
         session.shutdown()
 
@@ -285,7 +293,7 @@ def test_open_pinned_person_keeps_valid_empty_pin(tmp_path: Path, monkeypatch) -
     pinned_items_service.prune_missing_entity.assert_not_called()
 
 
-def test_open_pinned_missing_person_prunes_invalid_pin(tmp_path: Path, monkeypatch) -> None:
+def test_open_pinned_missing_person_retains_unverified_pin(tmp_path: Path, monkeypatch) -> None:
     pinned_items_service = MagicMock()
     coord = _make_coordinator(pinned_items_service=pinned_items_service)
     coord._context.library.root.return_value = tmp_path
@@ -308,20 +316,16 @@ def test_open_pinned_missing_person_prunes_invalid_pin(tmp_path: Path, monkeypat
         lambda _parent, message, title="iPhoto": warnings.append(message),
     )
 
-    coord.open_pinned_item(PinnedSidebarItem(kind="person", item_id="missing-person", label="Ghost"))
+    coord.open_pinned_item(
+        PinnedSidebarItem(kind="person", item_id="missing-person", label="Ghost")
+    )
 
     coord._gallery_vm.open_pinned_people_query.assert_not_called()
-    pinned_items_service.prune_missing_entity.assert_called_once_with(
-        kind="person",
-        item_id="missing-person",
-        library_root=tmp_path,
-    )
-    assert warnings == [
-        "Pinned person 'Ghost' is no longer available and will be removed from the sidebar."
-    ]
+    pinned_items_service.prune_missing_entity.assert_not_called()
+    assert warnings == ["This pinned item's photos could not be checked. Please try again."]
 
 
-def test_open_pinned_missing_group_warns_and_prunes(tmp_path: Path, monkeypatch) -> None:
+def test_open_pinned_missing_group_warns_and_retains_pin(tmp_path: Path, monkeypatch) -> None:
     pinned_items_service = MagicMock()
     coord = _make_coordinator(pinned_items_service=pinned_items_service)
     coord._context.library.root.return_value = tmp_path
@@ -344,17 +348,13 @@ def test_open_pinned_missing_group_warns_and_prunes(tmp_path: Path, monkeypatch)
         lambda _parent, message, title="iPhoto": warnings.append(message),
     )
 
-    coord.open_pinned_item(PinnedSidebarItem(kind="group", item_id="missing-group", label="Group 1"))
+    coord.open_pinned_item(
+        PinnedSidebarItem(kind="group", item_id="missing-group", label="Group 1")
+    )
 
     coord._gallery_vm.open_pinned_people_query.assert_not_called()
-    pinned_items_service.prune_missing_entity.assert_called_once_with(
-        kind="group",
-        item_id="missing-group",
-        library_root=tmp_path,
-    )
-    assert warnings == [
-        "Pinned group 'Group 1' is no longer available and will be removed from the sidebar."
-    ]
+    pinned_items_service.prune_missing_entity.assert_not_called()
+    assert warnings == ["This pinned item's photos could not be checked. Please try again."]
 
 
 def test_open_pinned_person_does_not_prune_on_people_service_error(

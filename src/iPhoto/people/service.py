@@ -141,8 +141,11 @@ class PeopleService:
         self._mutation_coordinator = None
         self._repository = None
 
-    def shutdown(self) -> None:
+    def begin_shutdown(self) -> None:
         self._shutdown = True
+
+    def shutdown(self) -> None:
+        self.begin_shutdown()
         coordinator = self._coordinator
         if coordinator is not None:
             coordinator.close()
@@ -204,7 +207,12 @@ class PeopleService:
         paths = self.paths()
         if paths is None:
             return None
-        self._repository = FaceRepository(paths.index_db_path, paths.state_db_path)
+        coordinator = self._ensure_mutation_coordinator()
+        self._repository = FaceRepository(
+            paths.index_db_path, paths.state_db_path,
+            mutation_coordinator=coordinator,
+            is_cancelled=lambda: self._shutdown or self._mutation_coordinator is not coordinator,
+        )
         return self._repository
 
     def list_clusters(
@@ -282,6 +290,7 @@ class PeopleService:
         *,
         include_hidden: bool = False,
         pet_summaries: list[PetSummary] | None = None,
+        include_empty: bool = False,
     ) -> tuple[list[PersonSummary], list[PeopleGroupSummary], int]:
         repository = self.repository()
         if repository is None:
@@ -303,7 +312,13 @@ class PeopleService:
         )
         counts = self.face_status_counts()
         pending = counts.get("pending", 0) + counts.get("retry", 0)
-        return summaries, groups, pending
+        return (
+            summaries
+            if include_empty
+            else [summary for summary in summaries if summary.asset_count > 0],
+            groups if include_empty else [group for group in groups if group.asset_count > 0],
+            pending,
+        )
 
     def create_group(
         self,
@@ -468,13 +483,26 @@ class PeopleService:
         coordinator = self.coordinator
         return bool(coordinator and coordinator.recovery_pending)
 
+    def recognition_availability_scope(self):
+        """Share the library lease and completeness proof with composed queries."""
+        return self._ensure_mutation_coordinator().projection_read_scope()
+
+    def prepare_projection_read(self) -> None:
+        repository = self.repository()
+        if repository is not None:
+            repository.initialize()
+
     def merge_identities(
         self, source_identity: str, target_identity: str
     ) -> IdentityMergeResult | None:
         if self._library_root is None:
             return None
-        with self._ensure_mutation_coordinator().try_mutation_scope() as acquired:
-            if not acquired:
+        journal = self._ensure_mutation_coordinator()
+        with journal.try_mutation_scope() as acquired:
+            if not acquired or not journal.projections_ready():
+                return None
+            pending = journal.unfinished_head()
+            if pending is not None and str(pending.kind).endswith("_restore_projection"):
                 return None
             return self._merge_identities_locked(source_identity, target_identity)
 
@@ -567,6 +595,8 @@ class PeopleService:
         """Assign one detection to a cross-kind identity without converting it."""
 
         if self._library_root is None or source_kind not in {"person", "pet"}:
+            return False
+        if not self._ensure_mutation_coordinator().projections_ready():
             return False
         target = _parse_identity_id(target_identity)
         if target is None or target[0] == source_kind or not source_annotation_id:
@@ -665,14 +695,14 @@ class PeopleService:
         )
         return new_person_id if event is not None else None
 
-    def cluster_asset_ids(self, person_id: str) -> list[str]:
+    def cluster_asset_ids(self, person_id: str, *, include_unavailable: bool = False) -> list[str]:
         repository = self.repository()
         if repository is None or self._library_root is None:
             return []
         if person_id in self._redirected_source_ids("person"):
             return []
         asset_ids = repository.get_asset_ids_by_person(person_id)
-        return self._valid_asset_ids(asset_ids)
+        return asset_ids if include_unavailable else self._valid_asset_ids(asset_ids)
 
     def build_cluster_query(self, person_id: str) -> AssetQuery:
         return AssetQuery(asset_ids=self.cluster_asset_ids(person_id))
@@ -688,12 +718,14 @@ class PeopleService:
             for summary in repository.get_person_summaries(include_hidden=True)
         )
 
-    def group_asset_ids(self, group_id: str) -> list[str]:
+    def group_asset_ids(
+        self, group_id: str, *, include_unavailable: bool = False, use_cache: bool = True,
+    ) -> list[str]:
         repository = self.repository()
         if repository is None or self._library_root is None:
             return []
-        asset_ids = repository.get_common_asset_ids_for_group(group_id)
-        return self._valid_asset_ids(asset_ids)
+        asset_ids = repository.get_common_asset_ids_for_group(group_id, use_cache=use_cache)
+        return asset_ids if include_unavailable else self._valid_asset_ids(asset_ids)
 
     def build_group_query(self, group_id: str) -> AssetQuery:
         return AssetQuery(asset_ids=self.group_asset_ids(group_id))
@@ -808,8 +840,8 @@ class PeopleService:
         normalized = normalize_face_status(status)
         if normalized is None:
             return False
-        asset_repository.update_face_status(asset_id, normalized)
-        return True
+        coordinator = self.coordinator
+        return bool(coordinator and coordinator.mark_asset_status(asset_id, normalized))
 
     def _build_group_summary(
         self,
@@ -834,7 +866,7 @@ class PeopleService:
         if len(members) + len(pet_members) < 2:
             return None
 
-        asset_ids = self._valid_asset_ids(repository.get_common_asset_ids_for_group(group.group_id))
+        asset_ids = self._valid_asset_ids(repository.get_common_asset_ids_for_group(group.group_id), include_unknown=True)
         cover_asset_id = repository.get_group_cover_asset_id(group.group_id)
         cover_candidates = []
         if cover_asset_id is not None:
@@ -887,7 +919,7 @@ class PeopleService:
             if len(members) + len(pet_members) < 2:
                 continue
             asset_ids = self._valid_asset_ids(
-                repository.get_common_asset_ids_for_group(group.group_id)
+                repository.get_common_asset_ids_for_group(group.group_id), include_unknown=True
             )
             cover_asset_id = repository.get_group_cover_asset_id(group.group_id)
             cover_candidates = []
@@ -942,7 +974,7 @@ class PeopleService:
         }
         summaries = [
             summary
-            for summary in repository.get_pet_summaries(include_hidden=True)
+            for summary in repository.get_pet_summaries(include_hidden=True, include_empty_profiles=True)
             if summary.pet_id not in redirected_pets
             and (
                 include_candidates
@@ -993,7 +1025,7 @@ class PeopleService:
                 asset_id for asset_ids in assets_by_pet.values() for asset_id in asset_ids
             )
         )
-        valid_ids = set(self._valid_asset_ids(all_asset_ids))
+        valid_ids = set(self._valid_asset_ids(all_asset_ids, include_unknown=True))
         return [
             replace(
                 summary,
@@ -1004,14 +1036,25 @@ class PeopleService:
             for summary in summaries
         ]
 
-    def _valid_asset_ids(self, asset_ids: list[str]) -> list[str]:
+    def _valid_asset_ids(self, asset_ids: list[str], *, include_unknown: bool = False) -> list[str]:
         if self._library_root is None or not asset_ids:
             return []
         asset_repository = self.asset_repository
         if asset_repository is None:
             return list(asset_ids)
+        from iPhoto.application.ports.recognition_queries import ActiveAssetQueryPort
+
+        if isinstance(asset_repository, ActiveAssetQueryPort):
+            active = asset_repository.get_active_asset_ids(asset_ids)
+            if include_unknown:
+                active.update(asset_repository.get_uncertain_asset_ids(asset_ids))
+            return [asset_id for asset_id in asset_ids if asset_id in active]
         rows_by_id = asset_repository.get_rows_by_ids(asset_ids)
-        return [asset_id for asset_id in asset_ids if asset_id in rows_by_id]
+        return [
+            asset_id
+            for asset_id in asset_ids
+            if asset_id in rows_by_id and not rows_by_id[asset_id].get("is_deleted")
+        ]
 
     def _with_valid_person_asset_counts(
         self,
@@ -1025,20 +1068,55 @@ class PeopleService:
         )
         all_asset_ids = list(
             dict.fromkeys(
-                asset_id for asset_ids in assets_by_person.values() for asset_id in asset_ids
+                [asset_id for asset_ids in assets_by_person.values() for asset_id in asset_ids]
+                + [summary.cover_asset_id for summary in summaries if summary.cover_asset_id]
             )
         )
-        valid_ids = set(self._valid_asset_ids(all_asset_ids))
-        return [
-            replace(
-                summary,
-                asset_count=sum(
-                    asset_id in valid_ids
-                    for asset_id in assets_by_person.get(summary.person_id, ())
-                ),
-            )
+        valid_ids = set(self._valid_asset_ids(all_asset_ids, include_unknown=True))
+        invalid_cover_people = {
+            summary.person_id
             for summary in summaries
-        ]
+            if summary.cover_asset_id and summary.cover_asset_id not in valid_ids
+        }
+        invalid_cover_people.update(
+            row.person_id
+            for row in summaries
+            if not row.thumbnail_path
+            and not row.key_face_id
+            and valid_ids.intersection(assets_by_person.get(row.person_id, ()))
+        )
+        # A retained crop does not make a trashed source eligible as a cover.
+        # Resolve a presentation fallback without rewriting the durable choice.
+        candidates = (
+            repository.get_person_cover_candidates(invalid_cover_people)
+            if invalid_cover_people
+            else {}
+        )
+        result = []
+        for summary in summaries:
+            cover_asset_id, thumbnail_path = summary.cover_asset_id, summary.thumbnail_path
+            if summary.person_id in invalid_cover_people:
+                eligible_ids = valid_ids.intersection(assets_by_person.get(summary.person_id, ()))
+                cover_asset_id, thumbnail_path = next(
+                    (
+                        (candidate.asset_id, candidate.thumbnail_path)
+                        for candidate in candidates.get(summary.person_id, ())
+                        if candidate.asset_id in eligible_ids
+                    ),
+                    (None, None),
+                )
+            result.append(
+                replace(
+                    summary,
+                    asset_count=sum(
+                        asset_id in valid_ids
+                        for asset_id in assets_by_person.get(summary.person_id, ())
+                    ),
+                    cover_asset_id=cover_asset_id,
+                    thumbnail_path=thumbnail_path,
+                )
+            )
+        return result
 
     def _redirected_source_ids(self, kind: str) -> set[str]:
         paths = self.paths()
@@ -1074,6 +1152,8 @@ class PeopleService:
         rows_by_id = asset_repository.get_rows_by_ids(asset_ids)
         resolved: dict[str, Path] = {}
         for asset_id, row in rows_by_id.items():
+            if row.get("is_deleted"):
+                continue
             rel_value = row.get("rel") or row.get("path")
             if not rel_value:
                 continue

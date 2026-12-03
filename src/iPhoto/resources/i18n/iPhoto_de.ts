@@ -39,6 +39,10 @@
             <source>No</source>
             <translation>Nein</translation>
         </message>
+        <message>
+            <source>Finish the current edit with Done, or press Escape to cancel it, before switching libraries.</source>
+            <translation>Beenden Sie die aktuelle Bearbeitung mit „Fertig“ oder drücken Sie Escape zum Abbrechen, bevor Sie die Mediathek wechseln.</translation>
+        </message>
     </context>
     <context>
         <name>MainHeader</name>
@@ -1469,6 +1473,10 @@
             <source>A pet identity cannot contain two detections from the same photo. Choose another identity for this detection.</source>
             <translation>Eine Haustieridentität darf nicht zwei Erkennungen aus demselben Foto enthalten. Wählen Sie eine andere Identität für diese Erkennung.</translation>
         </message>
+        <message>
+            <source>Unable to load this video.</source>
+            <translation>Dieses Video konnte nicht geladen werden.</translation>
+        </message>
     </context>
     <context>
         <name>PlayerBar</name>
@@ -1759,6 +1767,10 @@
         <message>
             <source>Please place the circle on the face before saving.</source>
             <translation>Platzieren Sie vor dem Sichern den Kreis auf dem Gesicht.</translation>
+        </message>
+        <message>
+            <source>%1 · previous generation</source>
+            <translation>%1 · vorherige Generation</translation>
         </message>
     </context>
     <context>
@@ -2328,6 +2340,33 @@ Wählen Sie ein Kachelverzeichnis aus, um zurück zum alten Backend zu wechseln.
         <message>
             <source>Installed</source>
             <translation>Installiert</translation>
+        </message>
+    </context>
+    <context>
+        <name>PinnedItems</name>
+        <message>
+            <source>This pinned item's photos could not be checked. Please try again.</source>
+            <translation>Die Fotos dieses angehefteten Eintrags konnten nicht geprüft werden. Bitte versuchen Sie es erneut.</translation>
+        </message>
+        <message>
+            <source>Unable to Check Photos</source>
+            <translation>Fotos können nicht geprüft werden</translation>
+        </message>
+        <message>
+            <source>Remove Empty Pin?</source>
+            <translation>Leere Anheftung entfernen?</translation>
+        </message>
+        <message>
+            <source>No photos are currently available for "{name}". Remove this pin from the sidebar?</source>
+            <translation>Für „{name}“ sind derzeit keine Fotos verfügbar. Diesen Eintrag aus der Seitenleiste entfernen?</translation>
+        </message>
+        <message>
+            <source>Remove Pin</source>
+            <translation>Anheftung entfernen</translation>
+        </message>
+        <message>
+            <source>Keep Pin</source>
+            <translation>Anheftung behalten</translation>
         </message>
     </context>
 </TS>

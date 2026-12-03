@@ -76,7 +76,7 @@ foreach ($optionalFile in @(
         $compilerArguments += "/D$($optionalFile.Define)=$resolvedFile"
     }
 }
-$compilerArguments += Join-Path $PSScriptRoot 'v7.00.iss'
+$compilerArguments += Join-Path $PSScriptRoot 'windows_installer.iss'
 Write-Host "Building iPhotron $version installer from $standaloneDir"
 & $IsccPath @compilerArguments
 if ($LASTEXITCODE -ne 0) {

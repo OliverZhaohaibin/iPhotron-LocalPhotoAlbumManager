@@ -45,6 +45,7 @@ class _ExecutionLease:
     lock: threading.RLock = field(default_factory=threading.RLock)
     handlers_lock: threading.RLock = field(default_factory=threading.RLock)
     _held: bool = False
+    restore_owner: int | None = None
 
     @contextmanager
     def try_hold_locked(self, path: Path) -> Iterator[bool]:
@@ -94,6 +95,7 @@ def _reset_execution_leases_after_fork() -> None:
         lease.lock = threading.RLock()
         lease.handlers_lock = threading.RLock()
         lease._held = False
+        lease.restore_owner = None
 
 
 if hasattr(os, "register_at_fork"):
@@ -130,7 +132,9 @@ class RecognitionMutationCoordinator:
     after publishing but before the dispatched CAS may replay the same event id.
     """
 
-    def __init__(self, library_root: Path) -> None:
+    def __init__(
+        self, library_root: Path, *, projection_work_allowed: Callable[[], bool] | None = None,
+    ) -> None:
         self._library_root = Path(library_root).resolve()
         directory = ensure_work_dir(self._library_root) / "recognition"
         directory.mkdir(exist_ok=True)
@@ -141,6 +145,7 @@ class RecognitionMutationCoordinator:
         self._handlers: dict[str, list[RecoveryHandler]] = {}
         self._subscribers: list[EventSubscriber] = []
         self._recovery_error: Exception | None = None
+        self._projection_work_allowed = projection_work_allowed
 
     @property
     def library_root(self) -> Path:
@@ -148,7 +153,10 @@ class RecognitionMutationCoordinator:
 
     @property
     def recovery_pending(self) -> bool:
-        return bool(self._journal.unfinished()) or self._recovery_error is not None
+        return (
+            bool(self._journal.unfinished()) or self._recovery_error is not None
+            or not self.projections_ready()
+        )
 
     @property
     def recovery_error(self) -> Exception | None:
@@ -160,11 +168,62 @@ class RecognitionMutationCoordinator:
 
         return self._lease.lock
 
+    @property
+    def mutation_active(self) -> bool:
+        return self._lease._held
+
+    @property
+    def projection_work_active(self) -> bool:
+        return self._lease.restore_owner == threading.get_ident()
+
+    @property
+    def projection_work_allowed(self) -> bool:
+        return self._projection_work_allowed is None or self._projection_work_allowed()
+
+    def projections_ready(self) -> bool:
+        from .restore_snapshot import library_projections_ready
+
+        return library_projections_ready(self._library_root)
+
+    @contextmanager
+    def projection_read_scope(self) -> Iterator[bool | None]:
+        """Authorize complete membership reads without running recovery.
+
+        None means busy/closed; False allows a background reader to prepare and
+        retry outside this lease. Only True may prove an identity empty.
+        """
+        with self.try_mutation_scope() as acquired:
+            if not acquired:
+                yield None
+                return
+            complete = self.projections_ready() and self._journal.unfinished_head() is None
+            if not complete:
+                yield False
+                return
+            # Membership SQL can also be substantial; interactive writers
+            # receive busy during that background read instead of waiting.
+            with self.restore_projection_scope():
+                yield True
+
+    def register_projection_recovery(self, kind: str, handler: RecoveryHandler) -> None:
+        # A fresh background reader replaces callbacks holding closed handles or
+        # an earlier session's cancellation token.
+        with self._lease.handlers_lock:
+            self._handlers[kind] = [handler]
+
     @contextmanager
     def try_mutation_scope(self) -> Iterator[bool]:
-        """Return busy immediately when another process owns this library."""
+        """Return busy for another process or an active bulk projection restore."""
 
-        with self.execution_lock:
+        lock = self.execution_lock
+        owner = threading.get_ident()
+        while True:
+            if self._lease.restore_owner not in (None, owner):
+                yield False
+                return
+            if lock.acquire(timeout=0.01):
+                break
+        try:
             if self._closed:
                 yield False
                 return
@@ -172,6 +231,19 @@ class RecognitionMutationCoordinator:
                 if not acquired:
                     self._recovery_error = BlockingIOError("Another process is updating recognition.")
                 yield acquired
+        finally:
+            lock.release()
+
+    @contextmanager
+    def restore_projection_scope(self) -> Iterator[None]:
+        """Keep interactive admission nonblocking during model-free bulk recovery."""
+        with self.mutation_scope():
+            previous = self._lease.restore_owner
+            self._lease.restore_owner = threading.get_ident()
+            try:
+                yield
+            finally:
+                self._lease.restore_owner = previous
 
     @contextmanager
     def wait_for_mutation_scope(self, *, is_cancelled: Callable[[], bool]) -> Iterator[bool]:
@@ -254,6 +326,12 @@ class RecognitionMutationCoordinator:
                 return False
             try:
                 while (operation := self._journal.unfinished_head()) is not None:
+                    is_projection = str(operation.kind).endswith("_restore_projection")
+                    if (is_projection and not self.projection_work_active) or (
+                        not is_projection and not self.projections_ready()
+                    ):
+                        self._recovery_error = RuntimeError("Recognition projection recovery is pending.")
+                        return False
                     if operation.state == RecognitionOperationState.COMMITTED and self._subscribers:
                         if not self.dispatch_pending():
                             return False
@@ -280,8 +358,9 @@ class RecognitionMutationCoordinator:
                             f"{operation.kind}/{operation.operation_id}."
                         )
                         return False
-                self._recovery_error = None
-                return True
+                ready = self.projections_ready()
+                self._recovery_error = None if ready else RuntimeError("Recognition projection recovery is pending.")
+                return ready
             except Exception as exc:  # noqa: BLE001
                 self._recovery_error = exc
                 return False
@@ -293,6 +372,9 @@ class RecognitionMutationCoordinator:
     ) -> str | None:
         with self.try_mutation_scope() as acquired, self._lease.handlers_lock:
             if not acquired:
+                return None
+            if not str(kind).endswith("_restore_projection") and not self.projections_ready():
+                self._recovery_error = RuntimeError("Recognition projection recovery is pending.")
                 return None
             operation_id = self._journal.try_prepare(kind, payload)
             if operation_id is None:

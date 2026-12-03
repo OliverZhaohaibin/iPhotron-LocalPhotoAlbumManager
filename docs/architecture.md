@@ -1071,6 +1071,17 @@ root selected by `utils/recognition_model_paths.py`:
 | Windows | `%LOCALAPPDATA%/iPhoto/extensions/recognition/v2/models` |
 | Linux | `${XDG_DATA_HOME:-~/.local/share}/iPhoto/extensions/recognition/v2/models` |
 
+Windows Setup also offers an optional download of the same pinned v2 ZIP into
+the application's read-only `extension/models/` fallback. This is package data
+available to all Windows users, not a managed installation into the elevated
+Setup account's LocalAppData. Inno verifies and extracts the selected archive
+as part of its native file installation; Setup checks all five model/metadata
+hashes before allowing automatic launch. An incomplete selected component is
+reported on the translated completion page and returns a nonzero exit code.
+Uninstall tracks these package files while preserving every user's managed
+models, settings and libraries. Model lookup precedence and the desktop
+recognition activation gate are unchanged.
+
 People reads `buffalo_s/` and Pets reads `pets/`. Explicit model overrides take
 precedence; existing context-specific caches and bundled models remain readable.
 Local lookup also retains the previous installation under `.backup/models`

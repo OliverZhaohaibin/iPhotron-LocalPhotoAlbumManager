@@ -10,7 +10,9 @@ Attach the build manifest and completed matrix to release validation evidence.
 
 | Target / scenario | Required result |
 | --- | --- |
-| Windows 11, ordinary user, app under Program Files | No elevation; all new map files under LocalAppData; package folder unchanged |
+| Windows 11, ordinary user, Settings installation with the app under Program Files | No elevation; all new map files under LocalAppData; package folder unchanged |
+| Windows Setup optional map package with another account's administrator credentials | The pinned ZIP is installed as the read-only `{app}/maps/tiles/extension` fallback, without a doubled `extension/` directory. Multiple standard users discover its map, search DB and native helpers. Settings installs remain user-scoped and unchanged. |
+| Windows Setup, optional map download/extraction failure, all three languages | Native retry/cancel works; an incomplete selected component is identified on the final page, disables automatic launch and returns exit code 1. No managed user directory or pending/backup install is changed. |
 | Windows, Chinese user path and TEMP on another volume | Extraction/staging uses target volume; no rename across volumes or path-length failure |
 | Windows, offline official ZIP | No network; hash verification, installation, restart, map rendering and place search succeed |
 | Windows VPN/TUN, GitHub or release asset host fails to resolve | Details identify the failed host and DNS code. Download in Browser opens the official asset and offers Install from File. Import the archive and verify map rendering and search. |

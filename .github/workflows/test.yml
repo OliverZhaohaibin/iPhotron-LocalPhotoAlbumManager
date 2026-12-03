@@ -329,6 +329,16 @@ jobs:
         if: runner.os == 'Linux'
         run: python -c "from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink"
 
+      - name: Install Inno Setup for Windows installer compiler tests
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco upgrade innosetup --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed.' }
+          $compiler = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup*\ISCC.exe", "$env:ProgramFiles\Inno Setup*\ISCC.exe" -ErrorAction SilentlyContinue | Sort-Object { $_.VersionInfo.FileMajorPart }, { $_.VersionInfo.FileMinorPart }, { $_.VersionInfo.FileBuildPart } -Descending | Select-Object -First 1
+          if (-not $compiler) { throw 'ISCC.exe was not installed.' }
+          $compiler.DirectoryName >> $env:GITHUB_PATH
+
       - name: Run cross-platform startup contracts
         env:
           QT_QPA_PLATFORM: offscreen
@@ -345,6 +355,7 @@ jobs:
           tests/test_library_bind_double_scan.py
           tests/test_startup_benchmark.py
           tests/test_windows_packaging.py
+          tests/test_windows_installer.py
 
   detail-gpu-first-contracts:
     strategy:

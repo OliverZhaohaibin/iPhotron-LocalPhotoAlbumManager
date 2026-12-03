@@ -78,10 +78,12 @@ Name: "downloadmapextension"; Description: "{cm:MapTask}"; GroupDescription: "{c
 Name: "downloadrecognition"; Description: "{cm:RecognitionTask}"; GroupDescription: "{cm:OptionalDownloads}"; Flags: unchecked
 
 [Files]
+; InitializeWizard reads these before the wizard is visible. Keep them first
+; and outside the large solid-compressed application stream.
+Source: "{#ProjectRoot}\docs\picture\without_extension.png"; Flags: dontcopy noencryption nocompression
+Source: "{#ProjectRoot}\docs\picture\maps_extension.png"; Flags: dontcopy noencryption nocompression
 ; Copy the complete standalone tree, including native DLLs, QSBs and catalogs.
 Source: "{#StandaloneDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "{#ProjectRoot}\docs\picture\without_extension.png"; Flags: dontcopy
-Source: "{#ProjectRoot}\docs\picture\maps_extension.png"; Flags: dontcopy
 ; These are immutable package fallbacks shared by all Windows users. Never
 ; write an elevated Setup account's LocalAppData or touch managed user installs.
 ; ZIPs are verified before extraction; Inno owns errors and uninstall tracking.
@@ -303,6 +305,7 @@ procedure InitializeWizard;
 begin
   // The language has been selected before the localized wizard is initialized.
   ShowUpgradeNotice;
+  Log('Initializing installation wizard preview resources.');
   WizardForm.TasksList.MinItemHeight := ScaleY(24);
   WizardForm.TasksList.Offset := ScaleX(12);
   WizardForm.RunList.MinItemHeight := ScaleY(24);
@@ -336,6 +339,7 @@ begin
   WithImage.Parent := WizardForm.SelectTasksPage;
   WithImage.Stretch := True;
   WithImage.PngImage.LoadFromFile(ExpandConstant('{tmp}\maps_extension.png'));
+  Log('Installation wizard preview resources ready.');
 end;
 
 procedure CurPageChanged(CurPageID: Integer);

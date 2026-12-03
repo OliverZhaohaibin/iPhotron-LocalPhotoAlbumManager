@@ -2456,7 +2456,10 @@ def test_pet_summaries_expose_profile_species_and_sort_stable_first(
     assert [summary.pet_id for summary in service.list_pets()] == ["pet-stable"]
 
 
-def test_pet_scan_session_replaces_stale_detections_for_same_asset_path(tmp_path: Path) -> None:
+@pytest.mark.parametrize("same_content", [False, True])
+def test_pet_scan_session_replaces_only_same_content_at_reused_path(
+    tmp_path: Path, same_content: bool
+) -> None:
     repository = PetRepository(tmp_path / "pet_index.db", tmp_path / "pet_state.db")
     old_detection = replace(
         _detection(detection_id="old", asset_id="asset-old", pet_id="pet-old"),
@@ -2474,15 +2477,16 @@ def test_pet_scan_session_replaces_stale_detections_for_same_asset_path(tmp_path
         sample_count=1,
     )
     repository.replace_all([old_detection], [old_pet])
+    new_asset_id = "asset-old" if same_content else "asset-new"
     new_detection = replace(
-        _detection(detection_id="new", asset_id="asset-new"),
+        _detection(detection_id="new", asset_id=new_asset_id),
         asset_rel="album/shared.jpg",
     )
     session = PetScanSession()
     session.stage_detection_results(
         [
             DetectedAssetPets(
-                asset_id="asset-new",
+                asset_id=new_asset_id,
                 asset_rel="album/shared.jpg",
                 detections=[new_detection],
             )
@@ -2495,7 +2499,9 @@ def test_pet_scan_session_replaces_stale_detections_for_same_asset_path(tmp_path
         existing_detections=repository.get_all_detections(),
     )
 
-    assert [detection.asset_id for detection in detections] == ["asset-new"]
+    assert {detection.detection_id for detection in detections} == (
+        {"new"} if same_content else {"old", "new"}
+    )
 
 
 def test_pet_batch_revalidates_people_overlaps_inside_serialized_commit(tmp_path: Path) -> None:

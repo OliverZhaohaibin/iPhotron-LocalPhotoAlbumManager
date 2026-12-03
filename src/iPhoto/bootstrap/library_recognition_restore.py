@@ -39,7 +39,11 @@ def restore_saved_statuses(
         str(row["id"])
         for row in rows
         if row.get("id")
-        and (str(row.get("rel")) not in existing or existing[str(row.get("rel"))].get("is_deleted"))
+        and (
+            (previous := existing.get(str(row.get("rel")))) is None
+            or previous.get("is_deleted")
+            or str(previous.get("id") or "") != str(row["id"])
+        )
     }
     if not returning:
         return rows

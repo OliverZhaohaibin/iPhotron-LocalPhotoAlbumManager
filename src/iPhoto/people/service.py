@@ -1099,9 +1099,9 @@ class PeopleService:
                 eligible_ids = valid_ids.intersection(assets_by_person.get(summary.person_id, ()))
                 cover_asset_id, thumbnail_path = next(
                     (
-                        (asset_id, path)
-                        for asset_id, path in candidates.get(summary.person_id, ())
-                        if asset_id in eligible_ids
+                        (candidate.asset_id, candidate.thumbnail_path)
+                        for candidate in candidates.get(summary.person_id, ())
+                        if candidate.asset_id in eligible_ids
                     ),
                     (None, None),
                 )

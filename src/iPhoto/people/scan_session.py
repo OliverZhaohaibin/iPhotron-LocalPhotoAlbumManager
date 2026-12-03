@@ -19,14 +19,12 @@ class FaceScanSession:
 
     def __init__(self) -> None:
         self._faces_by_asset_id: dict[str, list[FaceRecord]] = {}
-        self._asset_rel_by_asset_id: dict[str, str] = {}
 
     def has_staged_changes(self) -> bool:
         return bool(self._faces_by_asset_id)
 
     def clear(self) -> None:
         self._faces_by_asset_id.clear()
-        self._asset_rel_by_asset_id.clear()
 
     def stage_detection_results(
         self,
@@ -44,7 +42,6 @@ class FaceScanSession:
                 retry_ids.append(asset_id)
                 continue
             self._faces_by_asset_id[asset_id] = list(item.faces)
-            self._asset_rel_by_asset_id[asset_id] = str(item.asset_rel or "")
             done_ids.append(asset_id)
         return done_ids, retry_ids
 
@@ -69,22 +66,16 @@ class FaceScanSession:
         """
 
         staged_asset_ids = set(self._faces_by_asset_id)
-        staged_asset_rels = {
-            asset_rel for asset_rel in self._asset_rel_by_asset_id.values() if asset_rel
-        }
 
         if existing_faces is None:
             existing_faces = repository.get_all_faces()
 
         state_repository = repository.state_repository
+        # A reused path must retain the previous content's history for restore.
         auto_faces = [
             face
             for face in existing_faces
-            if (
-                not face.is_manual
-                and face.asset_id not in staged_asset_ids
-                and face.asset_rel not in staged_asset_rels
-            )
+            if not face.is_manual and face.asset_id not in staged_asset_ids
         ]
         for faces in self._faces_by_asset_id.values():
             auto_faces.extend(faces)

@@ -354,10 +354,12 @@ def test_person_cover_candidates_preserve_order_across_sqlite_chunks(
 
     candidates = repository.get_person_cover_candidates(["person-a"])["person-a"]
 
-    assert [asset_id for asset_id, _path in candidates] == expected_order
-    assert [path for _asset_id, path in candidates] == [
+    assert [candidate.asset_id for candidate in candidates] == expected_order
+    assert [candidate.thumbnail_path for candidate in candidates] == [
         (tmp_path / f"thumbnails/{face_id}.jpg").resolve() for face_id in expected_order
     ]
+    assert [candidate.annotation_id for candidate in candidates] == expected_order
+    assert all(candidate.source_kind == "person" for candidate in candidates)
     assert set(repository.get_asset_ids_by_person("person-a")) == set(expected_order)
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 
@@ -73,6 +74,14 @@ class PersonSummary:
     evidence_asset_count: int = 0
     promotion_state: str = "legacy_visible"
     cover_asset_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class IdentityCoverCandidate:
+    asset_id: str
+    thumbnail_path: Path
+    source_kind: Literal["person", "pet"]
+    annotation_id: str
 
 
 @dataclass(frozen=True)

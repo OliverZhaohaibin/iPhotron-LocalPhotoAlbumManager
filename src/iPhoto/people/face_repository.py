@@ -39,6 +39,7 @@ from iPhoto.recognition.restore_snapshot import (
 from .records import (
     AssetFaceAnnotation,
     FaceRecord,
+    IdentityCoverCandidate,
     IdentityGroupMember,
     ManualFaceRecord,
     PeopleGroupRecord,
@@ -910,7 +911,7 @@ class FaceRepository:
 
     def get_person_cover_candidates(
         self, person_ids: Iterable[str], *, identity_kind: str = "person"
-    ) -> dict[str, list[tuple[str, Path]]]:
+    ) -> dict[str, list[IdentityCoverCandidate]]:
         """Read fallback crops in a batch without loading face embeddings."""
         effective_rows = self._effective_identity_annotation_rows(
             IdentityGroupMember(identity_kind, person_id) for person_id in _unique_person_ids(person_ids)
@@ -951,16 +952,26 @@ class FaceRepository:
                 str(row["face_id"]),
             )
         )
-        candidates: dict[str, list[tuple[str, Path]]] = defaultdict(list)
+        candidates: dict[str, list[IdentityCoverCandidate]] = defaultdict(list)
         for row in rows:
             candidates[person_by_face_id[str(row["face_id"])]].append(
-                (str(row["asset_id"]), (self._db_path.parent / row["thumbnail_path"]).resolve())
+                IdentityCoverCandidate(
+                    asset_id=str(row["asset_id"]),
+                    thumbnail_path=(self._db_path.parent / row["thumbnail_path"]).resolve(),
+                    source_kind="person",
+                    annotation_id=str(row["face_id"]),
+                )
             )
         if self._state_repo is not None:
             for face in self._state_repo.get_manual_faces_by_ids(face_ids):
                 if face.thumbnail_path:
                     candidates[person_by_face_id[face.face_id]].append(
-                        (face.asset_id, (self._db_path.parent / face.thumbnail_path).resolve())
+                        IdentityCoverCandidate(
+                            asset_id=face.asset_id,
+                            thumbnail_path=(self._db_path.parent / face.thumbnail_path).resolve(),
+                            source_kind="person",
+                            annotation_id=face.face_id,
+                        )
                     )
         person_by_detection_id = {
             annotation_id: person_id
@@ -983,7 +994,12 @@ class FaceRepository:
                 pet_rows.sort(key=lambda row: (-float(row["confidence"]), -int(row["area"]), str(row["detection_id"])))
                 for row in pet_rows:
                     candidates[person_by_detection_id[str(row["detection_id"])]].append(
-                        (str(row["asset_id"]), (pet_db.parent / row["thumbnail_path"]).resolve())
+                        IdentityCoverCandidate(
+                            asset_id=str(row["asset_id"]),
+                            thumbnail_path=(pet_db.parent / row["thumbnail_path"]).resolve(),
+                            source_kind="pet",
+                            annotation_id=str(row["detection_id"]),
+                        )
                     )
         return dict(candidates)
 

@@ -91,6 +91,104 @@ def _returning_status(root, kind, asset="a"):
 
 
 @pytest.mark.parametrize("kind", ["pet", "face"])
+@pytest.mark.parametrize("replacement_empty", [False, True])
+def test_reused_path_preserves_identity_history_after_cache_loss(
+    tmp_path, monkeypatch, kind, replacement_empty
+):
+    assets = get_global_repository(tmp_path)
+    assets.write_rows([_row()])
+    session = create_headless_library_session(tmp_path)
+    try:
+        assert _submit(session, kind, detections=[_detection(kind)])
+        repo = _repository(session, kind)
+        facts = repo.get_all_detections() if kind == "pet" else repo.get_all_faces()
+        identity = facts[0].pet_id if kind == "pet" else facts[0].person_id
+        service = session.pets if kind == "pet" else session.people
+        rename = service.rename_pet if kind == "pet" else service.rename_cluster
+        assert rename(identity, "Saved identity")
+
+        assets.append_rows([dict(_row("b"), rel="a.jpg")])
+        replacement = [] if replacement_empty else [
+            replace(_detection(kind, "b"), asset_rel="a.jpg")
+        ]
+        if kind == "pet":
+            assert service.coordinator.submit_detected_batch(
+                [DetectedAssetPets("b", "a.jpg", replacement)], distance_threshold=0.1
+            )
+        else:
+            assert service.coordinator.submit_detected_batch(
+                [DetectedAssetFaces("b", "a.jpg", replacement)],
+                distance_threshold=0.6,
+                min_samples=1,
+            )
+        with closing(repo.state_repository._connect()) as state:
+            table = "restore_pet_detections" if kind == "pet" else "restore_faces"
+            assert state.execute(
+                f"SELECT 1 FROM {table} WHERE asset_id = 'a'"
+            ).fetchone()
+        path = repo.db_path
+    finally:
+        session.shutdown()
+
+    _remove_cache(path)
+
+    def forbid_inference(*args, **kwargs):
+        pytest.fail("returning media must reuse its original recognition records")
+
+    monkeypatch.setattr("iPhoto.people.pipeline.FaceClusterPipeline.__init__", forbid_inference)
+    monkeypatch.setattr("iPhoto.pets.pipeline.PetClusterPipeline.__init__", forbid_inference)
+    session = create_headless_library_session(tmp_path)
+    try:
+        service = session.pets if kind == "pet" else session.people
+        service.prepare_projection_read()
+        assets.merge_scan_rows(
+            restore_saved_statuses(tmp_path, [dict(_row(), rel="returned.jpg")], assets)
+        )
+        assert assets.get_rows_by_ids(["a"])["a"][f"{kind}_status"] == "done"
+        ids = service.pet_asset_ids(identity) if kind == "pet" else service.cluster_asset_ids(identity)
+        assert "a" in ids
+        summaries = service.list_pets() if kind == "pet" else service.list_clusters()
+        assert any(row.name == "Saved identity" for row in summaries)
+    finally:
+        session.shutdown()
+
+
+@pytest.mark.parametrize("kind", ["pet", "face"])
+def test_returning_content_reuses_completion_at_replaced_path(tmp_path, kind):
+    assets = get_global_repository(tmp_path)
+    assets.write_rows([_row()])
+    session = create_headless_library_session(tmp_path)
+    try:
+        assert _submit(session, kind)
+        assets.append_rows([dict(_row("b"), rel="a.jpg")])
+        assets.merge_scan_rows(restore_saved_statuses(tmp_path, [_row()], assets))
+        assert assets.get_rows_by_ids(["a"])["a"][f"{kind}_status"] == "done"
+        # A new content ID at the same path cannot inherit A's completion.
+        assets.merge_scan_rows(
+            restore_saved_statuses(tmp_path, [dict(_row("c"), rel="a.jpg")], assets)
+        )
+        assert assets.get_rows_by_ids(["c"])["c"][f"{kind}_status"] == "pending"
+    finally:
+        session.shutdown()
+
+
+@pytest.mark.parametrize("kind", ["pet", "face"])
+def test_active_unchanged_content_does_not_reuse_prior_completion(tmp_path, kind):
+    assets = get_global_repository(tmp_path)
+    assets.write_rows([_row()])
+    session = create_headless_library_session(tmp_path)
+    try:
+        assert _submit(session, kind)
+        update = assets.update_pet_status if kind == "pet" else assets.update_face_status
+        update("a", "retry")
+        prepared = restore_saved_statuses(tmp_path, [_row()], assets)
+        assert prepared[0][f"{kind}_status"] == "pending"
+        assert "_recognition_restore" not in prepared[0]
+    finally:
+        session.shutdown()
+
+
+@pytest.mark.parametrize("kind", ["pet", "face"])
 def test_retry_retains_observations_without_restoring_done(tmp_path, kind):
     assets = get_global_repository(tmp_path)
     assets.write_rows([_row()])

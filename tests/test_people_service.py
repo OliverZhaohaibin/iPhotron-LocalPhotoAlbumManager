@@ -891,6 +891,94 @@ def test_pet_identity_with_only_assigned_faces_survives_without_native_pet_membe
     assert people.has_pet("P")
 
 
+@pytest.mark.parametrize("custom_cover", [False, True])
+def test_pet_fallback_cover_deletes_only_displayed_detection(
+    recognition_edit_library, custom_cover
+) -> None:
+    root, _people, pets, _edits, _merges = recognition_edit_library
+    repository = pets.repository()
+    detections = [
+        replace(row, thumbnail_path="thumbnails/original.png") if row.detection_id == "DP"
+        else row
+        for row in repository.get_all_detections()
+    ]
+    fallback = replace(
+        _pet_detection_record(
+            detection_id="DP2", asset_id="other-a", asset_rel="other-a.jpg", pet_id="P"
+        ),
+        thumbnail_path="thumbnails/fallback.png",
+    )
+    repository.replace_all(
+        [*detections, fallback],
+        [
+            replace(row, detection_count=2, sample_count=2) if row.pet_id == "P" else row
+            for row in repository.get_all_pet_records()
+        ],
+    )
+    if custom_cover:
+        assert pets.set_pet_cover("P", "DP")
+    saved_cover = repository.state_repository.get_cover("P")
+    assets = get_global_repository(root)
+    with assets.transaction() as conn:
+        conn.execute("UPDATE assets SET is_deleted = 1 WHERE id = 'pet-photo'")
+
+    summary = next(row for row in pets.list_pets(include_candidates=True) if row.pet_id == "P")
+    assert summary.cover_asset_id == "other-a"
+    assert summary.thumbnail_path == repository.db_path.parent / fallback.thumbnail_path
+    assert summary.key_detection_id == "DP2"
+    assert repository.state_repository.get_cover("P") == saved_cover
+    assert pets.delete_detection(summary.key_detection_id, expected_pet_id="P")
+    assert repository.get_detection("DP") is not None
+    assert repository.get_detection("DP2") is None
+    assert repository.state_repository.get_rejected_pet_keys([fallback.pet_key]) == {
+        fallback.pet_key
+    }
+
+
+@pytest.mark.parametrize("face_fallback", [False, True])
+def test_pet_fallback_to_face_or_empty_cover_disables_detection_delete(
+    recognition_edit_library, face_fallback
+) -> None:
+    from iPhoto.domain.recognition_edits import RecognitionEditStatus
+
+    root, people, pets, edits, _merges = recognition_edit_library
+    repository = pets.repository()
+    repository.replace_all(
+        [
+            replace(row, thumbnail_path="thumbnails/original.png") if row.detection_id == "DP"
+            else row
+            for row in repository.get_all_detections()
+        ],
+        repository.get_all_pet_records(),
+    )
+    if face_fallback:
+        face_repository = people.repository()
+        face_repository.replace_all(
+            [
+                replace(row, thumbnail_path="thumbnails/fallback.png") if row.face_id == "FA2"
+                else row
+                for row in face_repository.get_all_faces()
+            ],
+            face_repository.get_all_person_records(),
+        )
+        assert edits.reassign_annotation(
+            _edit_request(people, "other-a", "FA2", "pet:P")
+        ).status == RecognitionEditStatus.CHANGED
+    assets = get_global_repository(root)
+    with assets.transaction() as conn:
+        conn.execute("UPDATE assets SET is_deleted = 1 WHERE id = 'pet-photo'")
+
+    summary = next(row for row in pets.list_pets(include_candidates=True) if row.pet_id == "P")
+    assert summary.key_detection_id == ""
+    if face_fallback:
+        assert summary.cover_asset_id == "other-a"
+        assert summary.thumbnail_path == face_repository.db_path.parent / "thumbnails/fallback.png"
+    else:
+        assert summary.cover_asset_id is None
+        assert summary.thumbnail_path is None
+    assert repository.get_detection("DP") is not None
+
+
 def test_shutdown_cancels_bulk_restore_and_next_session_recovers(tmp_path, monkeypatch) -> None:
     import threading
     import time

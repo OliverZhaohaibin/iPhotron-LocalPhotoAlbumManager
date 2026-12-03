@@ -516,15 +516,23 @@ class PetService:
         result = []
         for summary in summaries:
             cover_id, thumbnail = summary.cover_asset_id, summary.thumbnail_path
+            detection_id = summary.key_detection_id
             if summary.pet_id in invalid:
                 eligible = valid_ids.intersection(assets_by_pet.get(summary.pet_id, ()))
-                cover_id, thumbnail = next(
+                candidate = next(
                     (
-                        (asset_id, path)
-                        for asset_id, path in candidates.get(summary.pet_id, ())
-                        if asset_id in eligible
+                        candidate
+                        for candidate in candidates.get(summary.pet_id, ())
+                        if candidate.asset_id in eligible
                     ),
-                    (None, None),
+                    None,
+                )
+                cover_id = candidate.asset_id if candidate is not None else None
+                thumbnail = candidate.thumbnail_path if candidate is not None else None
+                detection_id = (
+                    candidate.annotation_id
+                    if candidate is not None and candidate.source_kind == "pet"
+                    else ""
                 )
             result.append(
                 replace(
@@ -534,6 +542,7 @@ class PetService:
                     ),
                     cover_asset_id=cover_id,
                     thumbnail_path=thumbnail,
+                    key_detection_id=detection_id,
                 )
             )
         return result

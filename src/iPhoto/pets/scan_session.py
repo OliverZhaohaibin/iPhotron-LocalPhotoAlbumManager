@@ -39,19 +39,16 @@ class PetScanSession:
         existing_detections: list[PetDetectionRecord],
     ) -> tuple[list[PetDetectionRecord], list[PetRecord]]:
         done_asset_ids = {result.asset_id for result in self._staged_results if result.asset_id}
-        done_asset_rels = {
-            str(result.asset_rel or "") for result in self._staged_results if result.asset_rel
-        }
         staged_detections = [
             detection
             for result in self._staged_results
             for detection in result.detections
         ]
+        # Match the incremental writer: only the same content ID replaces facts.
         retained = [
             detection
             for detection in existing_detections
             if detection.asset_id not in done_asset_ids
-            and detection.asset_rel not in done_asset_rels
         ]
         all_detections = retained + staged_detections
         return self.build_snapshot_from_detections(

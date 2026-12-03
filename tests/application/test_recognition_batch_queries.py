@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import Mock
 
-from iPhoto.people.records import PersonSummary
+from iPhoto.people.records import IdentityCoverCandidate, PersonSummary
 from iPhoto.people.service import PeopleService
 from iPhoto.pets.records import PetSummary
 from iPhoto.pets.service import PetService
@@ -58,8 +58,13 @@ def test_people_cover_fallback_is_batched_for_100_identities() -> None:
     }
     repository.get_person_cover_candidates.return_value = {
         f"person-{index}": [
-            (f"asset-{index}-deleted", Path(f"/crops/deleted-{index}.jpg")),
-            (f"asset-{index}-active", Path(f"/crops/active-{index}.jpg")),
+            IdentityCoverCandidate(
+                f"asset-{index}-{state}",
+                Path(f"/crops/{state}-{index}.jpg"),
+                "person",
+                f"face-{index}-{state}",
+            )
+            for state in ("deleted", "active")
         ]
         for index in range(100)
     }

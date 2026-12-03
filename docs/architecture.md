@@ -478,10 +478,14 @@ records or durable covers remain protected by candidate-based cleanup.
 Returning unchanged media reuses the saved completion and original identities,
 including after restart or runtime snapshot removal. In-app Restore and external
 reappearance use the same content-ID rule; a filename alone cannot restore an
-identity. Dashboard refresh is requested immediately after committed asset
-availability changes, without the regular 500 ms debounce, recognition models,
-or a whole-library scan. Missing crops initially use placeholders and are rebuilt
-on the cover worker from saved geometry. A restored active pinned gallery also
+identity. Recognition scan replacement is scoped to content IDs: reusing a path
+for different media preserves the former content's native facts and completion
+for a later return. A returning ID can reuse its saved completion even when the
+destination path still indexes another ID. Dashboard refresh is requested
+immediately after committed asset availability changes, without the regular
+500 ms debounce, recognition models, or a whole-library scan. Missing crops
+initially use placeholders and are rebuilt on the cover worker from saved
+geometry. A restored active pinned gallery also
 refreshes without reopening its entry. Legacy assets lacking trusted automatic
 completion evidence retain the existing pending/worker activation policy.
 

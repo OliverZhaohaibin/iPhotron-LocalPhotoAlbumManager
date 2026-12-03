@@ -6,7 +6,7 @@ import os
 import re
 import shutil
 import subprocess
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import pytest
 
@@ -132,6 +132,47 @@ def _download_entries(script):
         for line in files.splitlines()
         if line.startswith("Source:") and " download " in line
     }
+
+
+def test_previsible_resources_precede_the_payload_and_are_stored_without_compression():
+    script = _installer_script()
+    initialize = script.split("procedure InitializeWizard;", 1)[1].split(
+        "procedure CurPageChanged", 1
+    )[0]
+    temporary_names = set(re.findall(r"ExtractTemporaryFile\('([^']+)'\)", initialize))
+    assert temporary_names
+    files = script.split("[Files]", 1)[1].split("[Icons]", 1)[0]
+    entries = [line for line in files.splitlines() if line.startswith("Source:")]
+    payload_index = next(i for i, line in enumerate(entries) if "{#StandaloneDir}\\*" in line)
+    for name in temporary_names:
+        index, entry = next(
+            (i, line)
+            for i, line in enumerate(entries)
+            if PureWindowsPath(re.search(r'Source: "([^"]+)"', line)[1]).name == name
+        )
+        assert index < payload_index, f"{name} would require decoding the preceding app payload"
+        flags = set(re.search(r"Flags: ([^;]+)", entry)[1].split())
+        assert {"dontcopy", "noencryption", "nocompression"} <= flags
+    assert "SolidCompression=yes" in script
+    assert "nocompression" not in entries[payload_index]
+    assert "solidbreak" not in entries[payload_index]
+
+
+def test_previsible_bitmap_work_stays_bounded():
+    from PIL import Image
+
+    script = _installer_script()
+    initialize = script.split("procedure InitializeWizard;", 1)[1].split(
+        "procedure CurPageChanged", 1
+    )[0]
+    names = set(re.findall(r"ExtractTemporaryFile\('([^']+)'\)", initialize))
+    pictures = [ROOT / "docs/picture" / name for name in names]
+    assert sum(path.stat().st_size for path in pictures) <= 2 * 1024 * 1024
+    pixels = 0
+    for path in pictures:
+        with Image.open(path) as bitmap:
+            pixels += bitmap.width * bitmap.height
+    assert pixels <= 8_000_000
 
 
 def test_upgrade_detection_uses_the_installer_app_id_and_both_registry_views():

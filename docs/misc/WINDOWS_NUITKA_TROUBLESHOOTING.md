@@ -147,6 +147,12 @@ The entries below describe possible build errors, not outstanding missing files.
 - **External tools unavailable after install:** verify ExifTool and FFmpeg on
   the target user's `PATH`. The installer does not unpack tool ZIPs or edit
   PATH. PyExifTool alone does not provide the ExifTool executable.
+- **Long interval with no visible wizard after language selection or accepting
+  overwrite:** check startup PNG ordering and flags in `[Files]`. With solid
+  compression, `ExtractTemporaryFile` must decode preceding payload data before
+  reaching a later resource. Keep pre-visible PNGs first and uncompressed;
+  inspect the preview-initialization timestamps in the setup log. This is a
+  pre-show installer delay, not a visible blank app window.
 
 Use `/LOG=setup.log` for installation diagnostics. Packaging compiler tests
 build fixture installers only; they never install or run the packaged app.

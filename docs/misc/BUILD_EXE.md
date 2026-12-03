@@ -491,6 +491,15 @@ The wrapper packages existing output; it does not run Nuitka or prove that the
 output is current. Retain the Nuitka manifest and recognition reports alongside
 the installer as release evidence.
 
+The small PNGs read by `InitializeWizard` are the first `[Files]` entries,
+stored with `dontcopy noencryption nocompression`. Keep them ahead of the
+standalone tree: extracting a later file from a solid stream would first
+decode the preceding application payload while the wizard is still invisible.
+The app itself retains LZMA2 solid compression. The pre-visible bitmap budget
+is 2 MiB of stored files and 8 million decoded pixels in total, checked by
+`tests/test_windows_installer.py`. Setup logs preview initialization after any
+upgrade confirmation and logs completion after loading the images.
+
 Paths are resolved from the repository root, including when launched from a
 different working directory. For a custom build/compiler:
 
@@ -602,6 +611,10 @@ Before release, use an isolated Windows account/library to check:
 1. Fresh install: check all three language choices, translated license pages,
    optional shortcut, normal user launch, and silent install
    (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=setup.log`).
+   With a real full-size payload, measure language-dialog dismissal to the
+   first visible wizard window; repeat for upgrade Yes and No from confirmation
+   dismissal. Use cold/warm runs and check the preview-initialization log span.
+   No payload-sized decompression may occur in that pre-visible interval.
 2. Upgrade an installation with the same AppId; check directory reuse,
    application version, and preservation of library/settings/extension data.
    Verify detection for HKLM/HKCU registrations in both registry views, one

@@ -539,6 +539,15 @@ The installer requires Windows 10+ on x64-compatible systems and administrator
 rights. It preserves the original `EDABED0E-8055-45E6-9841-2A1FFA1C0573` AppId
 and historical `Program Files\iPhoto` default, allowing Inno to reuse an
 existing installation directory. Keep that AppId stable across releases.
+Setup checks the matching uninstall registration in HKLM/HKCU, in both
+32-bit and 64-bit views, using a key derived from the declared AppId. After
+language selection, an existing installation produces a localized notice that
+the selected folder's application files will be replaced by the incoming
+version while libraries/settings remain intact. This is informational: same
+version reinstalls are not incorrectly described as a newer-version upgrade.
+Silent installations log detection without displaying that notice.
+Directory reuse remains Inno's native matching-install behavior; this notice
+does not force a directory change or migrate the installation scope.
 Setup creates a Start menu shortcut and offers an optional desktop shortcut;
 the final launch runs as the original user and is skipped for silent installs.
 `.ipo` sidecars are not registered as shell-open documents because the GUI
@@ -590,6 +599,10 @@ Before release, use an isolated Windows account/library to check:
    (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=setup.log`).
 2. Upgrade an installation with the same AppId; check directory reuse,
    application version, and preservation of library/settings/extension data.
+   Verify detection for HKLM/HKCU registrations in both registry views, one
+   notice in each selected language, and no notice on a fresh machine. Repeat
+   a same-version reinstall and a silent upgrade; silent runs must not wait
+   for a confirmation dialog.
 3. Photo/video/Live Photo rendering, offline geocoding, translations, and
    ExifTool/FFmpeg discovery with the target user's tool installation.
 4. Online and offline Maps/People & Pets installation using the

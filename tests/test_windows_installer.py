@@ -134,6 +134,40 @@ def _download_entries(script):
     }
 
 
+def test_upgrade_detection_uses_the_installer_app_id_and_both_registry_views():
+    script = _installer_script()
+    identifiers = re.findall(r"\{[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\}", script)
+    assert identifiers == ["{EDABED0E-8055-45E6-9841-2A1FFA1C0573}"]
+    detector = script.split("function HasExistingInstallation()", 1)[1].split(
+        "procedure ShowUpgradeNotice", 1
+    )[0]
+    assert "ExpandConstant('{#SetupSetting(\"AppId\")}_is1')" in detector
+    views = re.findall(r"RegKeyExists\((HK\w+), UninstallKey\)", detector)
+    assert set(views) == {"HKLM32", "HKCU32", "HKLM64", "HKCU64"}
+    assert detector.index("if IsWin64 then") < detector.index("RegKeyExists(HKLM64")
+    assert "UsePreviousAppDir=yes" in script
+
+
+def test_upgrade_notice_runs_after_language_selection_and_skips_silent_dialogs():
+    script = _installer_script()
+    wizard = script.split("procedure InitializeWizard;", 1)[1].split("procedure CurPageChanged", 1)[
+        0
+    ]
+    assert "ShowUpgradeNotice;" in wizard
+    notice = script.split("procedure ShowUpgradeNotice;", 1)[1].split(
+        "function CanLaunchApplication", 1
+    )[0]
+    assert notice.index("if not HasExistingInstallation() then Exit;") < notice.index("Log(")
+    assert notice.index("if not WizardSilent then") < notice.index("SuppressibleMsgBox(")
+    assert "FmtMessage(CustomMessage('UpgradeNotice'), ['{#MyAppVersion}'])" in notice
+    assert "mbInformation, MB_OK, IDOK" in notice
+    translations = re.findall(
+        r"^(english|chinesesimp|german)\.UpgradeNotice=(.+)$", script, re.MULTILINE
+    )
+    assert {language for language, _ in translations} == {"english", "chinesesimp", "german"}
+    assert all(message.count("%1") == 1 for _, message in translations)
+
+
 def test_optional_archives_match_the_runtime_release_contracts():
     from iPhoto.infrastructure.services.map_extension_packages import PACKAGES
 

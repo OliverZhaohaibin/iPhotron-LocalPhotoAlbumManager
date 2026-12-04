@@ -351,6 +351,9 @@ class AlbumSidebar(QWidget):
 
         self._model.refresh()
 
+    def refresh_recognition_items(self, event: object) -> None:
+        self._model.refresh_recognition_items(event)
+
     def retranslate_ui(self) -> None:
         """Refresh translated sidebar chrome and model display labels."""
 

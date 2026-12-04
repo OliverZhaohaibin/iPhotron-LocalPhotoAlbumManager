@@ -1085,19 +1085,21 @@ class DesktopCoordinatorRuntime(QObject):
 
     def _handle_people_snapshot_sidebar_refresh(self, event: object) -> None:
         library_root = self._context.library.root()
-        if library_root is not None and getattr(event, "library_root", None) == library_root:
-            prune_kwargs: dict[str, object] = {
-                "person_ids": tuple(getattr(event, "changed_person_ids", ()) or ()),
-                "group_ids": tuple(getattr(event, "changed_group_ids", ()) or ()),
-                "person_redirects": dict(getattr(event, "person_redirects", {}) or {}),
-                "group_redirects": dict(getattr(event, "group_redirects", {}) or {}),
-            }
-            if hasattr(event, "changed_pet_ids"):
-                prune_kwargs["pet_ids"] = tuple(getattr(event, "changed_pet_ids", ()) or ())
-            if hasattr(event, "pet_redirects"):
-                prune_kwargs["pet_redirects"] = dict(getattr(event, "pet_redirects", {}) or {})
-            self._pinned_items_service.prune_missing_people_entities(library_root, **prune_kwargs)
-        self._window.ui.sidebar.refresh_tree_model()
+        if library_root is None or getattr(event, "library_root", None) != library_root:
+            return
+        prune_kwargs: dict[str, object] = {
+            "person_ids": tuple(getattr(event, "changed_person_ids", ()) or ()),
+            "group_ids": tuple(getattr(event, "changed_group_ids", ()) or ()),
+            "person_redirects": dict(getattr(event, "person_redirects", {}) or {}),
+            "group_redirects": dict(getattr(event, "group_redirects", {}) or {}),
+        }
+        if hasattr(event, "changed_pet_ids"):
+            prune_kwargs["pet_ids"] = tuple(getattr(event, "changed_pet_ids", ()) or ())
+        if hasattr(event, "pet_redirects"):
+            prune_kwargs["pet_redirects"] = dict(getattr(event, "pet_redirects", {}) or {})
+        changed = self._pinned_items_service.prune_missing_people_entities(library_root, **prune_kwargs)
+        if not changed:
+            self._window.ui.sidebar.refresh_recognition_items(event)
         recognition = getattr(self, "_recognition", None)
         if recognition is not None:
             recognition.handle_snapshot_committed(event)

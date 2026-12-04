@@ -9,7 +9,7 @@ import pytest
 pytest.importorskip("PySide6", reason="PySide6 is required for sidebar tests", exc_type=ImportError)
 pytest.importorskip("PySide6.QtWidgets", reason="Qt widgets not available", exc_type=ImportError)
 
-from PySide6.QtCore import QSize
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionViewItem
 
@@ -28,6 +28,8 @@ from iPhoto.gui.ui.widgets.album_sidebar import AlbumSidebar
 from iPhoto.gui.ui.widgets.people_dashboard import PeopleDashboardWidget
 from iPhoto.gui.viewmodels.gallery_viewmodel import GalleryViewModel
 from iPhoto.library.runtime_controller import LibraryRuntimeController
+from iPhoto.people.index_coordinator import PeopleSnapshotEvent
+from iPhoto.pets.index_coordinator import PetSnapshotEvent
 from iPhoto.pets.records import PetSummary
 from iPhoto.settings.manager import SettingsManager
 
@@ -241,6 +243,110 @@ def test_programmatic_pinned_selection_can_emit_signal(
     assert len(emitted) == 1
     assert emitted[0].kind == kind
     assert emitted[0].item_id == item_id
+
+
+@pytest.mark.parametrize("kind", ["person", "pet", "group"])
+def test_recognition_updates_pin_labels_without_resetting_sidebar(
+    tmp_path: Path, qapp: QApplication, monkeypatch, kind: str,
+) -> None:
+    root = tmp_path / "Library"
+    root.mkdir()
+    manager = LibraryRuntimeController()
+    sidebar = None
+    name = ["Before"]
+    summary = lambda: SimpleNamespace(person_id="identity", pet_id="identity", group_id="identity", name=name[0])
+    people = SimpleNamespace(
+        list_clusters=lambda: [summary()], list_groups=lambda **_kwargs: [summary()],
+    )
+    monkeypatch.setattr(
+        "iPhoto.gui.ui.models.album_tree_model.resolve_people_service", lambda *_args, **_kwargs: people,
+    )
+    try:
+        manager.bind_path(root)
+        if kind == "pet":
+            manager._pet_service = SimpleNamespace(list_pets=lambda **_kwargs: [summary()])
+        pins = PinnedItemsService(_settings(tmp_path))
+        getattr(pins, f"pin_{kind}")("identity", "Saved", library_root=root)
+        sidebar = AlbumSidebar(manager)
+        sidebar.set_pinned_service(pins)
+        pin = pins.items_for_library(root)[0]
+        sidebar.select_pinned_item(pin)
+        model = sidebar.tree_model()
+        current_index = sidebar._tree.currentIndex()
+        resets = []
+        navigation = []
+        model.modelReset.connect(lambda: resets.append(True))
+        sidebar.pinnedItemSelected.connect(navigation.append)
+        assert model.data(current_index) == "Before"
+        name[0] = "After"
+
+        sidebar.refresh_recognition_items(SimpleNamespace(
+            library_root=root, **{f"changed_{kind}_ids": ("identity",)},
+        ))
+
+        assert model.data(current_index, Qt.ItemDataRole.DisplayRole) == "After"
+        assert sidebar._tree.currentIndex() == current_index
+        assert resets == []
+        assert navigation == []
+    finally:
+        if kind == "pet":
+            manager._pet_service = None
+        if sidebar is not None:
+            sidebar.close()
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("member_kind", ["person", "pet"])
+@pytest.mark.parametrize("custom_label", [False, True])
+def test_member_rename_refreshes_group_pin_without_resetting_sidebar(
+    tmp_path: Path, qapp: QApplication, monkeypatch, member_kind: str, custom_label: bool,
+) -> None:
+    root = tmp_path / "Library"
+    root.mkdir()
+    manager = LibraryRuntimeController()
+    sidebar = None
+    member_name = ["Alice"]
+    people = SimpleNamespace(
+        list_clusters=lambda: [],
+        list_groups=lambda **_kwargs: [SimpleNamespace(
+            group_id="group-ab", name=f"{member_name[0]} and Bob",
+        )],
+    )
+    monkeypatch.setattr(
+        "iPhoto.gui.ui.models.album_tree_model.resolve_people_service",
+        lambda *_args, **_kwargs: people,
+    )
+    try:
+        manager.bind_path(root)
+        pins = PinnedItemsService(_settings(tmp_path))
+        pins.pin_group("group-ab", "Alice and Bob", library_root=root)
+        if custom_label:
+            pins.rename_item(kind="group", item_id="group-ab", label="Family", library_root=root)
+        sidebar = AlbumSidebar(manager)
+        sidebar.set_pinned_service(pins)
+        sidebar.select_pinned_item(pins.items_for_library(root)[0])
+        model = sidebar.tree_model()
+        current_index = sidebar._tree.currentIndex()
+        resets = []
+        navigation = []
+        model.modelReset.connect(lambda: resets.append(True))
+        sidebar.pinnedItemSelected.connect(navigation.append)
+        assert model.data(current_index) == ("Family" if custom_label else "Alice and Bob")
+
+        member_name[0] = "Alicia"
+        event_type = PeopleSnapshotEvent if member_kind == "person" else PetSnapshotEvent
+        sidebar.refresh_recognition_items(event_type(
+            library_root=root, revision=1, **{f"changed_{member_kind}_ids": ("member-a",)},
+        ))
+
+        assert model.data(current_index) == ("Family" if custom_label else "Alicia and Bob")
+        assert sidebar._tree.currentIndex() == current_index
+        assert resets == []
+        assert navigation == []
+    finally:
+        if sidebar is not None:
+            sidebar.close()
+        manager.shutdown()
 
 
 def test_sidebar_album_context_menu_offers_pin_and_unpin(tmp_path: Path, qapp: QApplication) -> None:

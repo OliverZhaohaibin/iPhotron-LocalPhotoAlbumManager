@@ -1360,6 +1360,31 @@ def test_info_panel_face_candidates_update_existing_avatars_without_rebuild(
     panel.close()
 
 
+def test_info_panel_promotes_pending_avatar_without_replacing_existing_widgets(qapp) -> None:
+    from iPhoto.people.repository import AssetFaceAnnotation
+
+    panel = InfoPanel()
+    existing = AssetFaceAnnotation("existing", "person-a", "Existing", 0, 0, 40, 40, 420, 320)
+    pending = replace(existing, face_id="person:pending-manual-1", display_name="Alice", is_manual=True)
+    panel.set_asset_faces([existing, pending])
+    existing_avatar, pending_avatar = panel._face_avatar_widgets()
+    assert not pending_avatar.isEnabled()
+    panel.move(123, 145)
+    geometry = panel.geometry()
+    panel._refresh_panel_geometry = Mock(wraps=panel._refresh_panel_geometry)
+
+    saved = replace(pending, face_id="person:saved-face")
+    panel.set_asset_faces([existing, saved], replacements={pending.face_id: saved.face_id})
+
+    assert panel._face_avatar_widgets() == [existing_avatar, pending_avatar]
+    assert pending_avatar.isEnabled()
+    assert pending_avatar._annotation is saved
+    assert panel.geometry() == geometry
+    panel._refresh_panel_geometry.reset_mock()
+    panel.set_asset_faces([existing, saved])
+    panel._refresh_panel_geometry.assert_not_called()
+
+
 def test_info_panel_face_avatar_highlight_toggles_with_menu_state(qapp: QApplication) -> None:
     from iPhoto.people.repository import AssetFaceAnnotation
 

@@ -947,6 +947,84 @@ def test_face_name_overlay_identity_suggestions_mix_people_and_pets(qapp) -> Non
     qapp.processEvents()
 
 
+def test_annotation_sync_preserves_manual_draft_and_existing_states(qapp) -> None:
+    _surface, _viewer, overlay = _make_overlay(qapp)
+    existing = _annotation(display_name="Existing")
+    overlay.set_annotations([existing])
+    state = overlay._states[existing.face_id]
+    overlay.start_manual_face()
+    editor = overlay._manual_editor
+    draft = overlay._manual_draft
+    editor.setText("Alice")
+    overlay.set_manual_face_busy(True)
+
+    overlay.sync_annotations([replace(existing, display_name="Updated")])
+
+    assert overlay._states[existing.face_id] is state
+    assert state.layout.label_text == "Updated"
+    assert overlay._manual_draft is draft
+    assert overlay._manual_editor is editor
+    assert editor.text() == "Alice"
+    assert not editor.isEnabled()
+
+
+@pytest.mark.parametrize("promotion_state", ["candidate", "confirmed"])
+@pytest.mark.parametrize("suggestion_refresh", ["unchanged", "renamed", "removed"])
+def test_annotation_refresh_preserves_explicit_identity_selection(
+    qapp, promotion_state: str, suggestion_refresh: str,
+) -> None:
+    _surface, _viewer, overlay = _make_overlay(qapp)
+    annotation = replace(_annotation(display_name="Alice"), promotion_state=promotion_state)
+    suggestions = [RecognitionIdentitySuggestion("person:bob", "Bob", None, 3)]
+    overlay.set_identity_suggestions(suggestions)
+    overlay.set_annotations([annotation])
+    overlay.set_overlay_active(True)
+    overlay._start_editing(annotation.face_id)
+    editor = overlay._editor
+    assert editor is not None
+    editor._handle_completion_activated(editor._model.index(0, 0))
+
+    if suggestion_refresh == "renamed":
+        suggestions = [replace(suggestions[0], name="Robert")]
+    elif suggestion_refresh == "removed":
+        suggestions = []
+    overlay.set_identity_suggestions(suggestions)
+    overlay.sync_annotations([annotation])
+
+    assert overlay._editor is editor
+    selection_spy = QSignalSpy(
+        overlay.candidateIdentityMergeSubmitted
+        if promotion_state == "candidate"
+        else overlay.annotationReassignmentSubmitted
+    )
+    rename_spy = QSignalSpy(overlay.renameSubmitted)
+    QTest.keyClick(editor, Qt.Key.Key_Return)
+    qapp.processEvents()
+
+    assert _spy_records(selection_spy) == [[IdentitySelectionRequest(
+        annotation_edit_context("", annotation), IdentityRef("person", "bob"),
+    )]]
+    assert _spy_records(rename_spy) == []
+
+
+def test_saved_manual_face_keeps_its_circle_across_annotation_sync(qapp) -> None:
+    _surface, _viewer, overlay = _make_overlay(qapp)
+    overlay.start_manual_face()
+    face = _annotation(face_id="saved-manual", display_name="Alice")
+
+    overlay.sync_annotations([face])
+    overlay.finish_manual_face(face.face_id)
+    overlay.sync_annotations([face])
+
+    assert overlay._manual_draft is None
+    assert overlay._manual_editor is None
+    assert overlay._recent_manual_face_id == face.face_id
+    assert overlay._states[face.face_id].layout.label_text == "Alice"
+    assert not overlay._states[face.face_id].layout.circle_rect.isEmpty()
+    overlay.clear_annotations()
+    assert overlay._recent_manual_face_id is None
+
+
 def test_manual_face_submission_preserves_selected_pet_identity(qapp) -> None:
     _surface, _viewer, overlay = _make_overlay(qapp)
     overlay.set_identity_suggestions(
@@ -961,6 +1039,12 @@ def test_manual_face_submission_preserves_selected_pet_identity(qapp) -> None:
     assert overlay._manual_editor._completer.setCurrentRow(1)
     overlay._manual_editor._handle_completion_activated(
         overlay._manual_editor._completer.currentIndex()
+    )
+    overlay.set_identity_suggestions(
+        [
+            RecognitionIdentitySuggestion("pet:pet-a", "Miso", None, 4),
+            RecognitionIdentitySuggestion("person:person-a", "Miso", None, 2),
+        ]
     )
 
     spy = QSignalSpy(overlay.manualFaceSubmitted)

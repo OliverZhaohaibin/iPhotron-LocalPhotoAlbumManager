@@ -3548,13 +3548,17 @@ def test_handle_manual_face_ready_merges_selected_pet_identity() -> None:
     coordinator._pending_manual_face_annotations = {"asset-photo": []}
     coordinator._people_service = Mock(
         list_clusters=Mock(
-            return_value=[SimpleNamespace(person_id="person-new", is_hidden=False)]
+            return_value=[SimpleNamespace(
+                person_id="person-new", is_hidden=False, name="Miso", thumbnail_path=None,
+            )]
         ),
         cluster_asset_ids=Mock(return_value=["asset-photo"]),
         merge_identities=Mock(return_value=SimpleNamespace(merged=True, group_redirects={})),
     )
     coordinator._pet_service = Mock(
-        list_pets=Mock(return_value=[SimpleNamespace(pet_id="pet-a", is_hidden=False)]),
+        list_pets=Mock(return_value=[SimpleNamespace(
+            pet_id="pet-a", is_hidden=False, name="Miso", thumbnail_path=None,
+        )]),
         pet_asset_ids=Mock(return_value=[]),
     )
     coordinator._recognition_merge_service = Mock(

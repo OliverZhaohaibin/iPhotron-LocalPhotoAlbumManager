@@ -3470,6 +3470,7 @@ class PlaybackCoordinator(QObject):
             )
             overlay = getattr(self, "_face_name_overlay", None)
             if overlay is not None:
+                self._apply_recognition_identity_suggestions(overlay, include_hidden=False)
                 overlay.sync_annotations(annotations)
                 overlay.finish_manual_face(saved_face_id)
                 overlay.set_overlay_active(self._should_show_face_name_overlay(presentation))

@@ -59,9 +59,15 @@ class _People:
         return list(self.faces) if asset_id == "asset-700" else []
 
     def list_clusters(self, **_kwargs):
-        return [SimpleNamespace(
-            person_id="person-a", name="Existing", thumbnail_path=None, face_count=1,
-        )]
+        summaries = {}
+        for face in self.faces:
+            if face.person_id not in summaries:
+                summaries[face.person_id] = SimpleNamespace(
+                    person_id=face.person_id, name=face.display_name,
+                    thumbnail_path=None, face_count=0,
+                )
+            summaries[face.person_id].face_count += 1
+        return list(summaries.values())
 
     def build_cluster_query(self, _person_id):
         return AssetQuery(asset_ids=list(self.ids))
@@ -263,6 +269,42 @@ def test_return_promotes_one_face_without_reloading_media(view_state, snapshot_f
     state.playback._player_view.show_placeholder.assert_not_called()
     state.playback._player_view.load_image.assert_not_called()
     state.playback._detail_render_coordinator.begin.assert_not_called()
+
+
+@pytest.mark.parametrize("snapshot_first", [False, True])
+def test_saved_manual_identity_is_available_for_inline_reassignment(view_state, snapshot_first):
+    state = view_state
+    worker = _submit(state, "Alice")
+    if snapshot_first:
+        state.people.on_saved = lambda: _snapshot(state)
+    worker.run()
+    if not snapshot_first:
+        _snapshot(state)
+    state.app.processEvents()
+
+    state.overlay._start_editing("person:existing")
+    editor = state.overlay._editor
+    assert editor is not None
+    matches = editor._model.match(
+        editor._model.index(0, 0), Qt.ItemDataRole.UserRole,
+        "person:person-new", 1, Qt.MatchFlag.MatchExactly,
+    )
+    assert len(matches) == 1
+    assert matches[0].data() == "Alice"
+    reassignments = []
+    renames = []
+    state.overlay.annotationReassignmentSubmitted.connect(reassignments.append)
+    state.overlay.renameSubmitted.connect(renames.append)
+    editor._handle_completion_activated(matches[0])
+    QTest.keyClick(editor, Qt.Key.Key_Return)
+    state.app.processEvents()
+
+    assert len(reassignments) == 1
+    assert reassignments[0].context.asset_id == state.current.id
+    assert reassignments[0].context.annotation_id == "existing"
+    assert reassignments[0].target.key == "person:person-new"
+    assert renames == []
+    assert state.requests == []
 
 
 def test_membership_refresh_retains_deep_media_through_async_window(view_state):

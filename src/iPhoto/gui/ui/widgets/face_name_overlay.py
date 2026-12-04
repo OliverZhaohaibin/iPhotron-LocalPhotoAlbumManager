@@ -183,8 +183,9 @@ class _FaceNameEditor(QLineEdit):
             self._apply_theme_styles()
 
     def set_name_suggestions(self, suggestions: list[_NameSuggestion]) -> None:
+        # The application revalidates explicit selections on submission. Clearing
+        # one during a refresh would turn an assignment or merge into a rename.
         self._suggestions = list(suggestions)
-        self._clear_selected_identity()
         self._model.clear()
         for suggestion in self._suggestions:
             item = QStandardItem(suggestion.name)

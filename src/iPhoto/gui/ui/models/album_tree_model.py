@@ -286,11 +286,19 @@ class AlbumTreeModel(QAbstractItemModel):
             "pet": set(getattr(event, "changed_pet_ids", ()) or ()),
             "group": set(getattr(event, "changed_group_ids", ()) or ()),
         }
+        has_changes = any(changed.values())
+        # Group titles depend on member names, but rename events list only the
+        # changed person or pet.
+        members_changed = bool(changed["person"] or changed["pet"])
         affected = {
             key: item
             for key, item in self._pinned_map.items()
             if key[0] in changed
-            and (not any(changed.values()) or key[1] in changed[key[0]])
+            and (
+                not has_changes
+                or key[1] in changed[key[0]]
+                or (key[0] == "group" and members_changed)
+            )
         }
         if not affected:
             return

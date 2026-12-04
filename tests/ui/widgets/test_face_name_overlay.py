@@ -947,6 +947,45 @@ def test_face_name_overlay_identity_suggestions_mix_people_and_pets(qapp) -> Non
     qapp.processEvents()
 
 
+def test_annotation_sync_preserves_manual_draft_and_existing_states(qapp) -> None:
+    _surface, _viewer, overlay = _make_overlay(qapp)
+    existing = _annotation(display_name="Existing")
+    overlay.set_annotations([existing])
+    state = overlay._states[existing.face_id]
+    overlay.start_manual_face()
+    editor = overlay._manual_editor
+    draft = overlay._manual_draft
+    editor.setText("Alice")
+    overlay.set_manual_face_busy(True)
+
+    overlay.sync_annotations([replace(existing, display_name="Updated")])
+
+    assert overlay._states[existing.face_id] is state
+    assert state.layout.label_text == "Updated"
+    assert overlay._manual_draft is draft
+    assert overlay._manual_editor is editor
+    assert editor.text() == "Alice"
+    assert not editor.isEnabled()
+
+
+def test_saved_manual_face_keeps_its_circle_across_annotation_sync(qapp) -> None:
+    _surface, _viewer, overlay = _make_overlay(qapp)
+    overlay.start_manual_face()
+    face = _annotation(face_id="saved-manual", display_name="Alice")
+
+    overlay.sync_annotations([face])
+    overlay.finish_manual_face(face.face_id)
+    overlay.sync_annotations([face])
+
+    assert overlay._manual_draft is None
+    assert overlay._manual_editor is None
+    assert overlay._recent_manual_face_id == face.face_id
+    assert overlay._states[face.face_id].layout.label_text == "Alice"
+    assert not overlay._states[face.face_id].layout.circle_rect.isEmpty()
+    overlay.clear_annotations()
+    assert overlay._recent_manual_face_id is None
+
+
 def test_manual_face_submission_preserves_selected_pet_identity(qapp) -> None:
     _surface, _viewer, overlay = _make_overlay(qapp)
     overlay.set_identity_suggestions(

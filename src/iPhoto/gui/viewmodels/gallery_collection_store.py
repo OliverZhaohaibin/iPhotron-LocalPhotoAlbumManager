@@ -279,21 +279,31 @@ class GalleryCollectionStore:
         query: Optional[AssetQuery] = None,
         direct_assets: Optional[list] = None,
         library_root: Optional[Path] = None,
+        preserve_selection_anchor: bool = False,
     ) -> None:
         has_query = query is not None
         has_direct_assets = direct_assets is not None
         if has_query == has_direct_assets:
             raise ValueError("Exactly one of query or direct_assets must be provided.")
 
+        preserve_selection_anchor = bool(
+            preserve_selection_anchor
+            and active_root == self._active_root
+            and (library_root is None or library_root == self._library_root)
+        )
         self.set_active_root(active_root)
         if query is not None:
-            self._load_query(query)
+            self._load_query(query, preserve_selection_anchor=preserve_selection_anchor)
             return
 
         resolved_library_root = library_root or self._library_root or active_root
         if resolved_library_root is None:
             raise ValueError("library_root is required when loading direct assets.")
-        self._load_direct_assets(list(direct_assets or []), resolved_library_root)
+        self._load_direct_assets(
+            list(direct_assets or []),
+            resolved_library_root,
+            preserve_selection_anchor=preserve_selection_anchor,
+        )
 
     def reload_current_selection(self) -> None:
         if self._selection_direct_assets is not None:

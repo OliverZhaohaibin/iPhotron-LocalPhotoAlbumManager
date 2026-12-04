@@ -7,7 +7,7 @@ import sqlite3
 import time
 from collections.abc import Callable
 from contextlib import nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -85,6 +85,14 @@ LOGGER = logging.getLogger(__name__)
 LocationAssignmentService = None
 IndexStoreLocationAssignmentRepository = None
 ManualFaceAddWorker = None
+
+
+@dataclass(frozen=True)
+class _ManualFaceRequest:
+    library_root: Path
+    library_epoch: int
+    asset_id: str
+    path: Path
 
 
 def SessionMapRuntimeService():  # noqa: N802 - compatibility factory name
@@ -360,6 +368,12 @@ class PlaybackCoordinator(QObject):
         self._manual_face_inflight_asset_id: str | None = None
         self._manual_face_pending_merge_target: str | None = None
         self._pending_manual_face_annotations: dict[str, list[object]] = {}
+        self._manual_face_base_annotations: dict[str, list[object]] = {}
+        self._manual_face_request: _ManualFaceRequest | None = None
+        self._manual_face_requests: dict[QObject, _ManualFaceRequest] = {}
+        self._manual_face_overlay_target: tuple[str, Path] | None = None
+        self._manual_face_shutdown = False
+        self._last_recognition_snapshot_event: object | None = None
         self._pending_manual_face_sequence = 0
         self._location_search_controller: "LocationSearchController | None" = None
         self._location_assign_inflight = False
@@ -457,6 +471,8 @@ class PlaybackCoordinator(QObject):
             if library_epoch is None
             else max(0, int(library_epoch))
         )
+        self._reset_manual_face_state()
+        self._last_recognition_snapshot_event = None
         self._asset_generation = int(getattr(self, "_asset_generation", 0)) + 1
         self._detail_request_generation = int(
             getattr(self, "_detail_request_generation", 0)
@@ -688,6 +704,7 @@ class PlaybackCoordinator(QObject):
         )
 
     def set_face_name_display_enabled(self, enabled: bool) -> None:
+        self._manual_face_overlay_target = None
         self._show_face_names = bool(enabled)
         if not self._show_face_names:
             self._invalidate_overlay_requests(clear=True)
@@ -1032,6 +1049,10 @@ class PlaybackCoordinator(QObject):
                 is_video=presentation.is_video,
             )
         previous = self._current_presentation
+        if previous is not None and (
+            previous.path != presentation.path or previous.asset_id != presentation.asset_id
+        ):
+            self._manual_face_overlay_target = None
         if previous is not None:
             presentation = self._preserve_live_presentation(previous, presentation)
         confirmed_metadata = self._confirmed_location_metadata_for_path(presentation.path)
@@ -1770,8 +1791,6 @@ class PlaybackCoordinator(QObject):
     ) -> None:
         if request_generation != self._overlay_request_generation:
             return
-        if not self._show_face_names:
-            return
         presentation = getattr(self, "_current_presentation", None)
         if not self._should_show_face_name_overlay(presentation):
             return
@@ -1782,6 +1801,8 @@ class PlaybackCoordinator(QObject):
         if still_generation != self._presented_still_generation:
             return
         if self._presented_still_source != presentation.path:
+            return
+        if getattr(self, "_pending_manual_face_annotations", {}).get(presentation.asset_id):
             return
 
         from iPhoto.gui.ui.widgets.recognition_annotations import (
@@ -1811,7 +1832,7 @@ class PlaybackCoordinator(QObject):
         setter = getattr(overlay, "set_identity_suggestions", None)
         if callable(setter):
             setter(suggestions)
-        overlay.set_annotations(annotations)
+        overlay.sync_annotations(annotations)
         overlay.set_overlay_active(bool(annotations))
         if annotations:
             emit_detail_event(
@@ -1836,6 +1857,16 @@ class PlaybackCoordinator(QObject):
 
     @Slot(object)
     def handle_people_snapshot_committed(self, event: object) -> None:
+        event_root = getattr(event, "library_root", None)
+        if event_root is not None and event_root != getattr(self, "_people_library_root", None):
+            return
+        previous_event = getattr(self, "_last_recognition_snapshot_event", None)
+        event_id = getattr(event, "event_id", None)
+        if event is previous_event or (
+            event_id and event_id == getattr(previous_event, "event_id", None)
+        ):
+            return
+        self._last_recognition_snapshot_event = event
         changed_asset_ids = getattr(event, "changed_asset_ids", None)
         self._invalidate_recognition_query_cache(changed_asset_ids)
         presentation = getattr(self, "_current_presentation", None)
@@ -1845,6 +1876,10 @@ class PlaybackCoordinator(QObject):
         # An absent or empty changed_asset_ids means "all assets potentially
         # changed" (e.g., a set_person_order event) — in that case always refresh.
         if changed_asset_ids and presentation.asset_id not in changed_asset_ids:
+            return
+        # A committed event can arrive before the worker's ready signal. Keep
+        # the draft and its one placeholder until ready identifies the saved face.
+        if getattr(self, "_pending_manual_face_annotations", {}).get(presentation.asset_id):
             return
         self._refresh_face_name_overlay_for_presentation(presentation)
         self._refresh_info_panel_faces(presentation.asset_id)
@@ -1874,7 +1909,10 @@ class PlaybackCoordinator(QObject):
     ) -> bool:
         if presentation is None or presentation.is_video or not presentation.asset_id:
             return False
-        if not bool(getattr(self, "_show_face_names", False)):
+        if not bool(getattr(self, "_show_face_names", False)) and (
+            getattr(self, "_manual_face_overlay_target", None)
+            != (presentation.asset_id, presentation.path)
+        ):
             return False
         if getattr(self, "_active_live_motion", None) is not None:
             return False
@@ -2230,6 +2268,7 @@ class PlaybackCoordinator(QObject):
         return color.name(QColor.NameFormat.HexArgb)
 
     def reset_for_gallery(self) -> None:
+        self._manual_face_overlay_target = None
         self._invalidate_overlay_requests(clear=False)
         for pool_name in ("_video_prepare_pool", "_deferred_location_pool"):
             pool = getattr(self, pool_name, None)
@@ -2287,6 +2326,8 @@ class PlaybackCoordinator(QObject):
         self._clear_confirmed_location_metadata()
 
     def shutdown(self) -> None:
+        self._manual_face_shutdown = True
+        self._reset_manual_face_state()
         self._invalidate_overlay_requests(clear=True)
         self._overlay_pool.waitForDone(1500)
         for pool_name in ("_video_prepare_pool", "_deferred_location_pool"):
@@ -3046,7 +3087,13 @@ class PlaybackCoordinator(QObject):
         if info_panel is not None:
             info_panel.set_location_busy(False)
 
-    def _refresh_info_panel_faces(self, asset_id: str | None) -> None:
+    def _refresh_info_panel_faces(
+        self,
+        asset_id: str | None,
+        *,
+        annotations: list[object] | None = None,
+        replacements: dict[str, str] | None = None,
+    ) -> None:
         info_panel = getattr(self, "_info_panel", None)
         if info_panel is None:
             return
@@ -3057,14 +3104,18 @@ class PlaybackCoordinator(QObject):
         if not asset_id:
             info_panel.set_asset_faces([])
             return
-        info_panel.set_asset_faces(self._compose_info_panel_faces(asset_id))
+        faces = self._compose_info_panel_faces(asset_id) if annotations is None else annotations
+        if replacements:
+            info_panel.set_asset_faces(faces, replacements=replacements)
+        else:
+            info_panel.set_asset_faces(faces)
 
     def _compose_info_panel_faces(self, asset_id: str) -> list[object]:
-        annotations = list(self._load_face_name_annotations(asset_id))
         pending = getattr(self, "_pending_manual_face_annotations", {}).get(asset_id, [])
         if pending:
-            annotations.extend(pending)
-        return annotations
+            base = getattr(self, "_manual_face_base_annotations", {}).get(asset_id, [])
+            return [*base, *pending]
+        return list(self._load_face_name_annotations(asset_id))
 
     def _queue_pending_manual_face(
         self,
@@ -3073,6 +3124,7 @@ class PlaybackCoordinator(QObject):
         payload: dict[str, object],
     ) -> None:
         from iPhoto.people.repository import AssetFaceAnnotation
+        from iPhoto.gui.ui.widgets.recognition_annotations import face_annotation_adapter
 
         requested_box = payload.get("requested_box")
         if (
@@ -3104,7 +3156,12 @@ class PlaybackCoordinator(QObject):
             thumbnail_path=None,
             is_manual=True,
         )
-        pending_faces.setdefault(asset_id, []).append(pending_face)
+        base_annotations = getattr(self, "_manual_face_base_annotations", None)
+        if base_annotations is None:
+            base_annotations = {}
+            self._manual_face_base_annotations = base_annotations
+        base_annotations[asset_id] = self._load_face_name_annotations(asset_id)
+        pending_faces.setdefault(asset_id, []).append(face_annotation_adapter(pending_face, asset_id))
 
     def _clear_pending_manual_faces(self, asset_id: str | None) -> None:
         if not asset_id:
@@ -3112,6 +3169,43 @@ class PlaybackCoordinator(QObject):
         pending_faces = getattr(self, "_pending_manual_face_annotations", None)
         if isinstance(pending_faces, dict):
             pending_faces.pop(asset_id, None)
+        getattr(self, "_manual_face_base_annotations", {}).pop(asset_id, None)
+
+    def _reset_manual_face_state(self) -> None:
+        self._manual_face_request = None
+        self._manual_face_add_inflight = False
+        self._manual_face_inflight_asset_id = None
+        self._manual_face_pending_merge_target = None
+        self._pending_manual_face_annotations = {}
+        self._manual_face_base_annotations = {}
+        self._manual_face_overlay_target = None
+
+    def _manual_face_request_is_current(self, request: _ManualFaceRequest | None) -> bool:
+        return bool(
+            request is not None
+            and request is getattr(self, "_manual_face_request", None)
+            and not getattr(self, "_manual_face_shutdown", False)
+            and request.library_epoch == self._read_library_epoch()
+            and request.library_root == self._service_library_root(self._people_service)
+        )
+
+    @Slot(object)
+    def _on_manual_face_worker_ready(self, result: object) -> None:
+        request = self._manual_face_requests.get(self.sender())
+        if self._manual_face_request_is_current(request):
+            self._handle_manual_face_ready(result)
+
+    @Slot(str)
+    def _on_manual_face_worker_error(self, message: str) -> None:
+        request = self._manual_face_requests.get(self.sender())
+        if self._manual_face_request_is_current(request):
+            self._handle_manual_face_error(message)
+
+    @Slot()
+    def _on_manual_face_worker_finished(self) -> None:
+        request = self._manual_face_requests.pop(self.sender(), None)
+        if self._manual_face_request_is_current(request):
+            self._handle_manual_face_finished()
 
     def toggle_info_panel(self) -> None:
         self._detail_vm.toggle_info()
@@ -3233,11 +3327,14 @@ class PlaybackCoordinator(QObject):
 
     @Slot()
     def _handle_manual_face_add_requested(self) -> None:
+        if getattr(self, "_manual_face_add_inflight", False):
+            return
         presentation = getattr(self, "_current_presentation", None)
         overlay = getattr(self, "_face_name_overlay", None)
         if overlay is None or presentation is None or presentation.is_video or not presentation.asset_id:
             return
         self._apply_recognition_identity_suggestions(overlay, include_hidden=False)
+        self._manual_face_overlay_target = (presentation.asset_id, presentation.path)
         overlay.set_annotations(self._load_face_name_annotations(presentation.asset_id))
         overlay.set_overlay_active(True)
         overlay.start_manual_face()
@@ -3276,6 +3373,14 @@ class PlaybackCoordinator(QObject):
             self._manual_face_pending_merge_target = None
         self._manual_face_add_inflight = True
         self._manual_face_inflight_asset_id = presentation.asset_id
+        request = _ManualFaceRequest(
+            library_root=Path(library_root),
+            library_epoch=self._read_library_epoch(),
+            asset_id=presentation.asset_id,
+            path=presentation.path,
+        )
+        self._manual_face_request = request
+        self._invalidate_overlay_requests(clear=False)
         overlay.set_manual_face_busy(True)
         self._queue_pending_manual_face(presentation.asset_id, presentation, payload)
         self._refresh_info_panel_faces(presentation.asset_id)
@@ -3284,6 +3389,7 @@ class PlaybackCoordinator(QObject):
             worker_type = getattr(self, "_manual_face_worker_factory", None)
         if worker_type is None:
             self._handle_manual_face_error("Recognition domain has not been initialised")
+            self._handle_manual_face_finished()
             return
         worker = worker_type(
             library_root=library_root,
@@ -3293,16 +3399,35 @@ class PlaybackCoordinator(QObject):
             person_id=worker_person_id,
             people_service=self._people_service,
         )
-        worker.signals.ready.connect(self._handle_manual_face_ready)
-        worker.signals.error.connect(self._handle_manual_face_error)
-        worker.signals.finished.connect(self._handle_manual_face_finished)
-        QThreadPool.globalInstance().start(worker, -1)
+        requests = getattr(self, "_manual_face_requests", None)
+        if requests is None:
+            requests = {}
+            self._manual_face_requests = requests
+        requests[worker.signals] = request
+        worker.signals.ready.connect(self._on_manual_face_worker_ready)
+        worker.signals.error.connect(self._on_manual_face_worker_error)
+        worker.signals.finished.connect(self._on_manual_face_worker_finished)
+        try:
+            QThreadPool.globalInstance().start(worker, -1)
+        except Exception:  # noqa: BLE001 - restore the draft if dispatch fails
+            requests.pop(worker.signals, None)
+            LOGGER.exception("Failed to start manual face worker")
+            self._handle_manual_face_error("Saving the face failed.")
+            self._handle_manual_face_finished()
 
     @Slot(object)
     def _handle_manual_face_ready(self, result: object) -> None:
         submitted_asset_id = self._manual_face_inflight_asset_id
-        if submitted_asset_id:
-            self._clear_pending_manual_faces(submitted_asset_id)
+        if not submitted_asset_id or getattr(result, "asset_id", None) != submitted_asset_id:
+            return
+        pending = getattr(self, "_pending_manual_face_annotations", {}).get(submitted_asset_id, [])
+        presentation = getattr(self, "_current_presentation", None)
+        request = getattr(self, "_manual_face_request", None)
+        current_submission = bool(
+            presentation is not None
+            and presentation.asset_id == submitted_asset_id
+            and (request is None or presentation.path == request.path)
+        )
         merge_target = getattr(self, "_manual_face_pending_merge_target", None)
         if isinstance(merge_target, str) and merge_target.startswith("pet:"):
             person_id = getattr(result, "person_id", None)
@@ -3327,11 +3452,30 @@ class PlaybackCoordinator(QObject):
                         merge_target,
                     )
                     overlay = getattr(self, "_face_name_overlay", None)
-                    if overlay is not None:
+                    if overlay is not None and current_submission:
                         overlay.show_manual_error(
                             "The face was saved, but could not be linked to that name."
                         )
-        self._refresh_recognition_views_after_mutation()
+        self._clear_pending_manual_faces(submitted_asset_id)
+        self._invalidate_recognition_query_cache((submitted_asset_id,))
+        if current_submission:
+            self._invalidate_overlay_requests(clear=False)
+            annotations = self._load_face_name_annotations(submitted_asset_id)
+            saved_face_id = f"person:{result.face_id}"
+            replacements = {annotation.face_id: saved_face_id for annotation in pending}
+            self._refresh_info_panel_faces(
+                submitted_asset_id,
+                annotations=annotations,
+                replacements=replacements,
+            )
+            overlay = getattr(self, "_face_name_overlay", None)
+            if overlay is not None:
+                overlay.sync_annotations(annotations)
+                overlay.finish_manual_face(saved_face_id)
+                overlay.set_overlay_active(self._should_show_face_name_overlay(presentation))
+        refresh_callback = getattr(self, "_people_dashboard_refresh_callback", None)
+        if callable(refresh_callback):
+            refresh_callback()
 
     @Slot(str)
     def _handle_manual_face_error(self, message: str) -> None:
@@ -3343,22 +3487,34 @@ class PlaybackCoordinator(QObject):
         if submitted_asset_id:
             self._clear_pending_manual_faces(submitted_asset_id)
         presentation = getattr(self, "_current_presentation", None)
+        request = getattr(self, "_manual_face_request", None)
         if (
             submitted_asset_id
             and presentation is not None
             and presentation.asset_id == submitted_asset_id
+            and (request is None or presentation.path == request.path)
         ):
             self._refresh_info_panel_faces(submitted_asset_id)
-        overlay = getattr(self, "_face_name_overlay", None)
-        if overlay is not None:
-            overlay.set_manual_face_busy(False)
-            overlay.show_manual_error(message)
+            overlay = getattr(self, "_face_name_overlay", None)
+            if overlay is not None:
+                overlay.set_manual_face_busy(False)
+                overlay.show_manual_error(message)
 
     @Slot()
     def _handle_manual_face_finished(self) -> None:
+        request = getattr(self, "_manual_face_request", None)
+        self._manual_face_request = None
         self._manual_face_add_inflight = False
         self._manual_face_inflight_asset_id = None
         self._manual_face_pending_merge_target = None
         overlay = getattr(self, "_face_name_overlay", None)
-        if overlay is not None:
+        presentation = getattr(self, "_current_presentation", None)
+        if overlay is not None and (
+            request is None
+            or (
+                presentation is not None
+                and presentation.asset_id == request.asset_id
+                and presentation.path == request.path
+            )
+        ):
             overlay.set_manual_face_busy(False)

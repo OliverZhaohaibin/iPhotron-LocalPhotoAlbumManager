@@ -321,6 +321,7 @@ class FaceNameOverlayWidget(QWidget):
         self._states: dict[str, _OverlayFaceState] = {}
         self._active = False
         self._hovered_face_id: str | None = None
+        self._recent_manual_face_id: str | None = None
         self._editing_face_id: str | None = None
         self._editor: _FaceNameEditor | None = None
         self._editing_context: AnnotationEditContext | None = None
@@ -401,13 +402,39 @@ class FaceNameOverlayWidget(QWidget):
         self._cancel_editing()
         self.clear_manual_face_draft()
         self._clear_saved_states()
+        self.sync_annotations(annotations)
+
+    def sync_annotations(self, annotations: list[AssetFaceAnnotation]) -> None:
+        """Update this media's annotations without dismissing an active editor."""
+
+        next_ids = {annotation.face_id for annotation in annotations}
+        if self._editing_face_id not in next_ids:
+            self._cancel_editing()
+        if self._hovered_face_id not in next_ids:
+            self._set_hovered_face_id(None)
+        if self._recent_manual_face_id not in next_ids:
+            self._recent_manual_face_id = None
         self._annotations = list(annotations)
+        states: dict[str, _OverlayFaceState] = {}
         for annotation in self._annotations:
-            self._states[annotation.face_id] = _OverlayFaceState(annotation=annotation)
+            state = self._states.get(annotation.face_id)
+            if state is None:
+                state = _OverlayFaceState(annotation=annotation)
+            else:
+                state.annotation = annotation
+            states[annotation.face_id] = state
+        self._states = states
         self._refresh_event_surface_filter()
         self._relayout()
         if not self._viewer_has_image_content() and self._manual_draft is None:
             self.setHidden(True)
+
+    def finish_manual_face(self, face_id: str) -> None:
+        """Replace the submitted draft with its saved circle and name."""
+
+        self.clear_manual_face_draft()
+        self._recent_manual_face_id = face_id if face_id in self._states else None
+        self.update()
 
     def clear_annotations(self) -> None:
         self._set_hovered_face_id(None)
@@ -474,9 +501,11 @@ class FaceNameOverlayWidget(QWidget):
         self._manual_draft = None
         self._manual_busy = False
         self._drag_mode = None
-        if self._manual_editor is not None:
-            self._manual_editor.deleteLater()
-            self._manual_editor = None
+        editor = self._manual_editor
+        self._manual_editor = None
+        if editor is not None:
+            editor.hide()
+            editor.deleteLater()
         self._sync_child_visibility()
         self.update()
 
@@ -515,10 +544,11 @@ class FaceNameOverlayWidget(QWidget):
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        if self._active and self._hovered_face_id:
-            state = self._states.get(self._hovered_face_id)
-            if state is not None and not state.layout.circle_rect.isEmpty():
-                self._paint_circle(painter, state.layout.circle_rect, 0.72)
+        if self._active:
+            for face_id in {self._hovered_face_id, self._recent_manual_face_id} - {None}:
+                state = self._states.get(face_id)
+                if state is not None and not state.layout.circle_rect.isEmpty():
+                    self._paint_circle(painter, state.layout.circle_rect, 0.72)
         if self._active and self._viewer_has_image_content():
             for face_id, state in self._states.items():
                 if face_id == self._editing_face_id:
@@ -690,6 +720,7 @@ class FaceNameOverlayWidget(QWidget):
 
     def _clear_saved_states(self) -> None:
         self._saved_press_face_id = None
+        self._recent_manual_face_id = None
         self._states.clear()
 
     def _refresh_event_surface_filter(self) -> None:

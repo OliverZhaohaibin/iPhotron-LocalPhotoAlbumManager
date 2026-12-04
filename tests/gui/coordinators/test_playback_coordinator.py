@@ -3454,9 +3454,10 @@ def test_handle_manual_face_submitted_queues_background_worker() -> None:
     )
     coordinator._face_name_overlay = Mock()
     coordinator._people_service = Mock(library_root=Mock(return_value=Path("/fake/library")))
+    coordinator._load_face_name_annotations = Mock(return_value=[])
 
     fake_worker = SimpleNamespace(
-        signals=SimpleNamespace(
+        signals=Mock(
             ready=Mock(connect=Mock()),
             error=Mock(connect=Mock()),
             finished=Mock(connect=Mock()),
@@ -3505,9 +3506,10 @@ def test_handle_manual_face_submitted_defers_pet_identity_to_merge() -> None:
     )
     coordinator._face_name_overlay = Mock()
     coordinator._people_service = Mock(library_root=Mock(return_value=Path("/fake/library")))
+    coordinator._load_face_name_annotations = Mock(return_value=[])
 
     fake_worker = SimpleNamespace(
-        signals=SimpleNamespace(
+        signals=Mock(
             ready=Mock(connect=Mock()),
             error=Mock(connect=Mock()),
             finished=Mock(connect=Mock()),
@@ -3566,6 +3568,8 @@ def test_handle_manual_face_ready_merges_selected_pet_identity() -> None:
     coordinator._refresh_face_name_overlay_for_current_presentation = Mock()
     coordinator._refresh_info_panel_faces = Mock()
     coordinator._people_dashboard_refresh_callback = Mock()
+    coordinator._load_face_name_annotations = Mock(return_value=[])
+    coordinator._face_name_overlay = Mock()
 
     PlaybackCoordinator._handle_manual_face_ready(
         coordinator,
@@ -3581,8 +3585,11 @@ def test_handle_manual_face_ready_merges_selected_pet_identity() -> None:
         "person:person-new",
         "pet:pet-a",
     )
-    coordinator._refresh_face_name_overlay_for_current_presentation.assert_called_once_with()
-    coordinator._refresh_info_panel_faces.assert_called_once_with("asset-photo")
+    coordinator._face_name_overlay.sync_annotations.assert_called_once_with([])
+    coordinator._face_name_overlay.finish_manual_face.assert_called_once_with("person:face-manual")
+    coordinator._refresh_info_panel_faces.assert_called_once_with(
+        "asset-photo", annotations=[], replacements={}
+    )
     coordinator._people_dashboard_refresh_callback.assert_called_once_with()
 
 
@@ -3613,7 +3620,7 @@ def test_handle_manual_face_submitted_immediately_refreshes_info_panel_with_pend
     coordinator._load_face_name_annotations = Mock(return_value=[existing_face])
 
     fake_worker = SimpleNamespace(
-        signals=SimpleNamespace(
+        signals=Mock(
             ready=Mock(connect=Mock()),
             error=Mock(connect=Mock()),
             finished=Mock(connect=Mock()),
@@ -3640,9 +3647,9 @@ def test_handle_manual_face_submitted_immediately_refreshes_info_panel_with_pend
     displayed_faces = coordinator._info_panel.set_asset_faces.call_args.args[0]
     assert len(displayed_faces) == 2
     assert displayed_faces[0] == existing_face
-    assert displayed_faces[1].face_id == "pending-manual-1"
+    assert displayed_faces[1].face_id == "person:pending-manual-1"
     assert displayed_faces[1].display_name == "Alice"
-    assert displayed_faces[1].person_id == "person-a"
+    assert displayed_faces[1].person_id == "person:person-a"
     assert displayed_faces[1].is_manual is True
 
 

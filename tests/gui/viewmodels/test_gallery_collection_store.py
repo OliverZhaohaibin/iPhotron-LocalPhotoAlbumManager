@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from PIL import Image
+import pytest
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QImage
 
@@ -1396,7 +1397,8 @@ def test_scan_revisions_atomically_relocate_anchor_across_1000_assets() -> None:
     assert service.row_lookup_calls == []
 
 
-def test_same_query_reload_preserves_deep_anchor_when_db_revision_is_unchanged() -> None:
+@pytest.mark.parametrize("refresh", ["reload", "same_selection", "changed_membership"])
+def test_same_query_reload_preserves_deep_anchor_when_db_revision_is_unchanged(refresh) -> None:
     root = Path("/library")
     service = _FakeQueryService([], library_root=root)
     requests: list[GalleryWindowRequest] = []
@@ -1433,7 +1435,11 @@ def test_same_query_reload_preserves_deep_anchor_when_db_revision_is_unchanged()
     assert selected_anchor is not None
     requests.clear()
 
-    store.reload_current_selection()
+    if refresh == "reload":
+        store.reload_current_selection()
+    else:
+        query = AssetQuery(asset_ids=["first", "current"]) if refresh == "changed_membership" else AssetQuery()
+        store.load_selection(root, query=query, preserve_selection_anchor=True)
 
     assert len(requests) == 1
     reload_request = requests[0]

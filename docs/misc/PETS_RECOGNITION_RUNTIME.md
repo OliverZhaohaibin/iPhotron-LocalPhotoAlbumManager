@@ -108,6 +108,20 @@ shared ONNX Runtime policy and uses full-image detection with tiled
 fallback for small subjects. Accepted boxes must meet the configured confidence
 and minimum-size thresholds.
 
+Cat/dog alternatives for the same region are deduplicated when both boxes are
+at least `90%` covered, or when at least `95%` of the smaller box and `85%` of
+the larger box are covered and their center distance, normalized by the square
+root of the smaller area, is at most `0.10`. This catches nearly identical
+full-body boxes whose inferred species differs without suppressing a distinct
+offset or much smaller pet solely because its box is contained.
+
+For geometrically duplicate candidates, an absolute confidence gap strictly
+greater than `0.20` (20 percentage points) keeps the higher-confidence box,
+including when a lower-confidence box has a higher quality rank. Smaller gaps,
+including exactly `0.20`, retain quality-first ordering. Confidence differences
+alone never suppress spatially distinct candidates. Filtering happens before
+crop embedding and thumbnail generation.
+
 After species filtering and pet-to-pet deduplication, accepted pet boxes are
 compared with automatic and manual People face boxes for the same asset. People
 normally suppresses a conflicting pet when either intersection-over-union is at

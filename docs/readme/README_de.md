@@ -19,6 +19,8 @@
 
 ## 📥 Download & Installation
 
+<!-- project-release:start -->
+
 [![Für Windows herunterladen](https://img.shields.io/badge/⬇️%20Download-Windows%20(.exe)-blue?style=for-the-badge&logo=windows)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v7.0.0/iPhotron-7.0.0-windows-x64-setup.exe)
 [![Für Linux herunterladen (.deb)](https://img.shields.io/badge/⬇️%20Download-Linux%20(.deb)-orange?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v7.0.0/iphotron_7.0.0_amd64.deb)
 [![Für Linux herunterladen (.AppImage)](https://img.shields.io/badge/⬇️%20Download-Linux%20(.AppImage)-brightgreen?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v7.0.0/iPhotron-7.0.0-x86_64.AppImage)
@@ -64,8 +66,10 @@ chmod +x iPhotron-7.0.0-x86_64.AppImage
 flatpak install --user ./com.github.OliverZhaohaibin.iPhotron-7.0.0-x86_64.flatpak
 ```
 
-Das Flatpak v6.6.8 behält seinen historischen Dateinamen und seine bisherige
-Anwendungsidentität. Zukünftige Bundles verwenden
+<!-- project-release:end -->
+
+Veröffentlichte Flatpak-Bundles können die bisherige Anwendungsidentität
+verwenden. Der aktuelle Flatpak-Builder verwendet
 `io.github.oliverzhaohaibin.iPhotron`; Hinweise enthält der
 [Flatpak-Migrationsleitfaden](../misc/BUILD_FLATPAK.md#migration-from-the-v668-legacy-id).
 

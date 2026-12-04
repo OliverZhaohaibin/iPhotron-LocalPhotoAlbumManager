@@ -37,3 +37,12 @@ def test_map_install_job_uses_and_tests_dependency_io_recovery() -> None:
     assert 'python tools/install_ci_dependencies.py -e ".[test]"' in map_install
     assert "tests/test_ci_dependency_installer.py" in map_install
     assert "continue-on-error" not in map_install
+
+
+def test_release_documentation_is_checked_before_installing_application_dependencies() -> None:
+    workflow = TEST_WORKFLOW.read_text(encoding="utf-8")
+    full_suite = _job_block(workflow, "test")
+
+    assert full_suite.index("python tools/sync_release_docs.py --check") < full_suite.index(
+        "Install system dependencies"
+    )

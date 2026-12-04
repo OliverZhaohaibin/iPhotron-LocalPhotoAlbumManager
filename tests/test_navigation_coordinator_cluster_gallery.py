@@ -3,12 +3,23 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-from iPhoto.domain.models.query import AssetQuery
+import numpy as np
+
 import iPhoto.gui.coordinators.navigation_coordinator as navigation_coordinator_module
+from iPhoto.bootstrap.library_session import create_headless_library_session
+from iPhoto.cache.index_store import get_global_repository
+from iPhoto.domain.models.query import AssetQuery
 from iPhoto.gui.coordinators.navigation_coordinator import NavigationCoordinator
-from iPhoto.gui.services.pinned_items_service import PinnedSidebarItem
+from iPhoto.gui.services.pinned_items_service import PinnedItemsService, PinnedSidebarItem
+from iPhoto.gui.viewmodels.gallery_collection_store import GalleryCollectionStore
+from iPhoto.gui.viewmodels.gallery_viewmodel import GalleryViewModel
+from iPhoto.pets.index_coordinator import PetSnapshotEvent
+from iPhoto.pets.records import PetDetectionRecord, PetRecord
+from iPhoto.pets.repository_utils import utc_now_iso
+from iPhoto.settings.manager import SettingsManager
 
 
 def _make_coordinator(
@@ -116,6 +127,145 @@ def test_open_pinned_missing_album_warns_and_prunes(tmp_path: Path, monkeypatch)
     ]
 
 
+def test_open_pinned_pet_uses_session_before_people_dashboard_loads(tmp_path: Path) -> None:
+    pins = MagicMock()
+    coord = _make_coordinator(pinned_items_service=pins)
+    coord._context.library.root.return_value = tmp_path
+    coord._context.library.people_service = None
+    coord._context.library.pet_service = None
+    query = AssetQuery(asset_ids=["pet-photo"])
+    pets = MagicMock()
+    pets.build_pet_query.return_value = query
+    coord._context.library_session = SimpleNamespace(library_root=tmp_path, pets=pets)
+
+    coord.open_pinned_item(PinnedSidebarItem(kind="pet", item_id="pet-a", label="Miso"))
+
+    pets.build_pet_query.assert_called_once_with("pet-a")
+    pets.has_pet_identity.assert_not_called()
+    coord._gallery_vm.open_pinned_people_query.assert_called_once_with(
+        query, kind="pet", entity_id="pet-a"
+    )
+    pins.prune_missing_entity.assert_not_called()
+    coord._context.library.activate_recognition_scans.assert_not_called()
+
+
+def test_pinned_pet_survives_an_empty_runtime_snapshot(tmp_path: Path, monkeypatch, qapp) -> None:
+    root = tmp_path / "Library"
+    root.mkdir()
+    session = create_headless_library_session(root)
+    try:
+        pets = session.pets
+        assert pets is not None
+        repository = pets.repository()
+        assert repository is not None
+        timestamp = utc_now_iso()
+        embedding = np.asarray([1.0, 0.0, 0.0], dtype=np.float32)
+        detection = PetDetectionRecord(
+            detection_id="detection-a",
+            pet_key="v2:pet-a",
+            asset_id="asset-a",
+            asset_rel="pets.jpg",
+            box_x=0,
+            box_y=0,
+            box_w=80,
+            box_h=80,
+            confidence=0.9,
+            embedding=embedding,
+            embedding_dim=3,
+            embedding_model="dinov2_vits14",
+            detector_model="yolox_nano_coco",
+            thumbnail_path=None,
+            pet_id="pet-a",
+            detected_at=timestamp,
+            image_width=120,
+            image_height=120,
+        )
+        record = PetRecord(
+            pet_id="pet-a",
+            name="Miso",
+            key_detection_id="detection-a",
+            detection_count=1,
+            center_embedding=embedding,
+            embedding_dim=3,
+            created_at=timestamp,
+            updated_at=timestamp,
+        )
+        repository.replace_all([detection], [record])
+        settings = SettingsManager(path=tmp_path / "settings.json")
+        settings.load()
+        pins = PinnedItemsService(settings, pet_service_getter=lambda _root: pets)
+        pins.pin_pet("pet-a", "Miso", library_root=root)
+        pins.pin_pet("missing", "Missing", library_root=root)
+        get_global_repository(root).write_rows(
+            [
+                {
+                    "rel": filename,
+                    "id": asset_id,
+                    "media_type": 0,
+                    "thumbnail_state": "ready",
+                    "thumb_cache_key": f"thumb-{asset_id}",
+                }
+                for filename, asset_id in [(detection.asset_rel, detection.asset_id), ("other.jpg", "other")]
+            ]
+        )
+        context = SimpleNamespace(
+            library=SimpleNamespace(root=lambda: root), library_session=session
+        )
+        facade = MagicMock()
+        store = GalleryCollectionStore(session.asset_queries, library_root=root)
+        gallery = GalleryViewModel(
+            store=store, context=context, facade=facade, asset_state_service=None
+        )
+        coord = NavigationCoordinator(
+            sidebar=MagicMock(),
+            router=MagicMock(),
+            gallery_vm=gallery,
+            context=context,
+            facade=facade,
+            pinned_items_service=pins,
+        )
+        warn = MagicMock()
+        monkeypatch.setattr(navigation_coordinator_module.dialogs, "show_warning", warn)
+
+        repository.replace_all([], [])
+        assert pets.has_pet_identity("pet-a")
+        assert not pins.prune_missing_people_entities(root, pet_ids=("pet-a", "missing"))
+        saved_pins = pins.items_for_library(root)
+        pin = next(item for item in saved_pins if item.item_id == "pet-a")
+        assert pin.item_id == "pet-a"
+
+        from iPhoto.gui.ui.widgets.people_dashboard_dialogs import MergeConfirmDialog
+        import time
+
+        monkeypatch.setattr(MergeConfirmDialog, "confirm_action", lambda **kwargs: False)
+        coord.open_pinned_item(pin)
+        deadline = time.monotonic() + 2.0
+        while gallery.current_section.value != "pinned_people_gallery" and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.005)
+        warn.assert_not_called()
+        assert pins.items_for_library(root) == saved_pins
+        assert gallery.current_section.value == "pinned_people_gallery"
+        assert store.count() == 0
+
+        repository.replace_all([detection], [record])
+        gallery.handle_people_snapshot_committed(
+            PetSnapshotEvent(library_root=root, revision=1, changed_pet_ids=("pet-a",))
+        )
+        assert store.count() == 1
+        asset = store.asset_at(0)
+        assert asset is not None and asset.id == "asset-a"
+
+        repository.replace_all([], [])
+        gallery.handle_people_snapshot_committed(
+            PetSnapshotEvent(library_root=root, revision=2, changed_pet_ids=("pet-a",))
+        )
+        assert store.count() == 0
+        assert pins.items_for_library(root) == saved_pins
+    finally:
+        session.shutdown()
+
+
 def test_open_pinned_person_keeps_valid_empty_pin(tmp_path: Path, monkeypatch) -> None:
     pinned_items_service = MagicMock()
     coord = _make_coordinator(pinned_items_service=pinned_items_service)
@@ -143,7 +293,7 @@ def test_open_pinned_person_keeps_valid_empty_pin(tmp_path: Path, monkeypatch) -
     pinned_items_service.prune_missing_entity.assert_not_called()
 
 
-def test_open_pinned_missing_person_prunes_invalid_pin(tmp_path: Path, monkeypatch) -> None:
+def test_open_pinned_missing_person_retains_unverified_pin(tmp_path: Path, monkeypatch) -> None:
     pinned_items_service = MagicMock()
     coord = _make_coordinator(pinned_items_service=pinned_items_service)
     coord._context.library.root.return_value = tmp_path
@@ -166,20 +316,16 @@ def test_open_pinned_missing_person_prunes_invalid_pin(tmp_path: Path, monkeypat
         lambda _parent, message, title="iPhoto": warnings.append(message),
     )
 
-    coord.open_pinned_item(PinnedSidebarItem(kind="person", item_id="missing-person", label="Ghost"))
+    coord.open_pinned_item(
+        PinnedSidebarItem(kind="person", item_id="missing-person", label="Ghost")
+    )
 
     coord._gallery_vm.open_pinned_people_query.assert_not_called()
-    pinned_items_service.prune_missing_entity.assert_called_once_with(
-        kind="person",
-        item_id="missing-person",
-        library_root=tmp_path,
-    )
-    assert warnings == [
-        "Pinned person 'Ghost' is no longer available and will be removed from the sidebar."
-    ]
+    pinned_items_service.prune_missing_entity.assert_not_called()
+    assert warnings == ["This pinned item's photos could not be checked. Please try again."]
 
 
-def test_open_pinned_missing_group_warns_and_prunes(tmp_path: Path, monkeypatch) -> None:
+def test_open_pinned_missing_group_warns_and_retains_pin(tmp_path: Path, monkeypatch) -> None:
     pinned_items_service = MagicMock()
     coord = _make_coordinator(pinned_items_service=pinned_items_service)
     coord._context.library.root.return_value = tmp_path
@@ -202,17 +348,13 @@ def test_open_pinned_missing_group_warns_and_prunes(tmp_path: Path, monkeypatch)
         lambda _parent, message, title="iPhoto": warnings.append(message),
     )
 
-    coord.open_pinned_item(PinnedSidebarItem(kind="group", item_id="missing-group", label="Group 1"))
+    coord.open_pinned_item(
+        PinnedSidebarItem(kind="group", item_id="missing-group", label="Group 1")
+    )
 
     coord._gallery_vm.open_pinned_people_query.assert_not_called()
-    pinned_items_service.prune_missing_entity.assert_called_once_with(
-        kind="group",
-        item_id="missing-group",
-        library_root=tmp_path,
-    )
-    assert warnings == [
-        "Pinned group 'Group 1' is no longer available and will be removed from the sidebar."
-    ]
+    pinned_items_service.prune_missing_entity.assert_not_called()
+    assert warnings == ["This pinned item's photos could not be checked. Please try again."]
 
 
 def test_open_pinned_person_does_not_prune_on_people_service_error(
@@ -302,10 +444,10 @@ def test_route_requested_updates_router() -> None:
     coord._router.show_detail.assert_called_once_with()
 
 
-def test_detail_requested_uses_playback_coordinator() -> None:
+def test_detail_requested_uses_detail_navigation_port() -> None:
     coord = _make_coordinator()
     playback = MagicMock()
-    coord.set_playback_coordinator(playback)
+    coord.set_detail_navigation_port(playback)
 
     coord._handle_detail_requested(3)
 

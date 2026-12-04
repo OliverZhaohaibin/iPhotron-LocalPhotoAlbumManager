@@ -144,6 +144,8 @@ celerybeat.pid
 .env
 .envrc
 .venv
+.venv-build-recognition/
+.venv-model-export/
 env/
 venv/
 ENV/
@@ -213,9 +215,12 @@ marimo/_lsp/
 __marimo__/
 /maps/.idea/
 /build_output_debug/
+/benchmark-output/
 
 # Test artifacts
 /tmp/
+macos-detection-report.json
+macos-detection-report.md
 
 .idea/
 /tools/osmand_render_helper_native/qt6-msvc-importlibs/
@@ -237,3 +242,4 @@ __marimo__/
 /.codex
 /src/extension/
 /src/iPhoto/extension/
+/build-onnx/

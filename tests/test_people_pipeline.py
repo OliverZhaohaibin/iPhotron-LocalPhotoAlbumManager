@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-import os
-import sys
 import builtins
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -16,9 +15,9 @@ from iPhoto.people.manual_faces import (
 )
 from iPhoto.people.pipeline import (
     FaceClusterPipeline,
-    build_person_records_from_faces,
     _install_insightface_mask_renderer_stubs,
     _install_runtime_typing_compat,
+    build_person_records_from_faces,
     resolve_canonical_person_id,
 )
 from iPhoto.people.repository import FaceRecord, PersonProfile, PersonRecord
@@ -95,105 +94,137 @@ def _profile(
     )
 
 
-def test_face_pipeline_uses_shared_model_root(monkeypatch, tmp_path: Path) -> None:
-    calls: dict[str, object] = {}
+@pytest.fixture
+def local_insightface(monkeypatch):
+    calls = []
 
     class FakeFaceAnalysis:
-        def __init__(
-            self,
-            *,
-            name: str,
-            root: str,
-            allowed_modules: list[str],
-            providers: list[str],
-        ) -> None:
-            calls["name"] = name
-            calls["root"] = root
-            calls["allowed_modules"] = allowed_modules
-            calls["providers"] = providers
+        def __init__(self, **_kwargs):
+            pytest.fail("InsightFace's downloading constructor was called")
 
-        def prepare(self, *, ctx_id: int, det_size: tuple[int, int]) -> None:
-            calls["ctx_id"] = ctx_id
-            calls["det_size"] = det_size
+        def prepare(self, *, ctx_id, det_size):
+            assert (ctx_id, det_size) == (0, (640, 640))
 
-    insightface_module = ModuleType("insightface")
-    app_module = ModuleType("insightface.app")
-    face_analysis_module = ModuleType("insightface.app.face_analysis")
-    face_analysis_module.FaceAnalysis = FakeFaceAnalysis
-    app_module.face_analysis = face_analysis_module
-    insightface_module.app = app_module
+    def create_session(_runtime, path):
+        model_path = Path(path)
+        assert model_path.is_file()
+        calls.append(model_path)
+        image_size = {
+            "1k3d68.onnx": 192,
+            "2d106det.onnx": 192,
+            "genderage.onnx": 96,
+        }.get(model_path.name, 112)
+        return SimpleNamespace(
+            get_inputs=lambda: [SimpleNamespace(shape=[1, 3, image_size, image_size])],
+            get_outputs=lambda: [None] * (9 if model_path.name == "det_500m.onnx" else 1),
+        )
 
-    monkeypatch.setitem(sys.modules, "insightface", insightface_module)
-    monkeypatch.setitem(sys.modules, "insightface.app", app_module)
-    monkeypatch.setitem(sys.modules, "insightface.app.face_analysis", face_analysis_module)
+    monkeypatch.setattr("iPhoto.people.pipeline.RecognitionOnnxRuntime.create_session", create_session)
+
+    insightface = ModuleType("insightface")
+    app = ModuleType("insightface.app")
+    face_analysis = ModuleType("insightface.app.face_analysis")
+    face_analysis.FaceAnalysis = FakeFaceAnalysis
+    model_zoo = ModuleType("insightface.model_zoo")
+    arcface = ModuleType("insightface.model_zoo.arcface_onnx")
+    retinaface = ModuleType("insightface.model_zoo.retinaface")
+    arcface.ArcFaceONNX = lambda **kw: SimpleNamespace(taskname="recognition", **kw)
+    retinaface.RetinaFace = lambda **kw: SimpleNamespace(taskname="detection", **kw)
+    onnx_state = ModuleType("onnxruntime.capi.onnxruntime_pybind11_state")
+    for name in ("InvalidGraph", "InvalidProtobuf", "NoSuchFile"):
+        setattr(onnx_state, name, type(name, (Exception,), {}))
+    for module in (insightface, app, face_analysis, model_zoo, arcface, retinaface, onnx_state):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
     monkeypatch.setattr("iPhoto.people.pipeline._patch_insightface_alignment_estimate", lambda: None)
-    monkeypatch.setattr(
-        "iPhoto.people.pipeline._resolve_execution_providers",
-        lambda: ["CPUExecutionProvider"],
-    )
+    return calls
 
-    monkeypatch.setenv("INSIGHTFACE_HOME", str(tmp_path / "legacy-cache"))
 
-    model_root = tmp_path / "extension" / "models"
+@pytest.mark.parametrize("folder", ["models", "custom-models"])
+def test_face_pipeline_loads_only_local_models(local_insightface, tmp_path, folder):
+    model_root = tmp_path / folder
+    pack = model_root / "buffalo_s"
+    pack.mkdir(parents=True)
+    paths = [pack / name for name in ("det_500m.onnx", "w600k_mbf.onnx")]
+    for path in paths:
+        path.write_bytes(b"model")
     pipeline = FaceClusterPipeline(model_root=model_root)
 
     app = pipeline._ensure_face_analysis()
 
     assert app is pipeline._ensure_face_analysis()
-    assert model_root.is_dir()
-    assert calls == {
-        "name": "buffalo_s",
-        "root": str((tmp_path / "extension").resolve()),
-        "allowed_modules": ["detection", "recognition"],
-        "providers": ["CPUExecutionProvider"],
-        "ctx_id": -1,
-        "det_size": (640, 640),
-    }
-    assert os.environ["INSIGHTFACE_HOME"] == str((tmp_path / "extension").resolve())
+    assert app.det_model is app.models["detection"]
+    assert local_insightface == [path.resolve() for path in paths]
 
 
-def test_face_pipeline_reports_missing_cached_model_with_actionable_message(
-    monkeypatch, tmp_path: Path
-) -> None:
-    class FakeFaceAnalysis:
-        def __init__(
-            self,
-            *,
-            name: str,
-            root: str,
-            allowed_modules: list[str],
-            providers: list[str],
-        ) -> None:
-            del allowed_modules
-            raise RuntimeError("network unreachable")
+@pytest.mark.parametrize("with_recognition", [True, False])
+def test_custom_face_pack_excludes_landmark_and_attribute_models(
+    local_insightface, tmp_path, with_recognition
+):
+    from iPhoto.people.errors import FaceModelUnavailableError
 
-    insightface_module = ModuleType("insightface")
-    app_module = ModuleType("insightface.app")
-    face_analysis_module = ModuleType("insightface.app.face_analysis")
-    face_analysis_module.FaceAnalysis = FakeFaceAnalysis
-    app_module.face_analysis = face_analysis_module
-    insightface_module.app = app_module
+    pack = tmp_path / "custom_pack"
+    pack.mkdir()
+    names = ["1k3d68.onnx", "2d106det.onnx", "det_500m.onnx", "genderage.onnx"]
+    if with_recognition:
+        names.append("w600k_mbf.onnx")
+    for name in names:
+        (pack / name).write_bytes(b"model")
+    pipeline = FaceClusterPipeline(model_root=tmp_path, model_pack=pack.name)
+    try:
+        if with_recognition:
+            app = pipeline._ensure_face_analysis()
+            assert set(app.models) == {"detection", "recognition"}
+            assert Path(app.models["recognition"].model_file) == pack / "w600k_mbf.onnx"
+        else:
+            with pytest.raises(FaceModelUnavailableError) as exc:
+                pipeline._ensure_face_analysis()
+            assert exc.value.reason == "incomplete"
+    finally:
+        pipeline.close()
 
-    monkeypatch.setitem(sys.modules, "insightface", insightface_module)
-    monkeypatch.setitem(sys.modules, "insightface.app", app_module)
-    monkeypatch.setitem(sys.modules, "insightface.app.face_analysis", face_analysis_module)
-    monkeypatch.setattr("iPhoto.people.pipeline._patch_insightface_alignment_estimate", lambda: None)
-    monkeypatch.setattr(
-        "iPhoto.people.pipeline._resolve_execution_providers",
-        lambda: ["CPUExecutionProvider"],
-    )
 
-    model_root = tmp_path / "extension" / "models"
+@pytest.mark.parametrize("reason", ["missing", "incomplete"])
+def test_face_pipeline_reports_missing_pack_without_using_insightface_downloader(
+    local_insightface, tmp_path, reason
+):
+    from iPhoto.people.errors import FaceModelUnavailableError
+
+    model_root = tmp_path / "models"
+    if reason == "incomplete":
+        pack = model_root / "buffalo_s"
+        pack.mkdir(parents=True)
+        (pack / "det_500m.onnx").write_bytes(b"model")
     pipeline = FaceClusterPipeline(model_root=model_root)
 
-    monkeypatch.delenv("INSIGHTFACE_HOME", raising=False)
-    with pytest.raises(RuntimeError) as excinfo:
+    with pytest.raises(FaceModelUnavailableError, match="Install the People & Pets extension") as exc:
         pipeline._ensure_face_analysis()
 
-    message = str(excinfo.value)
-    assert "not cached" in message
-    assert str(model_root.resolve()) in message
-    assert "github.com" in message
+    assert exc.value.reason == reason
+    assert not local_insightface
+
+
+@pytest.mark.parametrize("error_name", ["InvalidProtobuf", "RuntimeError"])
+def test_face_pipeline_distinguishes_damaged_models_from_runtime_errors(
+    local_insightface, monkeypatch, tmp_path, error_name
+):
+    from iPhoto.people.errors import FaceModelUnavailableError, FaceRuntimeUnavailableError
+
+    pack = tmp_path / "buffalo_s"
+    pack.mkdir()
+    for name in ("det_500m.onnx", "w600k_mbf.onnx"):
+        (pack / name).write_bytes(b"nonempty")
+    from iPhoto.recognition.onnx_runtime import RecognitionModelError
+    error_type = RecognitionModelError if error_name == "InvalidProtobuf" else RuntimeError
+
+    def broken_model(*args, **kwargs):
+        raise error_type("could not load")
+
+    monkeypatch.setattr("iPhoto.people.pipeline.RecognitionOnnxRuntime.create_session", broken_model)
+    expected = FaceRuntimeUnavailableError if error_type is RuntimeError else FaceModelUnavailableError
+    with pytest.raises(expected) as failed:
+        FaceClusterPipeline(model_root=tmp_path)._ensure_face_analysis()
+    if expected is FaceModelUnavailableError:
+        assert failed.value.reason == "incomplete"
 
 
 def test_face_pipeline_installs_lightweight_albumentations_stub(
@@ -339,6 +370,74 @@ def test_face_pipeline_reports_unreadable_image_without_error_traceback(
     assert results[0].error
     assert "Skipping face detection for unreadable image" in caplog.text
     assert "Face detection failed" not in caplog.text
+
+
+@pytest.mark.parametrize("fallback", ["v2-backup", "v1", "v1-backup", "cache", "bundled"])
+@pytest.mark.parametrize("damage", ["corrupt", "incomplete"])
+def test_invalid_active_people_models_use_verified_fallback(tmp_path, monkeypatch, fallback, damage):
+    import hashlib
+    import json
+    from iPhoto.people import model_paths
+
+    active = tmp_path / "v2/models"
+    roots = {
+        "v2-backup": tmp_path / "v2/.backup/models",
+        "v1": tmp_path / "v1/models",
+        "v1-backup": tmp_path / "v1/.backup/models",
+        "cache": tmp_path / "cache",
+        "bundled": tmp_path / "bundled",
+    }
+    identities = {}
+    for name in model_paths.BUFFALO_S_FILES:
+        content = f"verified {name}".encode()
+        identities[f"buffalo_s/{name}"] = {"size": len(content), "sha256": hashlib.sha256(content).hexdigest()}
+        good = roots[fallback] / "buffalo_s" / name
+        good.parent.mkdir(parents=True, exist_ok=True)
+        good.write_bytes(content)
+        bad = active / "buffalo_s" / name
+        bad.parent.mkdir(parents=True, exist_ok=True)
+        bad.write_bytes(b"x" * len(content))
+    if damage == "incomplete":
+        (active / "buffalo_s" / model_paths.BUFFALO_S_FILES[0]).unlink()
+    contract = tmp_path / "contract.json"
+    contract.write_text(json.dumps({"files": identities}))
+    monkeypatch.setattr(model_paths, "_FACE_CONTRACT_PATH", contract)
+    monkeypatch.setattr(model_paths, "installed_recognition_model_roots", lambda: (active, roots["v2-backup"]))
+    monkeypatch.setattr(model_paths, "legacy_recognition_model_roots", lambda: (roots["v1"], roots["v1-backup"]))
+    monkeypatch.setattr(model_paths, "bundled_face_model_dir", lambda: roots["bundled"])
+    assert model_paths.resolve_face_model_dir(tmp_path / "cache") == roots[fallback]
+
+
+@pytest.mark.parametrize("damage", ["missing", "empty", "same-size-corrupt", "wrong-size", "incomplete"])
+def test_no_verified_face_models_never_returns_unverified_cache(tmp_path, monkeypatch, damage):
+    import hashlib
+    import json
+    from iPhoto.people import model_paths
+
+    cache = tmp_path / "cache"
+    files = {}
+    for name in model_paths.BUFFALO_S_FILES:
+        content = f"official {name}".encode()
+        files[f"buffalo_s/{name}"] = {"size": len(content), "sha256": hashlib.sha256(content).hexdigest()}
+        if damage == "missing":
+            continue
+        path = cache / "buffalo_s" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes({
+            "empty": b"", "same-size-corrupt": b"x" * len(content),
+            "wrong-size": b"x", "incomplete": content,
+        }[damage])
+    if damage == "incomplete":
+        (cache / "buffalo_s" / model_paths.BUFFALO_S_FILES[0]).unlink()
+    contract = tmp_path / "contract.json"
+    contract.write_text(json.dumps({"files": files}))
+    monkeypatch.setattr(model_paths, "_FACE_CONTRACT_PATH", contract)
+    monkeypatch.setattr(model_paths, "installed_recognition_model_roots", lambda: ())
+    monkeypatch.setattr(model_paths, "legacy_recognition_model_roots", lambda: ())
+    monkeypatch.setattr(model_paths, "bundled_face_model_dir", lambda: tmp_path / "missing-bundle")
+    before = {path: path.read_bytes() for path in cache.rglob("*") if path.is_file()}
+    assert model_paths.resolve_face_model_dir(cache) is None
+    assert before == {path: path.read_bytes() for path in cache.rglob("*") if path.is_file()}
 
 
 def test_build_manual_face_record_saves_requested_box_without_face_detection(

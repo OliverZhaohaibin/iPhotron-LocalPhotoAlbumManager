@@ -19,34 +19,45 @@
 
 ## 📥 下载与安装
 
-[![下载 Windows 版本](https://img.shields.io/badge/⬇️%20下载-Windows%20(.exe)-blue?style=for-the-badge&logo=windows)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v6.6.8/v6.68-x86-setup.exe)
-[![下载 Linux 版本（.deb）](https://img.shields.io/badge/⬇️%20下载-Linux%20(.deb)-orange?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v6.6.8/iphotron_6.6.8_amd64.deb)
-[![下载 Linux 版本（.AppImage）](https://img.shields.io/badge/⬇️%20下载-Linux%20(.AppImage)-brightgreen?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v6.6.8/iPhotron-6.6.8-x86_64.AppImage)
-[![下载 Linux 版本（.flatpak）](https://img.shields.io/badge/⬇️%20下载-Linux%20(.flatpak)-purple?style=for-the-badge&logo=flatpak&logoColor=white)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v6.6.8/com.github.OliverZhaohaibin.iPhotron-6.6.8-x86_64.flatpak)
+[![下载 Windows 版本](https://img.shields.io/badge/⬇️%20下载-Windows%20(.exe)-blue?style=for-the-badge&logo=windows)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v7.0.0/iPhotron-7.0.0-windows-x64-setup.exe)
+[![下载 Linux 版本（.deb）](https://img.shields.io/badge/⬇️%20下载-Linux%20(.deb)-orange?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v7.0.0/iphotron_7.0.0_amd64.deb)
+[![下载 Linux 版本（.AppImage）](https://img.shields.io/badge/⬇️%20下载-Linux%20(.AppImage)-brightgreen?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v7.0.0/iPhotron-7.0.0-x86_64.AppImage)
+[![下载 Linux 版本（.flatpak）](https://img.shields.io/badge/⬇️%20下载-Linux%20(.flatpak)-purple?style=for-the-badge&logo=flatpak&logoColor=white)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v7.0.0/com.github.OliverZhaohaibin.iPhotron-7.0.0-x86_64.flatpak)
+
+[![地图扩展 — Windows](https://img.shields.io/badge/%E5%9C%B0%E5%9B%BE%E6%89%A9%E5%B1%95-Windows%20(zip)-blue?style=for-the-badge)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v5.0.0/extension.zip)
+[![地图扩展 — Linux](https://img.shields.io/badge/%E5%9C%B0%E5%9B%BE%E6%89%A9%E5%B1%95-Linux%20(tar.xz)-orange?style=for-the-badge)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v5.0.0/extension.tar.xz)
+[![人物与宠物模型（全平台通用）](https://img.shields.io/badge/%E4%BA%BA%E7%89%A9%E4%B8%8E%E5%AE%A0%E7%89%A9%E6%A8%A1%E5%9E%8B%EF%BC%88%E5%85%A8%E5%B9%B3%E5%8F%B0%E9%80%9A%E7%94%A8%EF%BC%89-ZIP-green?style=for-the-badge)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/People%26Pets-models-v2/iphotron-recognition-models-v2.zip)
+
+如果应用内下载或安装失败，可通过以上按钮手动下载。
+**人物与宠物模型 ZIP 全平台通用（Windows、macOS、Linux）**，下载后在设置中的
+“人物与宠物模型”选择“从文件安装…”。地图按钮分别直链下载 **Windows 的 extension.zip**
+和 **Linux 的 extension.tar.xz**，请下载对应平台的文件，再从设置中的
+“地图扩展”选择“从文件安装…”。macOS 地图扩展随应用提供，首次使用时自动准备；
+地图压缩包不跨平台通用。详见[地图安装帮助](../misc/MAP_EXTENSION_INSTALLATION.md)。
 
 **💡 快速安装：** 点击上方按钮直接下载最新安装程序。
 
-**最新稳定版：** v6.6.8。下方功能文档描述的是当前开发分支；标记为
-Unreleased 的功能不一定包含在上方 v6.6.8 安装包中。
+**最新稳定版：** v7.0.0。下方功能文档描述的是当前开发分支；标记为
+Unreleased 的功能不一定包含在上方 v7.0.0 安装包中。
 
 - **Windows：** 直接运行 `.exe` 安装程序。
 - **Linux：** 安装命令为：
 
 ```bash
-sudo apt install ./iphotron_6.6.8_amd64.deb
+sudo apt install ./iphotron_7.0.0_amd64.deb
 ```
 
 - **Linux（AppImage）：** 赋予执行权限后直接运行：
 
 ```bash
-chmod +x iPhotron-6.6.8-x86_64.AppImage
-./iPhotron-6.6.8-x86_64.AppImage
+chmod +x iPhotron-7.0.0-x86_64.AppImage
+./iPhotron-7.0.0-x86_64.AppImage
 ```
 
 - **Linux（Flatpak）：** 使用 Flatpak 安装 bundle：
 
 ```bash
-flatpak install --user ./com.github.OliverZhaohaibin.iPhotron-6.6.8-x86_64.flatpak
+flatpak install --user ./com.github.OliverZhaohaibin.iPhotron-7.0.0-x86_64.flatpak
 ```
 
 v6.6.8 Flatpak 保留历史文件名和应用身份；后续 Flatpak bundle 使用

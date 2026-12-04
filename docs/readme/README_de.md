@@ -19,36 +19,49 @@
 
 ## 📥 Download & Installation
 
-[![Für Windows herunterladen](https://img.shields.io/badge/⬇️%20Download-Windows%20(.exe)-blue?style=for-the-badge&logo=windows)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v6.6.8/v6.68-x86-setup.exe)
-[![Für Linux herunterladen (.deb)](https://img.shields.io/badge/⬇️%20Download-Linux%20(.deb)-orange?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v6.6.8/iphotron_6.6.8_amd64.deb)
-[![Für Linux herunterladen (.AppImage)](https://img.shields.io/badge/⬇️%20Download-Linux%20(.AppImage)-brightgreen?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v6.6.8/iPhotron-6.6.8-x86_64.AppImage)
-[![Für Linux herunterladen (.flatpak)](https://img.shields.io/badge/⬇️%20Download-Linux%20(.flatpak)-purple?style=for-the-badge&logo=flatpak&logoColor=white)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v6.6.8/com.github.OliverZhaohaibin.iPhotron-6.6.8-x86_64.flatpak)
+[![Für Windows herunterladen](https://img.shields.io/badge/⬇️%20Download-Windows%20(.exe)-blue?style=for-the-badge&logo=windows)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v7.0.0/iPhotron-7.0.0-windows-x64-setup.exe)
+[![Für Linux herunterladen (.deb)](https://img.shields.io/badge/⬇️%20Download-Linux%20(.deb)-orange?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v7.0.0/iphotron_7.0.0_amd64.deb)
+[![Für Linux herunterladen (.AppImage)](https://img.shields.io/badge/⬇️%20Download-Linux%20(.AppImage)-brightgreen?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v7.0.0/iPhotron-7.0.0-x86_64.AppImage)
+[![Für Linux herunterladen (.flatpak)](https://img.shields.io/badge/⬇️%20Download-Linux%20(.flatpak)-purple?style=for-the-badge&logo=flatpak&logoColor=white)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v7.0.0/com.github.OliverZhaohaibin.iPhotron-7.0.0-x86_64.flatpak)
+
+[![Kartenerweiterung — Windows](https://img.shields.io/badge/Kartenerweiterung-Windows%20(zip)-blue?style=for-the-badge)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v5.0.0/extension.zip)
+[![Kartenerweiterung — Linux](https://img.shields.io/badge/Kartenerweiterung-Linux%20(tar.xz)-orange?style=for-the-badge)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v5.0.0/extension.tar.xz)
+[![People & Pets Modelle — Alle Plattformen](https://img.shields.io/badge/People%20%26%20Pets%20Modelle%20%E2%80%94%20Alle%20Plattformen-ZIP-green?style=for-the-badge)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/People%26Pets-models-v2/iphotron-recognition-models-v2.zip)
+
+Falls Download oder Installation in der App fehlschlagen, nutzen Sie diese manuellen Downloads.
+Die **People-&-Pets-Modell-ZIP ist für Windows, macOS und Linux identisch**.
+Öffnen Sie in den Einstellungen People & Pets Models und wählen Sie **Install from File…**.
+Die Karten-Schaltflächen laden die Archive direkt herunter: **extension.zip für Windows** und **extension.tar.xz für Linux**.
+Wählen Sie das passende Archiv unter Einstellungen → Map Extension → **Install from File…**.
+Unter macOS wird die Kartenerweiterung mit der App geliefert und automatisch vorbereitet;
+die Kartenarchive sind plattformspezifisch.
+Siehe [Hilfe zur Karteninstallation](../misc/MAP_EXTENSION_INSTALLATION.md).
 
 
 **💡 Schnellinstallation:** Klicken Sie auf die Schaltflächen oben, um das neueste Installationsprogramm direkt herunterzuladen.
 
-**Neueste stabile Version:** v6.6.8. Die folgende Funktionsdokumentation
+**Neueste stabile Version:** v7.0.0. Die folgende Funktionsdokumentation
 beschreibt den aktuellen Entwicklungszweig. Als Unreleased markierte Funktionen
-sind möglicherweise nicht in den obigen v6.6.8-Installern enthalten.
+sind möglicherweise nicht in den obigen v7.0.0-Installern enthalten.
 
 - **Windows:** Führen Sie das `.exe`-Installationsprogramm direkt aus.
 - **Linux:** Installationsbefehl:
 
 ```bash
-sudo apt install ./iphotron_6.6.8_amd64.deb
+sudo apt install ./iphotron_7.0.0_amd64.deb
 ```
 
 - **Linux (AppImage):** Datei ausführbar machen und direkt starten:
 
 ```bash
-chmod +x iPhotron-6.6.8-x86_64.AppImage
-./iPhotron-6.6.8-x86_64.AppImage
+chmod +x iPhotron-7.0.0-x86_64.AppImage
+./iPhotron-7.0.0-x86_64.AppImage
 ```
 
 - **Linux (Flatpak):** Bundle mit Flatpak installieren:
 
 ```bash
-flatpak install --user ./com.github.OliverZhaohaibin.iPhotron-6.6.8-x86_64.flatpak
+flatpak install --user ./com.github.OliverZhaohaibin.iPhotron-7.0.0-x86_64.flatpak
 ```
 
 Das Flatpak v6.6.8 behält seinen historischen Dateinamen und seine bisherige

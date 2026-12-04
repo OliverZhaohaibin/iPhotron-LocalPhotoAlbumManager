@@ -24,12 +24,13 @@
 [![下载 Linux 版本（.AppImage）](https://img.shields.io/badge/⬇️%20下载-Linux%20(.AppImage)-brightgreen?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v7.0.0/iPhotron-7.0.0-x86_64.AppImage)
 [![下载 Linux 版本（.flatpak）](https://img.shields.io/badge/⬇️%20下载-Linux%20(.flatpak)-purple?style=for-the-badge&logo=flatpak&logoColor=white)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v7.0.0/com.github.OliverZhaohaibin.iPhotron-7.0.0-x86_64.flatpak)
 
-[![地图扩展](https://img.shields.io/badge/%E5%9C%B0%E5%9B%BE%E6%89%A9%E5%B1%95-Download-blue?style=for-the-badge)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/tag/v5.0.0)
+[![地图扩展 — Windows](https://img.shields.io/badge/%E5%9C%B0%E5%9B%BE%E6%89%A9%E5%B1%95-Windows%20(zip)-blue?style=for-the-badge)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v5.0.0/extension.zip)
+[![地图扩展 — Linux](https://img.shields.io/badge/%E5%9C%B0%E5%9B%BE%E6%89%A9%E5%B1%95-Linux%20(tar.xz)-orange?style=for-the-badge)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v5.0.0/extension.tar.xz)
 [![人物与宠物模型（全平台通用）](https://img.shields.io/badge/%E4%BA%BA%E7%89%A9%E4%B8%8E%E5%AE%A0%E7%89%A9%E6%A8%A1%E5%9E%8B%EF%BC%88%E5%85%A8%E5%B9%B3%E5%8F%B0%E9%80%9A%E7%94%A8%EF%BC%89-ZIP-green?style=for-the-badge)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/People%26Pets-models-v2/iphotron-recognition-models-v2.zip)
 
 如果应用内下载或安装失败，可通过以上按钮手动下载。
 **人物与宠物模型 ZIP 全平台通用（Windows、macOS、Linux）**，下载后在设置中的
-“人物与宠物模型”选择“从文件安装…”。地图下载页提供 **Windows 的 extension.zip**
+“人物与宠物模型”选择“从文件安装…”。地图按钮分别直链下载 **Windows 的 extension.zip**
 和 **Linux 的 extension.tar.xz**，请下载对应平台的文件，再从设置中的
 “地图扩展”选择“从文件安装…”。macOS 地图扩展随应用提供，首次使用时自动准备；
 地图压缩包不跨平台通用。详见[地图安装帮助](../misc/MAP_EXTENSION_INSTALLATION.md)。

@@ -24,13 +24,14 @@
 [![Für Linux herunterladen (.AppImage)](https://img.shields.io/badge/⬇️%20Download-Linux%20(.AppImage)-brightgreen?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v7.0.0/iPhotron-7.0.0-x86_64.AppImage)
 [![Für Linux herunterladen (.flatpak)](https://img.shields.io/badge/⬇️%20Download-Linux%20(.flatpak)-purple?style=for-the-badge&logo=flatpak&logoColor=white)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v7.0.0/com.github.OliverZhaohaibin.iPhotron-7.0.0-x86_64.flatpak)
 
-[![Kartenerweiterung](https://img.shields.io/badge/Kartenerweiterung-Download-blue?style=for-the-badge)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/tag/v5.0.0)
+[![Kartenerweiterung — Windows](https://img.shields.io/badge/Kartenerweiterung-Windows%20(zip)-blue?style=for-the-badge)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v5.0.0/extension.zip)
+[![Kartenerweiterung — Linux](https://img.shields.io/badge/Kartenerweiterung-Linux%20(tar.xz)-orange?style=for-the-badge)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v5.0.0/extension.tar.xz)
 [![People & Pets Modelle — Alle Plattformen](https://img.shields.io/badge/People%20%26%20Pets%20Modelle%20%E2%80%94%20Alle%20Plattformen-ZIP-green?style=for-the-badge)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/People%26Pets-models-v2/iphotron-recognition-models-v2.zip)
 
 Falls Download oder Installation in der App fehlschlagen, nutzen Sie diese manuellen Downloads.
 Die **People-&-Pets-Modell-ZIP ist für Windows, macOS und Linux identisch**.
 Öffnen Sie in den Einstellungen People & Pets Models und wählen Sie **Install from File…**.
-Die Kartendownloadseite bietet **extension.zip für Windows** und **extension.tar.xz für Linux**.
+Die Karten-Schaltflächen laden die Archive direkt herunter: **extension.zip für Windows** und **extension.tar.xz für Linux**.
 Wählen Sie das passende Archiv unter Einstellungen → Map Extension → **Install from File…**.
 Unter macOS wird die Kartenerweiterung mit der App geliefert und automatisch vorbereitet;
 die Kartenarchive sind plattformspezifisch.

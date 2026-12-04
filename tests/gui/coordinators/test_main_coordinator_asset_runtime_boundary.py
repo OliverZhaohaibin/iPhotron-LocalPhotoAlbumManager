@@ -567,12 +567,14 @@ def test_asset_reload_request_ignores_unrelated_collection(tmp_path: Path) -> No
     store.reload_current_selection.assert_not_called()
 
 
-def test_handle_people_snapshot_sidebar_refresh_prunes_people_pins_before_refresh() -> None:
+@pytest.mark.parametrize("pins_changed", [False, True])
+def test_handle_people_snapshot_sidebar_refresh_prunes_people_pins_before_refresh(pins_changed) -> None:
     coordinator = MainCoordinator.__new__(MainCoordinator)
     root = Path("/library")
     coordinator._context = MagicMock()
     coordinator._context.library.root.return_value = root
     coordinator._pinned_items_service = MagicMock()
+    coordinator._pinned_items_service.prune_missing_people_entities.return_value = pins_changed
     coordinator._window = MagicMock(ui=MagicMock(sidebar=MagicMock()))
 
     event = SimpleNamespace(
@@ -592,7 +594,11 @@ def test_handle_people_snapshot_sidebar_refresh_prunes_people_pins_before_refres
         person_redirects={"person-a": "person-b"},
         group_redirects={"group-a": "group-b"},
     )
-    coordinator._window.ui.sidebar.refresh_tree_model.assert_called_once_with()
+    coordinator._window.ui.sidebar.refresh_tree_model.assert_not_called()
+    if pins_changed:
+        coordinator._window.ui.sidebar.refresh_recognition_items.assert_not_called()
+    else:
+        coordinator._window.ui.sidebar.refresh_recognition_items.assert_called_once_with(event)
 
 
 def test_library_rebind_does_not_create_absent_map_services():

@@ -737,6 +737,32 @@ def test_people_cluster_gallery_loads_query_and_returns_to_people(tmp_path: Path
     assert vm.is_in_cluster_gallery() is False
 
 
+@pytest.mark.parametrize("pinned", [False, True])
+def test_annotation_only_snapshot_keeps_identity_collection_loaded(tmp_path: Path, pinned) -> None:
+    people = MagicMock()
+    people.library_root.return_value = tmp_path
+    people.build_cluster_query.return_value = AssetQuery(asset_ids=["current", "first"])
+    vm, store, *_ = _make_vm(library_root=tmp_path, people_service=people)
+    opener = vm.open_pinned_people_query if pinned else vm.open_people_cluster_gallery
+    opener(AssetQuery(asset_ids=["first", "current"]), kind="person", entity_id="person-a")
+    store.load_selection.reset_mock()
+    routes = []
+    vm.route_requested.connect(routes.append)
+
+    vm.handle_people_snapshot_committed(PeopleSnapshotEvent(
+        library_root=tmp_path,
+        revision=1,
+        changed_asset_ids=("current",),
+        changed_person_ids=("person-a",),
+    ))
+
+    store.load_selection.assert_not_called()
+    assert routes == []
+    # Availability refreshes still reload indexed rows, even with the same IDs.
+    vm.refresh_identity_selection(AssetQuery(asset_ids=["first", "current"]))
+    assert store.load_selection.call_args.kwargs["preserve_selection_anchor"] is True
+
+
 def test_people_cluster_gallery_retargets_after_snapshot_redirect(tmp_path: Path) -> None:
     reset_global_repository()
     reset_people_index_coordinators()

@@ -275,6 +275,62 @@ class AlbumTreeModel(QAbstractItemModel):
 
         self._emit_display_changed(self._root_item)
 
+    def refresh_recognition_items(self, event: object) -> None:
+        """Refresh affected pin labels without resetting navigation or expansion."""
+
+        root = self._library.root()
+        if root is None or getattr(event, "library_root", None) != root:
+            return
+        changed = {
+            "person": set(getattr(event, "changed_person_ids", ()) or ()),
+            "pet": set(getattr(event, "changed_pet_ids", ()) or ()),
+            "group": set(getattr(event, "changed_group_ids", ()) or ()),
+        }
+        has_changes = any(changed.values())
+        # Group titles depend on member names, but rename events list only the
+        # changed person or pet.
+        members_changed = bool(changed["person"] or changed["pet"])
+        affected = {
+            key: item
+            for key, item in self._pinned_map.items()
+            if key[0] in changed
+            and (
+                not has_changes
+                or key[1] in changed[key[0]]
+                or (key[0] == "group" and members_changed)
+            )
+        }
+        if not affected:
+            return
+        kinds = {kind for kind, _ in affected}
+        summaries: dict[tuple[str, str], object] = {}
+        if kinds.intersection({"person", "group"}):
+            people = resolve_people_service(self._library, library_root=root)
+            if people is not None:
+                clusters = people.list_clusters()
+                summaries.update((("person", value.person_id), value) for value in clusters)
+                if "group" in kinds:
+                    summaries.update(
+                        (("group", value.group_id), value)
+                        for value in people.list_groups(summaries=clusters)
+                    )
+        if "pet" in kinds:
+            pets = getattr(self._library, "pet_service", None)
+            if pets is not None:
+                summaries.update(
+                    (("pet", value.pet_id), value)
+                    for value in pets.list_pets(include_hidden=True)
+                )
+        for key, item in affected.items():
+            pin = item.pinned_item
+            if pin is None or pin.custom_label:
+                continue
+            title = str(getattr(summaries.get(key), "name", "") or "").strip() or pin.label
+            if title != item.title:
+                item.title = title
+                index = self.createIndex(item.row(), 0, item)
+                self.dataChanged.emit(index, index, [Qt.ItemDataRole.DisplayRole])
+
     def index_for_path(self, path: Path) -> QModelIndex:
         """Return the model index associated with *path*, if any."""
 

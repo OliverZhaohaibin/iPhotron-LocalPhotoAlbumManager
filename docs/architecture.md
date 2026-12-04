@@ -396,6 +396,16 @@ conflicts, hidden-state protection, reference integrity, and transaction/recover
 guards remain binding; malformed model inputs and persistence failures retain
 their error handling.
 
+Manual face submissions preserve the current media and its Detail render
+transaction. Annotation-only events update Info avatars and face overlays by
+detection identity without reloading an unchanged identity gallery. Membership
+refreshes preserve the path/asset selection anchor through asynchronous window
+loading. GUI submission callbacks are bound to their library generation and
+source media; a late completion cannot replace a newer media's presentation.
+A manual annotation can keep its circle and name visible on the current media
+without changing the global face-name preference. Leaving that media clears
+this temporary display state.
+
 The dashboard stores one shared card order in `face_state.db` in
 `identity_card_orders`, keyed by identity kind and ID. The default layout
 interleaves cards by photo count while preserving the relative People order from

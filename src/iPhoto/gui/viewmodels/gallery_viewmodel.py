@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Iterable, Literal, Optional
 
@@ -323,19 +324,26 @@ class GalleryViewModel(BaseViewModel):
         if not query.asset_ids and self.current_section.value != "pinned_people_gallery":
             self.return_from_cluster_gallery()
             return
-        self._load_identity_gallery_selection(root, query)
+        self._load_identity_gallery_selection(root, query, preserve_selection_anchor=True)
 
-    def _load_identity_gallery_selection(self, root: Path, query: AssetQuery) -> None:
+    def _load_identity_gallery_selection(
+        self,
+        root: Path,
+        query: AssetQuery,
+        *,
+        preserve_selection_anchor: bool = False,
+    ) -> None:
+        load_options = {"preserve_selection_anchor": True} if preserve_selection_anchor else {}
         if query.asset_ids:
             self.current_query.value = query
             self.current_direct_assets.value = None
-            self._store.load_selection(root, query=query)
+            self._store.load_selection(root, query=query, **load_options)
             return
 
         # AssetQuery treats an empty ID list as unrestricted.
         self.current_query.value = None
         self.current_direct_assets.value = []
-        self._store.load_selection(root, direct_assets=[], library_root=root)
+        self._store.load_selection(root, direct_assets=[], library_root=root, **load_options)
 
     def return_from_cluster_gallery(self) -> None:
         if self._cluster_gallery_origin == "location" or (
@@ -424,7 +432,16 @@ class GalleryViewModel(BaseViewModel):
             return
 
         self._people_cluster_id = current_id
-        self._load_identity_gallery_selection(root, query)
+        # Recognition edits can change names, crops and counts without changing
+        # the media collection. Availability refreshes have their own entry point.
+        if current_query is not None and (
+            set(query.asset_ids) == set(current_query.asset_ids)
+            and replace(query, asset_ids=[]) == replace(current_query, asset_ids=[])
+        ):
+            return
+        if not query.asset_ids and self.current_direct_assets.value == []:
+            return
+        self._load_identity_gallery_selection(root, query, preserve_selection_anchor=True)
 
     def return_to_map_from_cluster_gallery(self) -> None:
         self.return_from_cluster_gallery()

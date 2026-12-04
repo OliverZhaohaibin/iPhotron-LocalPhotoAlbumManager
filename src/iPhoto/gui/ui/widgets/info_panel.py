@@ -205,6 +205,12 @@ class _FaceAvatarWidget(QLabel):
     def set_candidates(self, candidates: list[object]) -> None:
         self._candidates = list(candidates)
 
+    def set_annotation(self, annotation: object) -> None:
+        changed = InfoPanel._face_signature(self._annotation) != InfoPanel._face_signature(annotation)
+        self._annotation = annotation
+        if changed:
+            self._refresh_visual_state()
+
     def contextMenuEvent(self, event) -> None:  # type: ignore[override]
         menu = self._build_context_menu()
         if menu is None:
@@ -349,6 +355,9 @@ class _FaceAvatarWidget(QLabel):
         self._refresh_visual_state()
 
     def _refresh_visual_state(self) -> None:
+        self.setEnabled(
+            not self._annotation.face_id.startswith(("pending-manual-", "person:pending-manual-"))
+        )
         pixmap = _avatar_pixmap(self._annotation.thumbnail_path)
         border = (
             f"border: 2px solid {self._ACTIVE_BORDER_COLOR};"
@@ -834,14 +843,19 @@ class InfoPanel(QWidget):
         if previous_rel != self._current_rel:
             self._reset_body_scroll_to_top()
 
-    def set_asset_faces(self, annotations: list[object]) -> None:
+    def set_asset_faces(
+        self,
+        annotations: list[object],
+        *,
+        replacements: Mapping[str, str] | None = None,
+    ) -> None:
         next_signature = tuple(self._face_signature(annotation) for annotation in annotations)
         if next_signature == self._asset_face_signature:
             self._asset_faces = list(annotations)
             return
         self._asset_faces = list(annotations)
         self._asset_face_signature = next_signature
-        self._rebuild_face_strip()
+        self._rebuild_face_strip(replacements=replacements)
         self._refresh_or_schedule_panel_geometry()
 
     def set_face_action_candidates(self, candidates: list[object]) -> None:
@@ -1458,21 +1472,32 @@ class InfoPanel(QWidget):
         self._location_editor.setFocus(Qt.FocusReason.OtherFocusReason)
         return True
 
-    def _rebuild_face_strip(self) -> None:
+    def _rebuild_face_strip(self, *, replacements: Mapping[str, str] | None = None) -> None:
         updates_enabled = self._face_container.updatesEnabled()
         if updates_enabled:
             self._face_container.setUpdatesEnabled(False)
         try:
+            avatars = {
+                (getattr(widget._annotation, "kind", "person"), widget._annotation.face_id): widget
+                for widget in self._face_avatar_widgets()
+            }
+            previous_ids = {saved: pending for pending, saved in (replacements or {}).items()}
             while self._face_layout.count() > 0:
-                item = self._face_layout.takeAt(0)
-                widget = item.widget()
-                if widget is not None:
-                    if widget is self._face_add_button:
-                        widget.hide()
-                    else:
-                        widget.deleteLater()
+                self._face_layout.takeAt(0)
             for annotation in self._asset_faces:
-                self._face_layout.addWidget(self._make_face_avatar(annotation))
+                kind = getattr(annotation, "kind", "person")
+                avatar = avatars.pop((kind, annotation.face_id), None)
+                if avatar is None:
+                    avatar = avatars.pop((kind, previous_ids.get(annotation.face_id)), None)
+                if avatar is None:
+                    avatar = self._make_face_avatar(annotation)
+                else:
+                    avatar.set_annotation(annotation)
+                    avatar.set_candidates(self._face_action_candidates)
+                self._face_layout.addWidget(avatar)
+            for avatar in avatars.values():
+                avatar.hide()
+                avatar.deleteLater()
             self._face_add_button.show()
             self._face_layout.addWidget(self._face_add_button)
             self._face_separator.setVisible(True)

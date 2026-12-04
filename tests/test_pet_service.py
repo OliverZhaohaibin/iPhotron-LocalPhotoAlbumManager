@@ -622,6 +622,123 @@ def test_dedupe_supported_species_boxes_suppresses_img_3747_cross_species_duplic
     assert _dedupe_supported_species_boxes(boxes) == [boxes[0]]
 
 
+@pytest.mark.parametrize(
+    "scale,offset", [(0.5, (0, 0)), (1, (0, 0)), (1, (2, -2)), (2, (-2, 2))],
+)
+@pytest.mark.parametrize("dog_confidence", [0.468, 0.65])
+def test_dedupe_supported_species_boxes_suppresses_whatsapp_cat_dog_duplicate(
+    scale: float,
+    offset: tuple[int, int],
+    dog_confidence: float,
+) -> None:
+    # Both full-body boxes came from the same cat in the reported photo.
+    outer = tuple(round(value * scale) for value in (519, 89, 489, 849))
+    inner = tuple(
+        round(value * scale)
+        for value in (539 + offset[0], 110 + offset[1], 464, 804)
+    )
+    cat = _DetectedPetBox(outer, 0.7077, "cat")
+    dog = _DetectedPetBox(inner, dog_confidence, "dog")
+
+    assert _dedupe_supported_species_boxes([cat, dog]) == [cat]
+    assert _dedupe_supported_species_boxes([dog, cat]) == [cat]
+
+
+@pytest.mark.parametrize(
+    "inner",
+    [(30, 0, 170, 50), (50, 0, 100, 50)],
+    ids=["offset-center", "different-scale"],
+)
+def test_dedupe_supported_species_boxes_keeps_distinct_contained_cross_species_pet(
+    inner: tuple[int, int, int, int],
+) -> None:
+    boxes = [
+        _DetectedPetBox((0, 0, 200, 50), 0.90, "cat"),
+        _DetectedPetBox(inner, 0.50, "dog"),
+    ]
+
+    assert _dedupe_supported_species_boxes(boxes) == boxes
+
+
+@pytest.mark.parametrize("score_type", [float, np.float32], ids=["float64", "float32"])
+@pytest.mark.parametrize(
+    "lower_confidence,higher_confidence,expected_index",
+    [
+        (0.70, 0.90, 0),
+        (0.70, 0.89999, 0),
+        (0.70, 0.90001, 1),
+        (0.65, 0.85, 0),
+        (0.65, 0.85001, 1),
+    ],
+    ids=["exactly-20", "below-20", "above-20", "exactly-20-rounded", "above-20-rounded"],
+)
+def test_dedupe_supported_species_boxes_confidence_gap_overrides_quality(
+    score_type,
+    lower_confidence: float,
+    higher_confidence: float,
+    expected_index: int,
+) -> None:
+    lower_confidence = float(score_type(lower_confidence))
+    higher_confidence = float(score_type(higher_confidence))
+    boxes = [
+        _DetectedPetBox(
+            (0, 0, 300, 300),
+            lower_confidence,
+            "cat",
+            quality_score=pet_pipeline._pet_candidate_quality_score(
+                confidence=lower_confidence,
+                relative_area_ratio=1.0,
+            ),
+        ),
+        _DetectedPetBox(
+            (100, 100, 100, 100),
+            higher_confidence,
+            "cat",
+            quality_score=pet_pipeline._pet_candidate_quality_score(
+                confidence=higher_confidence,
+                relative_area_ratio=1 / 9,
+            ),
+        ),
+    ]
+
+    assert boxes[0].quality_score > boxes[1].quality_score
+    assert _dedupe_supported_species_boxes(boxes) == [boxes[expected_index]]
+    assert _dedupe_supported_species_boxes(list(reversed(boxes))) == [boxes[expected_index]]
+
+
+def test_dedupe_supported_species_boxes_prefers_confidence_for_cross_species_duplicate() -> None:
+    boxes = [
+        _DetectedPetBox((0, 0, 100, 100), 0.60, "dog", quality_score=0.90),
+        _DetectedPetBox((2, 2, 96, 96), 0.81, "cat", quality_score=0.80),
+    ]
+
+    assert _dedupe_supported_species_boxes(boxes) == [boxes[1]]
+
+
+def test_dedupe_supported_species_boxes_keeps_unrelated_lower_confidence_pets() -> None:
+    boxes = [
+        _DetectedPetBox((0, 0, 100, 100), 0.90, "cat"),
+        _DetectedPetBox((15, 0, 100, 100), 0.50, "dog"),
+        _DetectedPetBox((200, 0, 100, 100), 0.40, "cat"),
+    ]
+
+    assert _dedupe_supported_species_boxes(boxes) == boxes
+
+
+@pytest.mark.parametrize("second_confidence,expected_indices", [(0.61, [2]), (0.91, [0, 1])])
+def test_dedupe_supported_species_boxes_replaces_only_after_resolving_all_conflicts(
+    second_confidence: float,
+    expected_indices: list[int],
+) -> None:
+    boxes = [
+        _DetectedPetBox((0, 0, 100, 100), 0.60, "cat", quality_score=0.95),
+        _DetectedPetBox((40, 0, 100, 100), second_confidence, "cat", quality_score=0.90),
+        _DetectedPetBox((20, 0, 100, 100), 0.85, "cat", quality_score=0.80),
+    ]
+
+    assert _dedupe_supported_species_boxes(boxes) == [boxes[index] for index in expected_indices]
+
+
 def test_dedupe_supported_species_boxes_keeps_distinct_cross_species_overlap() -> None:
     boxes = [
         _DetectedPetBox((0, 0, 100, 100), 0.80, "dog"),
@@ -827,6 +944,48 @@ def test_pet_pipeline_dedupes_overlapping_supported_species_after_filtering(
     assert pipeline.last_scan_metrics.candidate_boxes == 4
     assert pipeline.last_scan_metrics.unsupported_species == 1
     assert pipeline.last_scan_metrics.accepted_detections == 2
+
+
+@pytest.mark.parametrize("detector_deduplication", [False, True], ids=["pipeline", "detector"])
+def test_pet_pipeline_dedupes_whatsapp_photo_before_embedding_and_thumbnail(
+    tmp_path: Path,
+    detector_deduplication: bool,
+) -> None:
+    Image.new("RGB", (1440, 1080), color=(128, 96, 64)).save(tmp_path / "photo.jpg")
+    boxes = [
+        _DetectedPetBox((519, 89, 489, 849), 0.7077, "cat"),
+        _DetectedPetBox((539, 110, 464, 804), 0.468, "dog"),
+    ]
+    pipeline = PetClusterPipeline(model_root=tmp_path / "models", allow_model_download=False)
+    if detector_deduplication:
+        detector = object.__new__(_YoloxOnnxPetDetector)
+        detector._enable_tiled_detection = False
+        detector._detect_single_image = lambda _image: boxes
+        pipeline._detector = detector
+    else:
+        pipeline._detector = SimpleNamespace(detect=lambda _image: boxes)
+    embedded_sizes = []
+
+    def embed(image):
+        embedded_sizes.append(image.size)
+        return normalize_vector(np.asarray([1.0, 0.0, 0.0], dtype=np.float32))
+
+    pipeline._embedder = SimpleNamespace(embed=embed)
+    thumbnail_dir = tmp_path / ".iPhoto" / "pets" / "thumbnails"
+
+    result = pipeline.detect_pets_for_rows(
+        [{"id": "photo", "rel": "photo.jpg"}],
+        library_root=tmp_path,
+        thumbnail_dir=thumbnail_dir,
+    )[0]
+
+    assert result.error is None
+    assert len(result.detections) == 1
+    assert result.detections[0].species_label == "cat"
+    assert result.detections[0].confidence == pytest.approx(0.7077)
+    assert len(embedded_sizes) == 1
+    assert len(list(thumbnail_dir.glob("*.png"))) == 1
+    assert pipeline.last_scan_metrics.accepted_detections == 1
 
 
 def test_pet_pipeline_filters_people_overlaps_before_embedding(tmp_path: Path) -> None:

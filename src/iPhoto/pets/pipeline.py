@@ -72,6 +72,10 @@ PET_PET_IOU_THRESHOLD = 0.50
 PET_PET_SMALLER_BOX_COVERAGE_THRESHOLD = 0.90
 PET_PET_NORMALIZED_CENTER_DISTANCE_THRESHOLD = 0.40
 PET_PET_CROSS_SPECIES_MUTUAL_COVERAGE_THRESHOLD = 0.90
+PET_PET_NEAR_IDENTICAL_LARGER_BOX_COVERAGE_THRESHOLD = 0.85
+PET_PET_NEAR_IDENTICAL_SMALLER_BOX_COVERAGE_THRESHOLD = 0.95
+PET_PET_NEAR_IDENTICAL_NORMALIZED_CENTER_DISTANCE_THRESHOLD = 0.10
+PET_PET_CONFIDENCE_MARGIN = 0.20
 PET_PEOPLE_IOU_THRESHOLD = 0.50
 PET_PEOPLE_SMALLER_BOX_COVERAGE_THRESHOLD = 0.90
 PET_PEOPLE_LARGER_PET_RATIO = 1.50
@@ -1608,8 +1612,10 @@ def _dedupe_supported_species_boxes(
         PET_PET_CROSS_SPECIES_MUTUAL_COVERAGE_THRESHOLD
     ),
     cross_species_threshold: float = 0.90,
-    cross_species_score_margin: float = 0.25,
+    cross_species_score_margin: float = PET_PET_CONFIDENCE_MARGIN,
 ) -> list[_DetectedPetBox]:
+    """Deduplicate automatic boxes, preferring confidence across large score gaps."""
+
     selected: list[_DetectedPetBox] = []
     for box in sorted(
         boxes,
@@ -1617,16 +1623,30 @@ def _dedupe_supported_species_boxes(
         reverse=True,
     ):
         suppress = False
-        for existing in selected:
+        replacements: list[tuple[int, str]] = []
+        for index, existing in enumerate(selected):
             overlap = _bbox_iou(existing.bbox, box.bbox)
             existing_box_coverage, candidate_box_coverage = _bbox_pair_coverages(
                 existing.bbox,
                 box.bbox,
             )
             smaller_box_coverage = max(existing_box_coverage, candidate_box_coverage)
+            larger_box_coverage = min(existing_box_coverage, candidate_box_coverage)
             normalized_center_distance = _bbox_normalized_center_distance(
                 existing.bbox,
                 box.bbox,
+            )
+            confidence_difference = box.confidence - existing.confidence
+            confidence_gap = abs(confidence_difference)
+            # FP32 scores must not turn an exact 20-point gap into an override.
+            confidence_margin_exceeded = (
+                confidence_gap > cross_species_score_margin
+                and not math.isclose(
+                    confidence_gap,
+                    cross_species_score_margin,
+                    rel_tol=0.0,
+                    abs_tol=1e-7,
+                )
             )
             reason = ""
             if existing.species_label == box.species_label:
@@ -1645,38 +1665,66 @@ def _dedupe_supported_species_boxes(
             ):
                 reason = "cross_species_mutual_coverage"
             elif (
+                existing.species_label in SUPPORTED_DEFAULT_SPECIES
+                and box.species_label in SUPPORTED_DEFAULT_SPECIES
+                and smaller_box_coverage >= PET_PET_NEAR_IDENTICAL_SMALLER_BOX_COVERAGE_THRESHOLD
+                and larger_box_coverage >= PET_PET_NEAR_IDENTICAL_LARGER_BOX_COVERAGE_THRESHOLD
+                and normalized_center_distance
+                <= PET_PET_NEAR_IDENTICAL_NORMALIZED_CENTER_DISTANCE_THRESHOLD
+            ):
+                reason = "cross_species_near_identical"
+            elif (
                 existing.species_label != box.species_label
                 and overlap >= cross_species_threshold
-                and existing.confidence - box.confidence >= cross_species_score_margin
+                and confidence_margin_exceeded
             ):
                 reason = "cross_species_iou"
 
             if reason:
-                _LOGGER.debug(
-                    "Suppressed pet box: reason=%s species=%s candidate_confidence=%.3f "
-                    "candidate_bbox=%s kept_species=%s kept_confidence=%.3f kept_bbox=%s "
-                    "iou=%.3f smaller_box_coverage=%.3f kept_box_coverage=%.3f "
-                    "candidate_box_coverage=%.3f "
-                    "normalized_center_distance=%.3f",
-                    reason,
-                    box.species_label,
-                    box.confidence,
-                    box.bbox,
-                    existing.species_label,
-                    existing.confidence,
-                    existing.bbox,
-                    overlap,
-                    smaller_box_coverage,
-                    existing_box_coverage,
-                    candidate_box_coverage,
-                    normalized_center_distance,
-                )
+                if confidence_margin_exceeded and confidence_difference > 0:
+                    replacements.append((index, reason))
+                    continue
+                _log_suppressed_pet_box(suppressed=box, kept=existing, reason=reason)
                 suppress = True
                 break
         if suppress:
             continue
+        # A candidate must survive every conflict before it can replace any box.
+        for index, reason in reversed(replacements):
+            replaced = selected.pop(index)
+            _log_suppressed_pet_box(suppressed=replaced, kept=box, reason=reason)
         selected.append(box)
     return selected
+
+
+def _log_suppressed_pet_box(
+    *,
+    suppressed: _DetectedPetBox,
+    kept: _DetectedPetBox,
+    reason: str,
+) -> None:
+    if not _LOGGER.isEnabledFor(logging.DEBUG):
+        return
+    kept_coverage, suppressed_coverage = _bbox_pair_coverages(kept.bbox, suppressed.bbox)
+    _LOGGER.debug(
+        "Suppressed pet box: reason=%s species=%s candidate_confidence=%.3f "
+        "candidate_bbox=%s kept_species=%s kept_confidence=%.3f kept_bbox=%s "
+        "iou=%.3f smaller_box_coverage=%.3f kept_box_coverage=%.3f "
+        "candidate_box_coverage=%.3f normalized_center_distance=%.3f confidence_gap=%.3f",
+        reason,
+        suppressed.species_label,
+        suppressed.confidence,
+        suppressed.bbox,
+        kept.species_label,
+        kept.confidence,
+        kept.bbox,
+        _bbox_iou(kept.bbox, suppressed.bbox),
+        max(kept_coverage, suppressed_coverage),
+        kept_coverage,
+        suppressed_coverage,
+        _bbox_normalized_center_distance(kept.bbox, suppressed.bbox),
+        abs(kept.confidence - suppressed.confidence),
+    )
 
 
 def _bbox_iou(left: tuple[int, int, int, int], right: tuple[int, int, int, int]) -> float:

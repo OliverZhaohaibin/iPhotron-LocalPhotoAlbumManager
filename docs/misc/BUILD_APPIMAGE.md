@@ -21,9 +21,10 @@ The maintained output is `dist/entrypoint.dist`, with `entrypoint.bin` or
 `entrypoint` as its executable. Package it with:
 
 ```bash
+VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
 bash scripts/build_appimage.sh \
   --standalone-dir dist/entrypoint.dist \
-  --output dist/iPhotron-x86_64.AppImage
+  --output "dist/iPhotron-${VERSION}-x86_64.AppImage"
 ```
 
 The builder copies the repository's `logo.png` to `iphoto.png` in the AppDir.
@@ -38,7 +39,7 @@ The builder refuses to continue unless the standalone contains:
 - the ONNX Runtime native binding and no forbidden Torch/default CUDA payload.
 
 It also refuses to overwrite an existing sibling `iPhotron.AppDir`. The output
-is accompanied by `dist/iPhotron-x86_64.AppImage.build-manifest.json`, which
+is accompanied by `dist/iPhotron-${VERSION}-x86_64.AppImage.build-manifest.json`, which
 records the source revision, artifact hash, build driver, dependency
 fingerprint, native Maps runtime, and required assets. A separate
 `.recognition-artifact.json` records measured release/component sizes and the
@@ -54,8 +55,8 @@ the verified v2 root, then verify them inside
 ## Verification
 
 ```bash
-chmod +x dist/iPhotron-x86_64.AppImage
-dist/iPhotron-x86_64.AppImage
+chmod +x "dist/iPhotron-${VERSION}-x86_64.AppImage"
+"dist/iPhotron-${VERSION}-x86_64.AppImage"
 ```
 
 On a real Linux host, smoke-test both an explicitly selected XCB session and a

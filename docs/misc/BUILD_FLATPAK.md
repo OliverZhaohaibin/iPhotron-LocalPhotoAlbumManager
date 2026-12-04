@@ -157,12 +157,13 @@ by normal CI.
 
 ## Migration From The v6.6.8 Legacy ID
 
-The published v6.6.8 asset keeps its historical filename and legacy application
-ID, `com.github.OliverZhaohaibin.iPhotron`. Future bundles use
-`io.github.oliverzhaohaibin.iPhotron`. The new MetaInfo records the old ID in
-both `provides` and `replaces`, but independently distributed single-file
-bundles do not share a Flatpak remote and therefore cannot use an automatic
-end-of-life rebase.
+Published legacy bundles, including the v6.6.8 asset
+`com.github.OliverZhaohaibin.iPhotron-6.6.8-x86_64.flatpak`, keep their historical
+filenames and legacy application ID, `com.github.OliverZhaohaibin.iPhotron`.
+The maintained builder uses `io.github.oliverzhaohaibin.iPhotron`. The new
+MetaInfo records the old ID in both `provides` and `replaces`, but independently
+distributed single-file bundles do not share a Flatpak remote and therefore
+cannot use an automatic end-of-life rebase.
 
 Before installing a new-ID bundle, uninstall the old application without
 `--delete-data`:

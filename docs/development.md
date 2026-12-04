@@ -116,6 +116,21 @@ rollout and is historical, not another source of current rules.
 
 ## Build And Package
 
+The application version is defined once in `pyproject.toml` under
+`project.version`. Build scripts and README contract checks read that value.
+After changing it, synchronize the current-release blocks in all three READMEs:
+
+```bash
+python tools/sync_release_docs.py
+python tools/sync_release_docs.py --check
+```
+
+The synchronizer updates installer URLs, filenames, installation commands, and
+the release description. Extension/model versions and historical migration
+notes are maintained by their owning contracts. Published asset prefixes are
+preserved; a renamed release asset requires updating its prefix explicitly.
+CI checks synchronization before installing application dependencies.
+
 Install Nuitka into the selected build interpreter and the optional runtimes
 required by the release. The maintained scripts explicitly include the People
 runtime, so a core-only development environment is not sufficient for those

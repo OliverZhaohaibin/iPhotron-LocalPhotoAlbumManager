@@ -19,6 +19,8 @@
 
 ## 📥 下载与安装
 
+<!-- project-release:start -->
+
 [![下载 Windows 版本](https://img.shields.io/badge/⬇️%20下载-Windows%20(.exe)-blue?style=for-the-badge&logo=windows)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v7.0.0/iPhotron-7.0.0-windows-x64-setup.exe)
 [![下载 Linux 版本（.deb）](https://img.shields.io/badge/⬇️%20下载-Linux%20(.deb)-orange?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v7.0.0/iphotron_7.0.0_amd64.deb)
 [![下载 Linux 版本（.AppImage）](https://img.shields.io/badge/⬇️%20下载-Linux%20(.AppImage)-brightgreen?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager/releases/download/v7.0.0/iPhotron-7.0.0-x86_64.AppImage)
@@ -60,7 +62,9 @@ chmod +x iPhotron-7.0.0-x86_64.AppImage
 flatpak install --user ./com.github.OliverZhaohaibin.iPhotron-7.0.0-x86_64.flatpak
 ```
 
-v6.6.8 Flatpak 保留历史文件名和应用身份；后续 Flatpak bundle 使用
+<!-- project-release:end -->
+
+已发布的 Flatpak bundle 可能使用历史应用身份；当前 Flatpak 构建器使用
 `io.github.oliverzhaohaibin.iPhotron`。迁移方法见
 [Flatpak 指南](../misc/BUILD_FLATPAK.md#migration-from-the-v668-legacy-id)。
 

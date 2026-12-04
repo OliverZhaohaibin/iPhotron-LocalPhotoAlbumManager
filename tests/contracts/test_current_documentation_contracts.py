@@ -5,6 +5,8 @@ import re
 import tomllib
 from pathlib import Path
 
+from tools.sync_release_docs import project_version, render_readme
+
 ROOT = Path(__file__).resolve().parents[2]
 DOCS = ROOT / "docs"
 PETS_RUNTIME = DOCS / "misc/PETS_RECOGNITION_RUNTIME.md"
@@ -91,21 +93,40 @@ def test_current_readmes_share_release_xcb_and_overlap_semantics() -> None:
             "Tierkörper-Erkennungsrahmen",
         ),
     }
+    version = project_version(ROOT)
+    release_tag = f"v{version}"
     for path, required_phrases in required_by_path.items():
         contents = _read(path)
-        assert "v6.6.8" in contents
+        release_tags = set(
+            re.findall(
+                r"/releases/download/(v[^/\s]+)/[^\s)]+\.(?:exe|deb|AppImage|flatpak)",
+                contents,
+            )
+        )
+        assert release_tags == {release_tag}, (
+            f"Installer release tags disagree in {path}: {release_tags}"
+        )
+        assert contents == render_readme(contents, version), (
+            f"Run python tools/sync_release_docs.py to update {path}"
+        )
         for phrase in required_phrases:
             assert phrase in contents, f"{phrase!r} missing from {path}"
 
 
-def test_unreleased_changelog_describes_feature_driven_recognition() -> None:
+def test_changelog_describes_feature_driven_recognition() -> None:
     changelog = _read(DOCS / "CHANGELOG.md")
-    unreleased = changelog.split("## 🚀 v6.6.8", 1)[0]
+    section = re.search(
+        r"^#### 🚀 Cross-Platform Startup & Worker Lifecycle\n(.*?)(?=^#### |^## |\Z)",
+        changelog,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    assert section is not None
+    lifecycle = section.group(1)
     stale_lifecycle = "Deferred startup Face/Pet AI workers until metadata scanning completes"
-    assert stale_lifecycle not in unreleased
-    assert "People surface" in unreleased
-    assert "first viewport" in unreleased
-    assert "350 ms" in unreleased
+    assert stale_lifecycle not in lifecycle
+    assert "People surface" in lifecycle
+    assert "first viewport" in lifecycle
+    assert "350 ms" in lifecycle
 
 
 def test_security_docs_separate_model_storage_and_download_contracts() -> None:
@@ -117,7 +138,7 @@ def test_security_docs_separate_model_storage_and_download_contracts() -> None:
     assert "`onnx_url` is `null`" in security
 
 
-def test_flatpak_docs_separate_current_identity_from_v668_legacy_bundle() -> None:
+def test_flatpak_docs_separate_current_identity_from_legacy_bundles() -> None:
     current_id = "io.github.oliverzhaohaibin.iPhotron"
     legacy_id = "com.github.OliverZhaohaibin.iPhotron"
     manifest = _read(ROOT / f"packaging/flatpak/{current_id}.yml")
@@ -127,11 +148,12 @@ def test_flatpak_docs_separate_current_identity_from_v668_legacy_bundle() -> Non
     assert "app-id:" not in manifest
     assert current_id in guide
     assert legacy_id in guide
+    assert re.search(rf"`{re.escape(legacy_id)}-\d+(?:\.\d+){{2}}-x86_64\.flatpak`", guide)
     for readme in (
         ROOT / "README.md",
         DOCS / "readme/README_zh-CN.md",
         DOCS / "readme/README_de.md",
     ):
         contents = _read(readme)
-        assert f"{legacy_id}-6.6.8-x86_64.flatpak" in contents
-        assert current_id in contents
+        assert current_id in contents, readme
+        assert "#migration-from-the-v668-legacy-id" in contents, readme

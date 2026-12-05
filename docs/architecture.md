@@ -190,6 +190,8 @@ LibrarySession
   maps
   map_interactions
   edit
+  media_preparation
+  foreground_activity
   locations
   shutdown()
 ```
@@ -933,6 +935,35 @@ GPU Maps combinations; follow the
 backend support. OpenGL Maps retain the `QOpenGLWindow + createWindowContainer()`
 surface where required to avoid transparent-window composition issues; native
 OsmAnd widget/helper selection stays in runtime adapters and widget factories.
+
+Long-press video and Live Photo preview uses a separate player/window and the
+same video presentation transaction values as Detail. Gallery snapshots only
+cached row data; session `media_preparation` resolves motion pairing, versioned
+container facts and the still-associated edit sidecar on workers. Source cache
+keys include file size, mtime/ctime and device/inode identity; edit versions never invalidate neutral source facts.
+Unknown preview orientation remains unavailable rather than a successful zero.
+Detail retains its existing Qt-frame fallback when optional probing is unavailable.
+
+The preview chooses GPU first, with native-video rendering for simple media and
+adjusted rendering where edits require it. macOS retains its single adjusted
+surface and rebuilds an independent popup shell for profile transitions. Each
+popup prepares final QRhi parents before its own native show; MainWindow's
+pre-show contract is unchanged. Gallery remains the stable placeholder while
+preparation is pending so macOS does not see two competing tool windows.
+Raster compatibility is lazy, file-URL-only and restricted to presentations it
+can preserve. GPU failure never silently drops edits or changes the global QRhi
+API. Close invalidates delivery, drops frame/sink references, clears the source,
+and releases source-sized preview textures while retaining reusable pipelines.
+
+A library-owned foreground lease pauses admission of new far speculation and
+background scan/recognition batches. Visible/guard thumbnail leases and running
+transactions remain independent. Release does not activate recognition or bypass
+its People-view/viewport/quiet gate. Preview shadow blur is rasterized once per size/DPR/style version on both
+GPU and raster routes; video paints only blit the cached shadow. Shader bytes
+are warmed on the preparation worker, while QShader/GPU construction remains
+on the widget thread. Preview tracing uses its own workflow prefix
+on the existing async writer. Use the [long-press benchmark runbook](requirements/LONG_PRESS_PREVIEW_BENCHMARK_RUNBOOK.md)
+for isolated collection, baseline comparison and native validation gaps.
 
 Non-RAW platform selection is ImageIO on macOS, WIC on Windows, and Qt on Linux,
 with Qt fallback inside the same worker lane. WIC/COM declarations must use

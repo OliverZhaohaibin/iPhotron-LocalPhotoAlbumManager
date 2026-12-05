@@ -1212,6 +1212,10 @@ def main(argv: list[str] | None = None) -> int:
                 app,
                 coordinator_runtime,
             )
+        elif os.environ.get("IPHOTO_PREVIEW_BENCHMARK_PLAN", "").strip():
+            from iPhoto.gui.preview_benchmark_harness import maybe_start_preview_benchmark
+
+            detail_benchmark_harness = maybe_start_preview_benchmark(app, coordinator_runtime)
         mark("desktop_coordinator_runtime.started")
 
     def _initialize_features_after_show(generation: int) -> None:

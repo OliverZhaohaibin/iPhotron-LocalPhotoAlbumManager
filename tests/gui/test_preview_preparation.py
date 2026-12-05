@@ -1,0 +1,105 @@
+from pathlib import Path
+from threading import Event
+
+from PySide6.QtTest import QTest
+
+from iPhoto.application.services.video_preparation_service import VideoPreparationRequest
+from iPhoto.gui.preview_preparation import PreviewPreparationScheduler, PreviewToken
+
+
+def test_latest_request_bypasses_one_stalled_speculation_and_discards_old_result(qapp):
+    entered, release = Event(), Event()
+
+    class Service:
+        def prepare(self, request, *, cancelled):
+            if request.asset_id == "old":
+                entered.set()
+                assert release.wait(3)
+            if cancelled():
+                raise InterruptedError()
+            return request.asset_id
+
+    scheduler = PreviewPreparationScheduler(workers=2)
+    results = []
+    scheduler.ready.connect(lambda token, value: results.append((token, value)))
+    service = Service()
+    old, new = PreviewToken(1, 1, "old"), PreviewToken(1, 2, "new")
+    scheduler.request(old, VideoPreparationRequest("old", Path("/old"), Path("/old")), service)
+    assert entered.wait(1)
+    scheduler.request(new, VideoPreparationRequest("new", Path("/new"), Path("/new")), service)
+    try:
+        for _ in range(100):
+            qapp.processEvents()
+            if results:
+                break
+            QTest.qWait(5)
+        assert results == [(new, "new")]
+        assert len(scheduler._running) <= 2
+    finally:
+        release.set()
+        scheduler.shutdown()
+        assert scheduler._pool.waitForDone(3000)
+        qapp.processEvents()
+
+
+def test_pending_queue_keeps_only_latest_and_shutdown_drops_delivery(qapp):
+    release = Event()
+
+    class Service:
+        def prepare(self, request, *, cancelled):
+            assert release.wait(3)
+            return request.asset_id
+
+    scheduler = PreviewPreparationScheduler(workers=1)
+    results = []
+    scheduler.ready.connect(lambda *_args: results.append(1))
+    for i in range(100):
+        token = PreviewToken(1, i + 1, str(i))
+        scheduler.request(token, VideoPreparationRequest(str(i), Path("/v"), Path("/v")), Service())
+    assert len(scheduler._running) == 1
+    assert scheduler._pending[0].request_generation == 100
+    scheduler.shutdown()
+    release.set()
+    assert scheduler._pool.waitForDone(3000)
+    qapp.processEvents()
+    assert not results
+
+
+def test_mouse_press_reserves_foreground_lane_until_promoted(qapp):
+    release, entered = Event(), Event()
+
+    class Service:
+        def prepare(self, request, *, cancelled):
+            if request.asset_id == "old":
+                entered.set()
+                assert release.wait(3)
+            return request.asset_id
+
+    scheduler = PreviewPreparationScheduler(workers=2)
+    old, new = PreviewToken(1, 1, "old"), PreviewToken(1, 2, "new")
+    request = lambda name: VideoPreparationRequest(name, Path("/v"), Path("/v"))
+    scheduler.request(old, request("old"), Service(), foreground=False)
+    assert entered.wait(1)
+    scheduler.request(new, request("new"), Service(), foreground=False)
+    assert len(scheduler._running) == 1 and scheduler._pending[0] == new
+    scheduler.promote(new)
+    assert len(scheduler._running) == 2 and scheduler._pending is None
+    release.set()
+    scheduler.shutdown()
+    assert scheduler._pool.waitForDone(3000)
+    qapp.processEvents()
+
+
+def test_shader_byte_warmup_keeps_first_shader_load_off_gui_disk_path(qapp, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from iPhoto.gui.shader_data import shader_bytes, warm_preview_shaders, _SHADER_DIR
+    from iPhoto.gui.ui.widgets.video_renderer_widget import _load_shader
+
+    shader_bytes.cache_clear()
+    with ThreadPoolExecutor(1) as pool:
+        pool.submit(warm_preview_shaders, adjusted=False, backend="metal").result()
+    monkeypatch.setattr(
+        Path, "read_bytes", lambda *_: (_ for _ in ()).throw(AssertionError("GUI shader I/O"))
+    )
+    assert _load_shader(_SHADER_DIR / "video_renderer.vert.qsb").isValid()
+    shader_bytes.cache_clear()

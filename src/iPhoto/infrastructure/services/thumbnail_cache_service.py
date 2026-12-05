@@ -25,7 +25,6 @@ from iPhoto.application.ports import EditServicePort
 from iPhoto.infrastructure.services.performance_events import (
     emit_perf_event,
     monotonic_ms,
-    perf_logging_enabled,
 )
 from iPhoto.infrastructure.services.thumbnail_artifact import (
     publish_thumbnail_artifact,
@@ -299,6 +298,7 @@ class ThumbnailCacheService(QObject):
 
     thumbnailReady = Signal(Path)
     thumbnailStatusChanged = Signal(Path)
+    _foregroundActivityChanged = Signal()
     _THREAD_POOL_SHUTDOWN_TIMEOUT_MS = 3000
 
     def __init__(
@@ -308,6 +308,8 @@ class ThumbnailCacheService(QObject):
         runtime_policy: ThumbnailRuntimePolicy | None = None,
     ):
         super().__init__()
+        self._foreground_activity = None
+        self._foregroundActivityChanged.connect(self._drain_prefetch_queue)
         self._disk_cache_path = disk_cache_path
         if self._disk_cache_path is not None:
             self._disk_cache_path.mkdir(parents=True, exist_ok=True)
@@ -427,6 +429,8 @@ class ThumbnailCacheService(QObject):
 
     def shutdown(self):
         """Prevents new tasks from being submitted and clears pending logic."""
+        if getattr(self, "_foreground_activity", None) is not None:
+            self.bind_foreground_activity(None)
         self._is_shutting_down = True
         for token in self._visible_active_tokens.values():
             token.cancel("shutdown")
@@ -1135,6 +1139,14 @@ class ThumbnailCacheService(QObject):
                 self._prefetch_queue.appendleft(key)
                 break
 
+    def bind_foreground_activity(self, activity) -> None:
+        previous = self._foreground_activity
+        if previous is not None:
+            previous.unsubscribe(self._foregroundActivityChanged.emit)
+        self._foreground_activity = activity
+        if activity is not None:
+            activity.subscribe(self._foregroundActivityChanged.emit)
+
     def _prefetch_concurrency_target(self) -> int:
         guard_queued = sum(
             request.kind is ThumbnailRequestKind.GUARD
@@ -1164,6 +1176,9 @@ class ThumbnailCacheService(QObject):
                 self._runtime_policy.prefetch_max_workers,
             )
         if not self._current_guard_keys.issubset(self._memory_cache.keys()):
+            return 0
+        activity = self._foreground_activity
+        if activity is not None and activity.active:
             return 0
         if self._low_memory_pressure:
             return 0

@@ -90,6 +90,12 @@ def configure_shader_cache_environment(
     """Configure process env vars so shader caches stay under ``.iPhoto``."""
 
     target_env = os.environ if environ is None else environ
+    if target_env.get("IPHOTO_PREVIEW_BENCHMARK_PLAN") and target_env.get("IPHOTO_SETTINGS_PATH"):
+        # A benchmark must never read saved production-library settings or write
+        # its shader cache. The override is supplied only by the isolated runner.
+        settings_path = Path(target_env["IPHOTO_SETTINGS_PATH"])
+        home_root = settings_path.parent
+        use_saved_library = False
     cache_root = resolve_shader_cache_root(
         settings_path,
         home_root=home_root,
@@ -102,6 +108,15 @@ def configure_shader_cache_environment(
     qt3d_cache_root.mkdir(parents=True, exist_ok=True)
 
     pipeline_cache_path = cache_root / "qt_rhi_pipeline.bin"
+
+    if target_env.get("IPHOTO_PREVIEW_BENCHMARK_PLAN"):
+        # Explicit parent-process cache overrides must not escape an isolated run.
+        target_env.update({
+            "__GL_SHADER_DISK_CACHE_PATH": str(driver_cache_root),
+            "QT3D_WRITABLE_CACHE_PATH": str(qt3d_cache_root),
+            "QSG_RHI_PIPELINE_CACHE_SAVE": str(pipeline_cache_path),
+            "QSG_RHI_PIPELINE_CACHE_LOAD": str(pipeline_cache_path),
+        })
 
     target_env.setdefault("__GL_SHADER_DISK_CACHE", "1")
     target_env.setdefault("__GL_SHADER_DISK_CACHE_PATH", str(driver_cache_root))

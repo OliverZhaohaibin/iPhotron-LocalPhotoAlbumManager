@@ -243,6 +243,13 @@ class GLImageViewer(QRhiWidget):
     videoFramePresented = Signal(int, int)
     """Emitted after a newly uploaded video frame is submitted for composition."""
 
+    def _emit_profile_event(self, stage: str, *, generation: int, **details) -> None:
+        workflow = getattr(self, "_profile_scope", "detail")
+        if workflow != "detail":
+            stage = "preview_" + stage
+            details["workflow"] = workflow
+        emit_detail_event(stage, generation=generation, **details)
+
     def __init__(
         self,
         parent: QRhiWidget | None = None,
@@ -449,7 +456,7 @@ class GLImageViewer(QRhiWidget):
         self._still_presentation_pending = False
         self._video_frame_presentation_pending = False
         self._rendered_content_identity = None
-        emit_detail_event(
+        self._emit_profile_event(
             "presentation_suppressed",
             generation=generation,
             renderer="gl_image_viewer",
@@ -461,7 +468,7 @@ class GLImageViewer(QRhiWidget):
         if int(generation) != self._presentation_suppressed_generation:
             return False
         self._presentation_suppressed_generation = None
-        emit_detail_event(
+        self._emit_profile_event(
             "presentation_resumed",
             generation=int(generation),
             renderer="gl_image_viewer",
@@ -482,7 +489,7 @@ class GLImageViewer(QRhiWidget):
         self._video_frame_presentation_pending = False
         self._rendered_content_identity = None
         if generation is not None:
-            emit_detail_event(
+            self._emit_profile_event(
                 "presentation_suppression_cancelled",
                 generation=generation,
                 renderer="gl_image_viewer",
@@ -504,7 +511,7 @@ class GLImageViewer(QRhiWidget):
         return int(generation)
 
     def _emit_video_gpu_upload_retry(self, generation: int, stage: str) -> None:
-        emit_detail_event(
+        self._emit_profile_event(
             "video_gpu_upload_retry",
             generation=int(generation),
             renderer="gl_image_viewer",
@@ -848,7 +855,7 @@ class GLImageViewer(QRhiWidget):
 
         surface = self._still_surface_refs.get(key)
         if surface is None or not self._texture_manager.has_resident_texture(key):
-            emit_detail_event("gpu_cache_miss", generation=generation, key=str(key))
+            self._emit_profile_event("gpu_cache_miss", generation=generation, key=str(key))
             return False
         self._pending_resident_activation = key
         self._still_generation_by_key[key] = max(0, int(generation))
@@ -863,7 +870,7 @@ class GLImageViewer(QRhiWidget):
         self._still_presentation_pending = True
         if reset_view:
             self.request_viewport_relayout(reset_view=True)
-        emit_detail_event("gpu_cache_hit", generation=generation, key=str(key))
+        self._emit_profile_event("gpu_cache_hit", generation=generation, key=str(key))
         self.update()
         return True
 
@@ -1181,6 +1188,15 @@ class GLImageViewer(QRhiWidget):
         """Reset the viewer to an empty state."""
 
         self.set_image(None, {}, image_source=None)
+
+    def release_media_textures(self) -> None:
+        """Release preview media storage on the widget's owning graphics context."""
+        if not self._runtime_ready or self._renderer is None or self.rhi() is None:
+            return
+        if self._uses_raw_gl:
+            self.rhi().makeThreadLocalNativeContextCurrent()
+        release = getattr(self._renderer, "release_video_textures", self._renderer.delete_texture)
+        release()
 
     def set_adjustments(self, adjustments: Mapping[str, Any] | None = None) -> None:
         """Update the active adjustment uniforms without replacing the texture."""
@@ -1674,7 +1690,7 @@ class GLImageViewer(QRhiWidget):
             return
         initialize_started = time.perf_counter()
         backend = self.render_backend_name()
-        emit_detail_event(
+        self._emit_profile_event(
             "qrhi_initialize_started",
             generation=0,
             backend=backend,
@@ -1682,7 +1698,7 @@ class GLImageViewer(QRhiWidget):
         rhi = self.rhi()
         if rhi is None:
             _LOGGER.warning("QRhi not available - image rendering disabled")
-            emit_detail_event(
+            self._emit_profile_event(
                 "qrhi_initialize_finished",
                 generation=0,
                 backend=backend,
@@ -1696,7 +1712,7 @@ class GLImageViewer(QRhiWidget):
                 renderer.initialize_resources(rhi, self.renderTarget().renderPassDescriptor(), cb)
             except Exception:
                 _LOGGER.exception("Failed to initialise QRhi image renderer")
-                emit_detail_event(
+                self._emit_profile_event(
                     "qrhi_initialize_finished",
                     generation=0,
                     backend=backend,
@@ -1709,7 +1725,7 @@ class GLImageViewer(QRhiWidget):
             self._adjustment_applicator.update_curve_lut_if_needed(self._adjustments)
             self._adjustment_applicator.update_levels_lut_if_needed(self._adjustments)
             self._gl_initialized = True
-            emit_detail_event(
+            self._emit_profile_event(
                 "qrhi_initialize_finished",
                 generation=0,
                 backend=backend,
@@ -1724,7 +1740,7 @@ class GLImageViewer(QRhiWidget):
         current_context = QOpenGLContext.currentContext()
         if current_context is None:
             _LOGGER.warning("Current OpenGL context unavailable - image rendering disabled")
-            emit_detail_event(
+            self._emit_profile_event(
                 "qrhi_initialize_finished",
                 generation=0,
                 backend=backend,
@@ -1748,7 +1764,7 @@ class GLImageViewer(QRhiWidget):
         dpr = self.devicePixelRatioF()
         gf.glViewport(0, 0, int(self.width() * dpr), int(self.height() * dpr))
         self._gl_initialized = True
-        emit_detail_event(
+        self._emit_profile_event(
             "qrhi_initialize_finished",
             generation=0,
             backend=backend,
@@ -1784,7 +1800,7 @@ class GLImageViewer(QRhiWidget):
             if source is not None and not self._using_video_frame_source:
                 self._still_presentation_pending = True
         self.renderResourcesInvalidated.emit()
-        emit_detail_event("context_rebuild", generation=0, state="released")
+        self._emit_profile_event("context_rebuild", generation=0, state="released")
         self._trace_fullscreen("resources_released")
 
     def render(self, cb) -> None:  # type: ignore[override]
@@ -1986,7 +2002,7 @@ class GLImageViewer(QRhiWidget):
                 elif self._pending_warm_surfaces:
                     warm = self._pending_warm_surfaces.pop(0)
                     if self._warm_still_with_tracking(warm):
-                        emit_detail_event(
+                        self._emit_profile_event(
                             "gpu_upload",
                             generation=self._still_generation_by_key.get(warm.decode_key, 0),
                             key=str(warm.decode_key),
@@ -2003,7 +2019,7 @@ class GLImageViewer(QRhiWidget):
                     uploaded_new_still_texture = False
                 if uploaded_new_still_texture:
                     current_key = self.current_image_source()
-                    emit_detail_event(
+                    self._emit_profile_event(
                         "gpu_upload",
                         generation=self._still_generation_by_key.get(current_key, 0),
                         key=str(current_key),
@@ -2211,7 +2227,7 @@ class GLImageViewer(QRhiWidget):
         elif self._pending_warm_surfaces:
             warm = self._pending_warm_surfaces.pop(0)
             if self._warm_still_with_tracking(warm):
-                emit_detail_event(
+                self._emit_profile_event(
                     "gpu_upload",
                     generation=self._still_generation_by_key.get(warm.decode_key, 0),
                     key=str(warm.decode_key),
@@ -2225,7 +2241,7 @@ class GLImageViewer(QRhiWidget):
             uploaded_new_still_texture = False
         if uploaded_new_still_texture:
             current_key = self.current_image_source()
-            emit_detail_event(
+            self._emit_profile_event(
                 "gpu_upload",
                 generation=self._still_generation_by_key.get(current_key, 0),
                 key=str(current_key),

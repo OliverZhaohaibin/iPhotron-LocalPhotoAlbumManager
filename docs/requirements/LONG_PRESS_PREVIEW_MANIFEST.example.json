@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "samples": [
+    {"path": "11/DJI_20250613154422_0146_D-2.mp4", "category": "video-large-hot", "cache_group": "hot"},
+    {"path": "live photo/IMG_3677.HEIC", "extra_paths": ["live photo/IMG_3677.MOV"], "category": "live-photo-hot", "cache_group": "hot"},
+    {"path": "live photo/IMG_3679.MOV", "category": "video-motion-cold", "cache_group": "cold"}
+  ]
+}

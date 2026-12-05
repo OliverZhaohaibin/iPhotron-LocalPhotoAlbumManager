@@ -850,3 +850,27 @@ def test_extract_with_opencv_applies_display_rotation(monkeypatch: pytest.Monkey
     assert data == b"encoded"
     assert rotate_calls == [FakeCV2.ROTATE_90_CLOCKWISE]
     assert encoded_shapes == [(160, 90)]
+
+
+def test_cancelled_media_command_kills_and_reaps_child(monkeypatch):
+    from threading import Event,Timer
+    cancelled=Event()
+    children=[]
+    original=subprocess.Popen
+    def start(*args,**kwargs):
+        child=original(*args,**kwargs);children.append(child);return child
+    monkeypatch.setattr(subprocess,'Popen',start)
+    timer=Timer(.1,cancelled.set);timer.start()
+    try:
+        with pytest.raises(InterruptedError):
+            ffmpeg._run_command([sys.executable,'-c','import time; time.sleep(10)'],
+                                timeout_seconds=5,cancelled=cancelled.is_set)
+    finally:
+        timer.cancel()
+    assert len(children)==1 and children[0].poll() is not None
+
+
+def test_cancellable_media_command_retains_timeout_contract():
+    with pytest.raises(ExternalToolTimeoutError):
+        ffmpeg._run_command([sys.executable,'-c','import time; time.sleep(10)'],
+                            timeout_seconds=.1,cancelled=lambda:False)

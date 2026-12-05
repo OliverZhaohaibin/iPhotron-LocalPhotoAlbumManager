@@ -90,6 +90,7 @@ class LibraryScanService:
         repository_factory: Callable[[Path], AssetRepositoryPort] | None = None,
     ) -> None:
         self.library_root = Path(library_root)
+        self.foreground_activity = None
         self._scanner = scanner or FilesystemMediaScanner(
             thumbnail_cache_dir=self._thumbnail_cache_dir(),
         )
@@ -210,7 +211,7 @@ class LibraryScanService:
             path_generation = self._album_path_generation
 
         def scan_cancelled() -> bool:
-            return path_generation != self._album_path_generation or (
+            return (self.foreground_activity is not None and self.foreground_activity.closed) or path_generation != self._album_path_generation or (
                 is_cancelled is not None and is_cancelled()
             )
 
@@ -292,6 +293,8 @@ class LibraryScanService:
                     existing_index=existing_index,
                     progress_callback=progress_callback,
                     is_cancelled=scan_cancelled,
+                    background_admission=(self.foreground_activity.wait_for_background
+                                          if self.foreground_activity is not None else None),
                     row_transform=self._library_relative_transform(scan_root),
                     scan_batch_callback=scan_batch_callback,
                     prepare_persisted_rows=self._restore_recognition_statuses,

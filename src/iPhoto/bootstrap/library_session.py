@@ -14,6 +14,7 @@ from ..application.ports import (
     LocationAssetServicePort,
     MapInteractionServicePort,
     MapRuntimePort,
+    VideoPreparationPort,
 )
 from ..application.services.map_interaction_service import LibraryMapInteractionService
 from ..infrastructure.repositories.library_state_repository import (
@@ -29,6 +30,7 @@ from .library_asset_state_service import LibraryAssetStateService
 from .library_edit_service import LibraryEditService
 from .library_location_service import LibraryLocationService
 from .library_scan_service import LibraryScanService
+from ..application.services.foreground_activity import ForegroundActivity
 
 if TYPE_CHECKING:
     from ..application.services.recognition_edit_service import RecognitionEditService
@@ -63,6 +65,8 @@ class LibrarySession:
     map_interactions: MapInteractionServicePort | None = None
     edit: EditServicePort | None = None
     locations: LocationAssetServicePort | None = None
+    media_preparation: VideoPreparationPort | None = None
+    foreground_activity: ForegroundActivity = field(default_factory=ForegroundActivity)
     bind_asset_runtime: bool = True
     allow_foreground_recognition_restore: bool = False
     _shutdown: bool = field(default=False, init=False, repr=False)
@@ -78,6 +82,7 @@ class LibrarySession:
             "maps",
             "map_interactions",
             "locations",
+            "media_preparation",
         }
     )
 
@@ -118,6 +123,7 @@ class LibrarySession:
             )
         if self.scans is None:
             self.scans = LibraryScanService(self.library_root)
+        self.scans.foreground_activity = self.foreground_activity
         if self.asset_lifecycle is None:
             self.asset_lifecycle = LibraryAssetLifecycleService(
                 self.library_root,
@@ -146,10 +152,22 @@ class LibrarySession:
         )
         if callable(bind_thumbnail_state):
             bind_thumbnail_state(self.asset_queries)
+        bind_activity = getattr(self.asset_runtime, "bind_foreground_activity", None)
+        if callable(bind_activity):
+            bind_activity(self.foreground_activity)
 
         # People, Pets, Map and Location remain feature-scoped.
 
     def _create_lazy_service(self, name: str):
+        if name == "media_preparation":
+            from ..application.services.video_preparation_service import VideoPreparationService
+            from ..infrastructure.services.video_metadata_service import FileVideoMetadataService
+
+            return VideoPreparationService(
+                edit=self.edit, metadata=FileVideoMetadataService(),
+                live_partner=self.asset_queries.find_live_partner,
+                library_root=self.library_root,
+            )
         if name == "recognition_mutations":
             import threading
 
@@ -236,6 +254,10 @@ class LibrarySession:
         if self._shutdown:
             return
         self._shutdown = True
+        self.foreground_activity.close()
+        media_preparation = object.__getattribute__(self, "media_preparation")
+        if media_preparation is not None:
+            media_preparation.close()
         people = object.__getattribute__(self, "people")
         pets = object.__getattribute__(self, "pets")
         mutations = object.__getattribute__(self, "recognition_mutations")

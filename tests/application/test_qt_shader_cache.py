@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 from iPhoto.bootstrap.qt_shader_cache import configure_shader_cache_environment
 
@@ -88,3 +87,16 @@ def test_configure_shader_cache_environment_preserves_explicit_overrides(tmp_pat
     assert cache_root == tmp_path / "home" / ".iPhoto" / "cache" / "shaders"
     assert env["__GL_SHADER_DISK_CACHE_PATH"] == str(tmp_path / "custom-driver")
     assert env["QT3D_WRITABLE_CACHE_PATH"] == str(tmp_path / "custom-qt3d")
+
+
+def test_preview_benchmark_isolates_shader_cache_from_saved_library(tmp_path):
+    production=tmp_path/'production';production.mkdir()
+    isolated=tmp_path/'isolated';isolated.mkdir()
+    settings=isolated/'settings.json'
+    settings.write_text(json.dumps({'basic_library_path':str(production)}))
+    env={'IPHOTO_PREVIEW_BENCHMARK_PLAN':str(isolated/'plan.json'),'IPHOTO_SETTINGS_PATH':str(settings),
+         '__GL_SHADER_DISK_CACHE_PATH':str(production/'shader-cache')}
+    result=configure_shader_cache_environment(environ=env)
+    assert result==isolated/'.iPhoto'/'cache'/'shaders'
+    assert not (production/'.iPhoto').exists()
+    assert env['__GL_SHADER_DISK_CACHE_PATH']==str(result/'driver')

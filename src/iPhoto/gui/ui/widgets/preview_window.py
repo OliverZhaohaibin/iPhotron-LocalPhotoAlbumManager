@@ -2,14 +2,26 @@
 
 from __future__ import annotations
 
-from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
+from dataclasses import replace
+import os
+import logging
 import sys
 from typing import Callable, Mapping, Optional
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, QSizeF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QRegion, QResizeEvent
+from PySide6.QtGui import (
+    QColor,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QRegion,
+    QResizeEvent,
+    QPixmap,
+    QImage,
+)
 from PySide6.QtWidgets import (
+    QGraphicsObject,
     QFrame,
     QGraphicsDropShadowEffect,
     QGraphicsScene,
@@ -25,8 +37,11 @@ from ....config import (
     PREVIEW_WINDOW_DEFAULT_WIDTH,
     PREVIEW_WINDOW_MUTED,
 )
-from ....utils.ffmpeg import probe_video_rotation
-from ..media import MediaController, require_multimedia
+from ....application.services.video_preparation_service import PreparedVideo
+from ...detail_pipeline import DetailRenderTransaction, VideoPresentationState
+from ...preview_preparation import preview_event
+from ...i18n import tr
+from ..media import MediaController
 from .video_area import VideoArea
 
 try:
@@ -59,8 +74,10 @@ class _PreviewWheelGuard(QObject):
         return False
 
 
-class _RoundedVideoItem(QGraphicsVideoItem):
+class _RoundedVideoItem(QGraphicsVideoItem or QGraphicsObject):
     """Graphics video item that clips playback to a rounded rectangle."""
+
+    framePainted = Signal()
 
     def __init__(self, corner_radius: int) -> None:
         if QGraphicsVideoItem is None:  # pragma: no cover - optional Qt module
@@ -89,6 +106,8 @@ class _RoundedVideoItem(QGraphicsVideoItem):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         super().paint(painter, option, widget)
+        if self.videoSink().videoFrame().isValid():
+            self.framePainted.emit()
 
 
 class _VideoView(QGraphicsView):
@@ -215,6 +234,7 @@ class _RhiShadowFrame(QWidget):
         super().__init__(parent)
         self._corner_radius = max(0, corner_radius)
         self._background = QColor(18, 18, 22)
+        self._paint_count = 0
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.setAutoFillBackground(False)
@@ -228,6 +248,7 @@ class _RhiShadowFrame(QWidget):
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
         del event
+        self._paint_count += 1
         if self.width() <= 0 or self.height() <= 0:
             return
 
@@ -266,6 +287,57 @@ def _bottom_rounded_region(size: QSize, corner_radius: int) -> QRegion:
     return QRegion(path.toFillPolygon().toPolygon())
 
 
+class _StaticPreviewShadow:
+    """Rasterize the existing Qt blur once per geometry/style/DPR revision."""
+
+    def __init__(self, owner: QWidget) -> None:
+        self.scene = QGraphicsScene(owner)
+        self.key = None
+        self.pixmap: QPixmap | None = None
+        self.generations = 0
+
+    def get(self, content: QSize, padding: int, radius: int, dpr: float) -> QPixmap:
+        key = (
+            content.width(),
+            content.height(),
+            padding,
+            radius,
+            dpr,
+            (0, 0, 0, 120),
+            48.0,
+            12,
+            (18, 18, 22),
+        )
+        if key == self.key and self.pixmap is not None:
+            return self.pixmap
+        self.scene.clear()
+        shape = QPainterPath()
+        shape.addRoundedRect(
+            QRectF(padding, padding, content.width(), content.height()), radius, radius
+        )
+        item = self.scene.addPath(shape, QPen(Qt.PenStyle.NoPen), QColor(18, 18, 22))
+        effect = QGraphicsDropShadowEffect()
+        effect.setBlurRadius(48.0)
+        effect.setOffset(0, 12)
+        effect.setColor(QColor(0, 0, 0, 120))
+        item.setGraphicsEffect(effect)
+        size = QSize(content.width() + 2 * padding, content.height() + 2 * padding)
+        image = QImage(size * dpr, QImage.Format.Format_ARGB32_Premultiplied)
+        image.setDevicePixelRatio(dpr)
+        image.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(image)
+        self.scene.render(
+            painter,
+            QRectF(0, 0, size.width(), size.height()),
+            QRectF(0, 0, size.width(), size.height()),
+        )
+        painter.end()
+        self.pixmap = QPixmap.fromImage(image)
+        self.key = key
+        self.generations += 1
+        return self.pixmap
+
+
 class _RhiPreviewPopup(QWidget):
     """Transparent popup wrapper hosting an RHI video area and shadow backplate."""
 
@@ -294,11 +366,7 @@ class _RhiPreviewPopup(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
         self._shadow_frame = _RhiShadowFrame(self._corner_radius, self)
-        shadow = QGraphicsDropShadowEffect(self)
-        shadow.setBlurRadius(_RHI_PREVIEW_SHADOW_BLUR_RADIUS)
-        shadow.setOffset(0, _RHI_PREVIEW_SHADOW_OFFSET_Y)
-        shadow.setColor(QColor(0, 0, 0, 120))
-        self._shadow_frame.setGraphicsEffect(shadow)
+        self._shadow_cache = _StaticPreviewShadow(self)
 
         self._content_frame = _RhiShadowFrame(self._corner_radius, self)
 
@@ -330,14 +398,19 @@ class _RhiPreviewPopup(QWidget):
         adjustments: Mapping[str, object] | None,
         trim_range_ms: tuple[int, int] | None,
         adjusted_preview: bool,
+        presentation_state: VideoPresentationState | None = None,
     ) -> None:
+        self._video_area.complete_runtime()
+        self._video_area.set_muted(PREVIEW_WINDOW_MUTED)
+        self._video_area.set_viewport_fill_enabled(True)
+        self._video_area.edit_viewer.set_crop_framing_enabled(True)
         render_profile = self._render_profile(
             adjustments=adjustments,
             trim_range_ms=trim_range_ms,
             adjusted_preview=adjusted_preview,
         )
         rebuilt = self._prepare_video_area_for_profile(render_profile)
-        if not rebuilt:
+        if not rebuilt and self._video_area.has_video():
             self._video_area.stop()
         self._set_rounding_mode()
         # macOS/Metal can fail when the same long-press popup alternates
@@ -345,29 +418,45 @@ class _RhiPreviewPopup(QWidget):
         # on the GL/adjusted surface; unedited videos still pass empty
         # adjustments and no trim.
         internal_adjusted_preview = bool(adjusted_preview or sys.platform == "darwin")
+        prepared_options = {}
+        if presentation_state is not None:
+            prepared_options["presentation_state"] = replace(
+                presentation_state,
+                adjusted_preview=internal_adjusted_preview,
+            )
         self._video_area.present_video(
             source,
             adjustments=adjustments,
             trim_range_ms=trim_range_ms,
             adjusted_preview=internal_adjusted_preview,
+            **prepared_options,
         )
         self.show()
         self.raise_()
         self._video_area.play()
 
     def close_preview(self) -> None:
-        self._video_area.stop()
+        if getattr(self._video_area, "_runtime_ready", True) and self._video_area.has_video():
+            self._video_area.stop()
         self.hide()
 
     def resizeEvent(self, event: QResizeEvent) -> None:  # type: ignore[override]
         super().resizeEvent(event)
         self._layout_layers()
 
-    def paintEvent(self, event) -> None:  # type: ignore[override]
+    def paintEvent(self, event) -> None:
         del event
+        before = self._shadow_cache.generations
+        shadow = self._shadow_cache.get(
+            self._content_size, self._shadow_padding, self._corner_radius, self.devicePixelRatioF()
+        )
+        if before != self._shadow_cache.generations:
+            preview_event("shadow_generated", self._video_area._detail_request_generation)
         painter = QPainter(self)
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
         painter.fillRect(self.rect(), Qt.GlobalColor.transparent)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+        painter.drawPixmap(0, 0, shadow)
 
     @classmethod
     def _render_profile(
@@ -389,18 +478,15 @@ class _RhiPreviewPopup(QWidget):
             and previous_profile != profile
         )
         if should_rebuild:
-            self._rebuild_video_area()
+            raise RuntimeError("Preview profile transition requires a fresh native popup shell")
         self._active_render_profile = profile
         return should_rebuild
 
     def _create_video_area(self) -> VideoArea:
-        video_area = VideoArea(self._content_frame)
+        video_area = VideoArea(self._content_frame, staged=True, profile_scope="long_press_preview")
         video_area.set_controls_enabled(False)
-        video_area.set_muted(PREVIEW_WINDOW_MUTED)
         video_area.hide_controls(animate=False)
         video_area.set_surface_color("#121216")
-        video_area.set_viewport_fill_enabled(True)
-        video_area.edit_viewer.set_crop_framing_enabled(True)
         video_area.displaySizeChanged.connect(self.displaySizeChanged.emit)
         for target in (
             video_area,
@@ -411,25 +497,11 @@ class _RhiPreviewPopup(QWidget):
             target.installEventFilter(self._wheel_guard)
         return video_area
 
-    def _rebuild_video_area(self) -> None:
-        old_video_area = self._video_area
-        try:
-            old_video_area.stop()
-        except Exception:
-            pass
-        try:
-            old_video_area.displaySizeChanged.disconnect(self.displaySizeChanged.emit)
-        except (RuntimeError, TypeError):
-            pass
-        old_video_area.hide()
-        old_video_area.setParent(None)
-        old_video_area.deleteLater()
-
-        self._video_area = self._create_video_area()
-        self._set_rounding_mode()
-        self._layout_layers()
-
     def _layout_layers(self) -> None:
+        layout_key = (self.width(), self.height(), self._corner_radius, id(self._video_area))
+        if getattr(self, "_layout_key", None) == layout_key:
+            return
+        self._layout_key = layout_key
         content_rect = QRect(
             self._shadow_padding,
             self._shadow_padding,
@@ -444,8 +516,16 @@ class _RhiPreviewPopup(QWidget):
         self._video_area.setGeometry(QRect(0, 0, content_rect.width(), content_rect.height()))
         self._content_frame.raise_()
         self._video_area.raise_()
+        cover = getattr(self, "_cover", None)
+        if cover is not None:
+            cover.setGeometry(self._video_area.geometry())
+            cover.raise_()
 
     def _set_rounding_mode(self) -> None:
+        rounding_key = (id(self._video_area), self._corner_radius)
+        if getattr(self, "_rounding_key", None) == rounding_key:
+            return
+        self._rounding_key = rounding_key
         self._shadow_frame.set_corner_radius(self._corner_radius)
         self._content_frame.set_corner_radius(self._corner_radius)
         self._video_area.set_transparent_preview_enabled(
@@ -454,366 +534,490 @@ class _RhiPreviewPopup(QWidget):
         )
 
 
+class _PreviewPlaceholder(QWidget):
+    """Paint an existing thumbnail without another image loader or source decoder."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.pixmap: QPixmap | None = None
+
+    def paintEvent(self, event) -> None:
+        del event
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        path = QPainterPath()
+        path.addRoundedRect(
+            QRectF(self.rect()), PREVIEW_WINDOW_CORNER_RADIUS, PREVIEW_WINDOW_CORNER_RADIUS
+        )
+        painter.setClipPath(path)
+        painter.fillRect(self.rect(), QColor(18, 18, 22))
+        if self.pixmap is not None and not self.pixmap.isNull():
+            pixmap = self.pixmap.scaled(
+                self.size() * self.devicePixelRatioF(),
+                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            pixmap.setDevicePixelRatio(self.devicePixelRatioF())
+            size = pixmap.deviceIndependentSize()
+            painter.drawPixmap(
+                QPoint(
+                    int((self.width() - size.width()) / 2), int((self.height() - size.height()) / 2)
+                ),
+                pixmap,
+            )
+
+
 class PreviewWindow(QWidget):
-    """Frameless preview surface that reuses the media controller API."""
+    """Independent, reusable GPU-first preview with lazy raster compatibility."""
 
-    _probe_executor: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="preview-probe")
-    _native_size_probe_cache: dict[str, tuple[float, float]] = {}
-    _probe_result_ready = Signal(int, str, float, float)
+    previewClosed = Signal(int)
+    mediaPresented = Signal(int)
+    previewUnavailable = Signal(str)
+    playbackUnavailable = Signal(int)
 
-    def __init__(self, parent: Optional[QWidget] = None) -> None:
-        require_multimedia()
+    def __init__(
+        self, parent: Optional[QWidget] = None, *, preparation_service_getter=None
+    ) -> None:
         flags = (
             Qt.WindowType.Tool
             | Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.WindowDoesNotAcceptFocus
+            | Qt.WindowType.NoDropShadowWindowHint
         )
         super().__init__(parent, flags)
+        self._preparation_service_getter = preparation_service_getter
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-
         self._shadow_padding = _PREVIEW_WINDOW_SHADOW_PADDING
         self._corner_radius = PREVIEW_WINDOW_CORNER_RADIUS
-        default_height = max(1, int(PREVIEW_WINDOW_DEFAULT_WIDTH * 9 / 16))
-        self._content_size = QSize(PREVIEW_WINDOW_DEFAULT_WIDTH, default_height)
+        self._content_size = QSize(
+            PREVIEW_WINDOW_DEFAULT_WIDTH, int(PREVIEW_WINDOW_DEFAULT_WIDTH * 9 / 16)
+        )
         self._current_native_size = QSizeF()
-        self._anchor_rect: Optional[QRect] = None
-        self._anchor_point: Optional[QPoint] = None
-        self._aspect_ratio_hint: Optional[float] = None
-        self._native_size_seeded_from_probe = False
-        self._native_size_seeded = False
-        self._pending_orientation_flip: Optional[int] = None
-        self._active_probe_request_id = 0
-        self._active_source_key = ""
-        self._probe_future: Optional[Future[tuple[float, float]]] = None
+        self._anchor_rect = None
+        self._anchor_point = None
+        self._aspect_ratio_hint = None
         self._using_rhi_popup = False
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(
-            self._shadow_padding,
-            self._shadow_padding,
-            self._shadow_padding,
-            self._shadow_padding,
-        )
-        layout.setSpacing(0)
-
-        self._frame = _PreviewFrame(self._corner_radius, self)
-        layout.addWidget(self._frame)
+        self._rhi_popup = None
+        self._media = None
+        self._frame = None
+        self._placeholder = _PreviewPlaceholder(self)
+        self._shadow_pixmap = None
+        self._shadow_key = None
+        self._shadow_cache = _StaticPreviewShadow(self)
+        self._request_generation = 0
+        self._closing_generation = None
+        self._prepared: PreparedVideo | None = None
+        self._transaction = None
+        self._gpu_failed = False
+        self._fallback_attempted = False
+        self._presented = False
+        self._unavailable_reported = False
         self._wheel_guard = _PreviewWheelGuard(self)
-        for target in (
-            self,
-            self._frame,
-            self._frame.video_view(),
-            self._frame.video_view().viewport(),
-        ):
-            target.installEventFilter(self._wheel_guard)
-
-        shadow = QGraphicsDropShadowEffect(self)
-        shadow.setBlurRadius(48.0)
-        shadow.setOffset(0, 12)
-        shadow.setColor(QColor(0, 0, 0, 120))
-        self._frame.setGraphicsEffect(shadow)
-
-        self._apply_content_size(
-            self._content_size.width(),
-            self._content_size.height(),
-        )
-
-        self._media = MediaController(self)
-        self._media.set_video_output(self._frame.video_item())
-        self._media.set_muted(PREVIEW_WINDOW_MUTED)
-        self._frame.video_item().nativeSizeChanged.connect(self._on_native_size_changed)
-        self._rhi_popup = _RhiPreviewPopup(parent)
-        self._rhi_popup.displaySizeChanged.connect(self._on_native_size_changed)
-
+        self.installEventFilter(self._wheel_guard)
+        self._placeholder.installEventFilter(self._wheel_guard)
         self._close_timer = QTimer(self)
         self._close_timer.setSingleShot(True)
-        self._close_timer.timeout.connect(self._do_close)
-        self._probe_result_ready.connect(self._on_probe_result_ready)
+        self._close_timer.timeout.connect(self._close_current_generation)
+        self._first_frame_timer = QTimer(self)
+        self._first_frame_timer.setSingleShot(True)
+        self._first_frame_timer.setInterval(5000)
+        self._first_frame_timer.timeout.connect(self._first_frame_timeout)
+        self._apply_content_size(self._content_size.width(), self._content_size.height())
         self.hide()
+
+    def show_placeholder(
+        self, pixmap, at=None, *, request_generation: int, defer_show: bool = False
+    ) -> None:
+        self._close_timer.stop()
+        self._closing_generation = None
+        self._request_generation = int(request_generation)
+        self._prepared = self._transaction = None
+        self._fallback_attempted = self._presented = self._unavailable_reported = False
+        self._current_native_size = QSizeF()
+        self._anchor_rect = at if isinstance(at, QRect) else None
+        self._anchor_point = at if isinstance(at, QPoint) else None
+        self._placeholder.pixmap = pixmap
+        if isinstance(pixmap, QPixmap) and not pixmap.isNull():
+            self._current_native_size = QSizeF(pixmap.deviceIndependentSize())
+        if self._frame is not None:
+            self._frame.hide()
+        self._placeholder.show()
+        self._using_rhi_popup = False
+        self._apply_layout_for_anchor()
+        if not defer_show:
+            self.show()
+            self.raise_()
+        self._placeholder.update()
+        self._first_frame_timer.start()
+        if not defer_show:
+            preview_event("popup_visible", self._request_generation)
+
+    def show_prepared(self, prepared: PreparedVideo, transaction: DetailRenderTransaction) -> None:
+        if (
+            transaction.generation != self._request_generation
+            or self._closing_generation is not None
+        ):
+            return
+        self._prepared, self._transaction = prepared, transaction
+        if (
+            prepared.metadata.rotation_cw is None
+            or prepared.metadata.raw_width <= 0
+            or prepared.metadata.raw_height <= 0
+        ):
+            self.show_unavailable()
+            return
+        width, height = prepared.metadata.display_size
+        rotate = int(float(prepared.adjustments.get("Crop_Rotate90", 0))) % 4
+        if rotate % 2:
+            width, height = height, width
+        self._current_native_size = QSizeF(width, height)
+        self._apply_layout_for_anchor()
+        if os.environ.get("IPHOTO_PREVIEW_BACKEND", "auto").lower() == "raster" or self._gpu_failed:
+            self._fallback()
+            return
+        try:
+            self._ensure_rhi_popup(prepared)
+            self._using_rhi_popup = True
+            self._apply_layout_for_anchor()
+            metadata = prepared.metadata
+            state = VideoPresentationState(
+                transaction.generation,
+                prepared.render_adjustments(),
+                prepared.trim_range_ms,
+                prepared.adjusted_preview,
+                metadata.rotation_cw,
+                metadata.raw_width,
+                metadata.raw_height,
+                metadata.linux_180_hint,
+                transaction,
+            )
+            self._rhi_popup.show_preview(
+                prepared.media_path,
+                adjustments=prepared.adjustments,
+                trim_range_ms=prepared.trim_range_ms,
+                adjusted_preview=prepared.adjusted_preview,
+                presentation_state=state,
+            )
+            preview_event("popup_visible", transaction.generation)
+            preview_event("source_set", transaction.generation, backend="gpu")
+        except Exception:  # noqa: BLE001 - optional GPU initialization boundary
+            logging.getLogger(__name__).exception("GPU long-press preview initialization failed")
+            self._gpu_failure()
+
+    def _ensure_rhi_popup(self, prepared: PreparedVideo) -> None:
+        profile = _RhiPreviewPopup._render_profile(
+            adjustments=prepared.adjustments,
+            trim_range_ms=prepared.trim_range_ms,
+            adjusted_preview=prepared.adjusted_preview,
+        )
+        previous = self._rhi_popup
+        if (
+            previous is not None
+            and sys.platform == "darwin"
+            and previous._active_render_profile is not None
+            and previous._active_render_profile != profile
+        ):
+            # Rebuild an independent top-level shell, not QRhi children beneath
+            # an already-native popup, and never reparent visible media widgets.
+            previous.close_preview()
+            previous.deleteLater()
+            self._rhi_popup = None
+        if self._rhi_popup is None:
+            popup = _RhiPreviewPopup(self.parentWidget())
+            self._rhi_popup = popup
+            popup._cover = _PreviewPlaceholder(popup._content_frame)
+            popup._video_area.mediaFirstFrameReady.connect(self._gpu_presented)
+            popup._video_area.mediaLoadFailed.connect(self._media_failed)
+            popup.displaySizeChanged.connect(self._on_native_size_changed)
+            for surface in (popup._video_area.renderer, popup._video_area.edit_viewer):
+                surface.renderFailed.connect(self._gpu_failure, Qt.ConnectionType.QueuedConnection)
+        self._rhi_popup._cover.pixmap = self._placeholder.pixmap
+        self._rhi_popup._cover.setGeometry(self._rhi_popup._video_area.geometry())
+        self._rhi_popup._cover.show()
+        self._rhi_popup._cover.raise_()
+
+    def _gpu_presented(self, generation: int) -> None:
+        if (
+            generation != self._request_generation
+            or not self._using_rhi_popup
+            or self._presented
+            or self._prepared is None
+            or self._closing_generation is not None
+        ):
+            return
+        self._presented = True
+        self._first_frame_timer.stop()
+        self._rhi_popup._cover.hide()
+        self.hide()
+        preview_event("gpu_presented", generation)
+        self.mediaPresented.emit(generation)
+
+    def _gpu_failure(self) -> None:
+        if self._prepared is None or self._closing_generation is not None or self._gpu_failed:
+            return
+        self._gpu_failed = True
+        popup, self._rhi_popup = self._rhi_popup, None
+        if popup is not None:
+            popup.close_preview()
+            popup.deleteLater()
+        self._fallback()
+
+    def _media_failed(self, _path, _message) -> None:
+        self.show_unavailable()
+
+    def _first_frame_timeout(self) -> None:
+        if not self._presented:
+            preview_event("first_frame_timeout", self._request_generation)
+            self.show_unavailable()
+
+    def _fallback(self) -> None:
+        prepared = self._prepared
+        if self._rhi_popup is not None:
+            self._rhi_popup.close_preview()
+        self._using_rhi_popup = False
+        if self._fallback_attempted or prepared is None or not prepared.raster_safe:
+            preview_event("raster_unavailable", self._request_generation,
+                          reason="already_attempted" if self._fallback_attempted else "presentation_not_supported")
+            self.show_unavailable()
+            return
+        self._fallback_attempted = True
+        try:
+            if self._media is None:
+                self._frame = _PreviewFrame(self._corner_radius, self)
+                self._media = MediaController(self)
+                self._media.set_muted(PREVIEW_WINDOW_MUTED)
+                self._media.errorOccurred.connect(self._raster_failed)
+                self._frame.video_item().framePainted.connect(self._raster_presented)
+            self._media.set_video_output(self._frame.video_item())
+            self._apply_layout_for_anchor()
+            self._frame.show()
+            self._placeholder.raise_()
+            self.show()
+            self.raise_()
+            self._media.load(prepared.media_path, allow_memory_cache=False)
+            self._media.play()
+            preview_event("source_set", self._request_generation, backend="raster")
+        except Exception:  # noqa: BLE001 - compatibility backend is optional
+            logging.getLogger(__name__).exception("Raster long-press preview initialization failed")
+            self.show_unavailable()
+
+    def _raster_failed(self, _message) -> None:
+        self.show_unavailable()
+
+    def _raster_presented(self) -> None:
+        if self._presented or self._using_rhi_popup or self._prepared is None:
+            return
+        self._presented = True
+        self._first_frame_timer.stop()
+        self._placeholder.hide()
+        preview_event("raster_presented", self._request_generation)
+        self.mediaPresented.emit(self._request_generation)
+
+    def show_unavailable(self) -> None:
+        self._first_frame_timer.stop()
+        self._stop_media()
+        self._using_rhi_popup = False
+        if self._frame is not None:
+            self._frame.hide()
+        self._placeholder.show()
+        self._placeholder.raise_()
+        self._apply_layout_for_anchor()
+        self.show()
+        if not self._unavailable_reported:
+            self._unavailable_reported = True
+            self.previewUnavailable.emit(tr("PreviewWindow", "Video preview is unavailable."))
+            self.playbackUnavailable.emit(self._request_generation)
 
     def show_preview(
         self,
         source: Path | str,
-        at: Optional[QRect | QPoint] = None,
+        at=None,
         *,
-        aspect_ratio_hint: Optional[float] = None,
-        adjustments: Mapping[str, object] | None = None,
-        trim_range_ms: tuple[int, int] | None = None,
-        adjusted_preview: bool = False,
+        aspect_ratio_hint=None,
+        adjustments=None,
+        trim_range_ms=None,
+        adjusted_preview=False,
+        prepared: PreparedVideo | None = None,
     ) -> None:
-        """Display *source* near *at* and start playback immediately."""
+        """Compatibility entry point; source I/O still runs in the preparation service."""
+        from ....application.services.video_preparation_service import VideoPreparationRequest
+        from ...preview_preparation import PreviewPreparationScheduler, PreviewToken
 
-        path = Path(source)
-        self._close_timer.stop()
-        self._media.unload()
-        next_uses_rhi_popup = bool(
-            sys.platform == "darwin"
-            or adjusted_preview
-            or trim_range_ms is not None
+        if getattr(self, "_legacy_scheduler", None) is None:
+            self._legacy_scheduler = PreviewPreparationScheduler(self)
+            self._legacy_scheduler.ready.connect(self._legacy_prepared)
+            self._legacy_scheduler.failed.connect(self._legacy_failed)
+        # Normal desktop callers use PreviewController and pass a prepared snapshot.
+        service = self._preparation_service_getter() if self._preparation_service_getter else None
+        self.show_placeholder(
+            None, at, request_generation=self._request_generation + 1, defer_show=True
         )
-        self._current_native_size = QSizeF()
-        self._native_size_seeded_from_probe = False
-        self._native_size_seeded = False
-        self._pending_orientation_flip = None
-        self._aspect_ratio_hint = None
-        self._active_probe_request_id += 1
-        self._active_source_key = str(path.resolve())
-        if isinstance(aspect_ratio_hint, (int, float)):
-            numeric = float(aspect_ratio_hint)
-            if numeric > 0.0:
-                self._aspect_ratio_hint = numeric
-                self._native_size_seeded = True
-        self._anchor_rect = at if isinstance(at, QRect) else None
-        self._anchor_point = at if isinstance(at, QPoint) else None
-        self._prime_native_size_async(path, request_id=self._active_probe_request_id)
-        self._using_rhi_popup = next_uses_rhi_popup
-        self._apply_layout_for_anchor()
-        if self._using_rhi_popup:
-            self._rhi_popup.show_preview(
-                path,
-                adjustments=adjustments,
-                trim_range_ms=trim_range_ms,
-                adjusted_preview=adjusted_preview,
+        if prepared is None:
+            if service is None:
+                self.show_unavailable()
+                return
+            token = PreviewToken(0, self._request_generation, str(source))
+            self._legacy_scheduler.request(
+                token,
+                VideoPreparationRequest(
+                    str(source),
+                    Path(source),
+                    Path(source),
+                    adjustments=adjustments or {},
+                    trim_range_ms=trim_range_ms,
+                    adjusted_preview=adjusted_preview,
+                    use_persisted_edits=adjustments is None and trim_range_ms is None,
+                ),
+                service,
             )
-            self.hide()
         else:
-            self._rhi_popup.close_preview()
-            self._media.load(path)
+            self._legacy_prepared(None, prepared)
 
-        if not self._using_rhi_popup:
-            self.show()
-            self.raise_()
-            self._media.play()
+    def _legacy_prepared(self, token, prepared) -> None:
+        if token is not None and token.request_generation != self._request_generation:
+            return
+        from ...detail_pipeline import AssetSourceIdentity
+
+        self.show_prepared(
+            prepared,
+            DetailRenderTransaction(
+                generation=self._request_generation,
+                asset_id=prepared.asset_id,
+                media_kind="video",
+                source_identity=AssetSourceIdentity.create(
+                    prepared.media_path,
+                    size_bytes=prepared.size_bytes,
+                    source_mtime_ns=prepared.mtime_ns,
+                ),
+            ),
+        )
+
+    def _legacy_failed(self, token, error) -> None:
+        if (
+            token.request_generation == self._request_generation
+            and self._closing_generation is None
+        ):
+            self.show_unavailable()
 
     def close_preview(self, delayed: bool = True) -> None:
-        """Hide the preview window, optionally with a delay."""
-
+        self._closing_generation = self._request_generation
+        self._first_frame_timer.stop()
+        scheduler = getattr(self, "_legacy_scheduler", None)
+        if scheduler is not None:
+            scheduler.cancel()
         if delayed:
             self._close_timer.start(PREVIEW_WINDOW_CLOSE_DELAY_MS)
         else:
             self._do_close()
 
+    def _close_current_generation(self) -> None:
+        if self._closing_generation == self._request_generation:
+            self._do_close()
+
+    def _stop_media(self) -> None:
+        if self._media is not None:
+            self._media.unload(release_video_output=True)
+        if self._rhi_popup is not None:
+            self._rhi_popup.close_preview()
+
     def _do_close(self) -> None:
         self._close_timer.stop()
-        self._media.unload()
-        self._rhi_popup.close_preview()
+        self._first_frame_timer.stop()
+        self._stop_media()
         self.hide()
+        generation = self._request_generation
+        self._prepared = self._transaction = None
+        self._using_rhi_popup = False
+        preview_event("closed", generation)
+        self.previewClosed.emit(generation)
 
-    def _clamp_to_screen(self, origin: QPoint, *, size: Optional[QSize] = None) -> QPoint:
-        screen = self._rhi_popup.screen() if self._using_rhi_popup else self.screen()
-        if screen is None:
-            return origin
-        area = screen.availableGeometry()
-        window_size = size if size is not None else self.size()
-        min_x = area.x()
-        min_y = area.y()
-        max_x = area.x() + max(0, area.width() - window_size.width())
-        max_y = area.y() + max(0, area.height() - window_size.height())
-        return QPoint(
-            max(min_x, min(origin.x(), max_x)),
-            max(min_y, min(origin.y(), max_y)),
-        )
-
-    def _apply_content_size(self, content_width: int, content_height: int) -> None:
-        content_width = max(1, content_width)
-        content_height = max(1, content_height)
-        self._content_size = QSize(content_width, content_height)
-        self._frame.setFixedSize(self._content_size)
-        total_width = self._content_size.width() + 2 * self._shadow_padding
-        total_height = self._content_size.height() + 2 * self._shadow_padding
-        if self.size() != QSize(total_width, total_height):
-            self.resize(total_width, total_height)
-        self._frame.set_corner_radius(self._corner_radius)
+    def closeEvent(self, event) -> None:
+        self._do_close()
+        super().closeEvent(event)
 
     def _effective_aspect_ratio(self) -> float:
-        native_width = float(self._current_native_size.width())
-        native_height = float(self._current_native_size.height())
-        if native_width > 0.0 and native_height > 0.0:
-            return native_width / native_height
-        if self._aspect_ratio_hint is not None and self._aspect_ratio_hint > 0.0:
-            return self._aspect_ratio_hint
-        return 16.0 / 9.0
+        if self._current_native_size.height() > 0:
+            return self._current_native_size.width() / self._current_native_size.height()
+        return self._aspect_ratio_hint or 16.0 / 9.0
+
+    def _size_for_aspect(self, max_dimension: int, aspect_ratio: float) -> QSize:
+        aspect = max(0.01, float(aspect_ratio))
+        base = max(1, int(max_dimension))
+        return (
+            QSize(base, max(1, round(base / aspect)))
+            if aspect >= 1
+            else QSize(max(1, round(base * aspect)), base)
+        )
 
     def _popup_size_for_aspect(self, max_dimension: int, aspect_ratio: float) -> QSize:
         return self._size_for_aspect(max_dimension, aspect_ratio)
 
-    def _apply_popup_layout(self) -> None:
-        aspect_ratio = self._effective_aspect_ratio()
-        if self._anchor_rect is not None:
-            base_dimension = max(
-                PREVIEW_WINDOW_DEFAULT_WIDTH,
-                self._anchor_rect.width(),
-                self._anchor_rect.height(),
-            )
-            content_size = self._popup_size_for_aspect(base_dimension, aspect_ratio)
-            self._rhi_popup.resize_preview(content_size)
-            center = self._anchor_rect.center()
-            origin = QPoint(
-                center.x() - self._rhi_popup.width() // 2,
-                center.y() - self._rhi_popup.height() // 2,
-            )
-            self._rhi_popup.move(self._clamp_to_screen(origin, size=self._rhi_popup.size()))
-            return
-
-        content_size = self._popup_size_for_aspect(PREVIEW_WINDOW_DEFAULT_WIDTH, aspect_ratio)
-        self._rhi_popup.resize_preview(content_size)
-        if self._anchor_point is not None:
-            origin = self._anchor_point - QPoint(
-                self._rhi_popup._shadow_padding,
-                self._rhi_popup._shadow_padding,
-            )
-            self._rhi_popup.move(
-                self._clamp_to_screen(origin, size=self._rhi_popup.size())
-            )
-
-    def _size_for_aspect(self, max_dimension: int, aspect_ratio: float) -> QSize:
-        base = max(1, int(max_dimension))
-        aspect = max(0.01, float(aspect_ratio))
-        if aspect >= 1.0:
-            width = base
-            height = max(1, int(round(width / aspect)))
-        else:
-            height = base
-            width = max(1, int(round(height * aspect)))
-        return QSize(width, height)
-
-    def _apply_layout_for_anchor(self) -> None:
-        if self._using_rhi_popup:
-            self._apply_popup_layout()
-            return
-        aspect_ratio = self._effective_aspect_ratio()
-        if self._anchor_rect is not None:
-            base_dimension = max(
-                PREVIEW_WINDOW_DEFAULT_WIDTH,
-                self._anchor_rect.width(),
-                self._anchor_rect.height(),
-            )
-            content_size = self._size_for_aspect(base_dimension, aspect_ratio)
-            self._apply_content_size(content_size.width(), content_size.height())
-            center = self._anchor_rect.center()
-            origin = QPoint(center.x() - self.width() // 2, center.y() - self.height() // 2)
-            self.move(self._clamp_to_screen(origin))
-            return
-
-        content_size = self._size_for_aspect(PREVIEW_WINDOW_DEFAULT_WIDTH, aspect_ratio)
-        self._apply_content_size(content_size.width(), content_size.height())
-        if self._anchor_point is not None:
-            self.move(self._clamp_to_screen(self._anchor_point))
-
-    def _on_native_size_changed(self, size: QSizeF) -> None:
-        if size.width() <= 0.0 or size.height() <= 0.0:
-            return
-        if self._current_native_size == size:
-            return
-        candidate_aspect = float(size.width()) / float(size.height())
-        current_w = float(self._current_native_size.width())
-        current_h = float(self._current_native_size.height())
-        current_aspect = (current_w / current_h) if (current_w > 0.0 and current_h > 0.0) else None
-
-        def _orientation(aspect: float) -> int:
-            if aspect < 0.95:
-                return -1  # portrait
-            if aspect > 1.05:
-                return 1  # landscape
-            return 0  # near-square / unknown
-
-        if self._native_size_seeded and current_aspect is not None:
-            current_orientation = _orientation(current_aspect)
-            candidate_orientation = _orientation(candidate_aspect)
-            if current_orientation != 0 and candidate_orientation != 0:
-                if current_orientation != candidate_orientation:
-                    # Guard against one-off orientation flips reported by some
-                    # backends (e.g. portrait → temporary landscape → portrait).
-                    if self._pending_orientation_flip != candidate_orientation:
-                        self._pending_orientation_flip = candidate_orientation
-                        return
-                else:
-                    self._pending_orientation_flip = None
-
-        if self._native_size_seeded_from_probe:
-            if current_aspect is not None:
-                candidate_is_square = 0.9 <= candidate_aspect <= 1.1
-                current_is_square = 0.9 <= current_aspect <= 1.1
-                # Some multimedia backends briefly report a square native size
-                # before stabilising to the true rotated dimensions. When a
-                # probe-derived size is already available, ignore this transient
-                # square update to prevent a visible "square flash".
-                if candidate_is_square and not current_is_square:
-                    return
-            self._native_size_seeded_from_probe = False
-        self._native_size_seeded = False
-        self._pending_orientation_flip = None
-        self._current_native_size = QSizeF(size)
-        self._apply_layout_for_anchor()
-
-    def _prime_native_size_async(self, source: Path, *, request_id: int) -> None:
-        """Seed preview size using cached/async ffprobe metadata when available."""
-
-        source_key = str(source.resolve())
-        cached_size = self._native_size_probe_cache.get(source_key)
-        if cached_size is not None:
-            cached_width, cached_height = cached_size
-            if cached_width > 0.0 and cached_height > 0.0:
-                self._current_native_size = QSizeF(cached_width, cached_height)
-                self._native_size_seeded_from_probe = True
-                self._native_size_seeded = True
-                return
-
-        self._probe_future = self._probe_executor.submit(self._probe_native_size, source)
-        self._probe_future.add_done_callback(
-            lambda future, rid=request_id, sk=source_key: self._on_probe_future_done(
-                request_id=rid,
-                source_key=sk,
-                future=future,
-            )
+    def _clamp_to_screen(self, origin: QPoint, *, size=None) -> QPoint:
+        screen = self.screen()
+        if screen is None:
+            return origin
+        area, size = screen.availableGeometry(), size or self.size()
+        return QPoint(
+            max(area.x(), min(origin.x(), area.right() - size.width() + 1)),
+            max(area.y(), min(origin.y(), area.bottom() - size.height() + 1)),
         )
 
-    @staticmethod
-    def _probe_native_size(source: Path) -> tuple[float, float]:
-        """Return display dimensions inferred from ffprobe metadata."""
-
-        cw_degrees, raw_width, raw_height = probe_video_rotation(source)
-        if raw_width <= 0 or raw_height <= 0:
-            return (0.0, 0.0)
-        if cw_degrees in (90, 270):
-            display_width = raw_height
-            display_height = raw_width
+    def _apply_layout_for_anchor(self) -> None:
+        rect = self._anchor_rect
+        dimension = (
+            max(PREVIEW_WINDOW_DEFAULT_WIDTH, rect.width(), rect.height())
+            if rect
+            else PREVIEW_WINDOW_DEFAULT_WIDTH
+        )
+        content = self._size_for_aspect(dimension, self._effective_aspect_ratio())
+        self._apply_content_size(content.width(), content.height())
+        target = self._rhi_popup if self._using_rhi_popup else self
+        if target is not self:
+            target.resize_preview(content)
+            if hasattr(target, "_cover"):
+                target._cover.setGeometry(target._video_area.geometry())
+        if rect is not None:
+            origin = rect.center() - QPoint(target.width() // 2, target.height() // 2)
+        elif self._anchor_point is not None:
+            origin = self._anchor_point - QPoint(target._shadow_padding, target._shadow_padding)
         else:
-            display_width = raw_width
-            display_height = raw_height
-        return (float(display_width), float(display_height))
+            return
+        target.move(self._clamp_to_screen(origin, size=target.size()))
 
-    def _on_probe_future_done(
-        self,
-        *,
-        request_id: int,
-        source_key: str,
-        future: Future[tuple[float, float]],
-    ) -> None:
-        try:
-            display_width, display_height = future.result()
-        except Exception:
-            display_width, display_height = 0.0, 0.0
-        self._probe_result_ready.emit(request_id, source_key, display_width, display_height)
+    def _apply_content_size(self, width: int, height: int) -> None:
+        self._content_size = QSize(max(1, width), max(1, height))
+        pad = self._shadow_padding
+        self.resize(width + 2 * pad, height + 2 * pad)
+        geometry = QRect(pad, pad, width, height)
+        self._placeholder.setGeometry(geometry)
+        if self._frame is not None:
+            self._frame.setGeometry(geometry)
 
-    def _on_probe_result_ready(
-        self,
-        request_id: int,
-        source_key: str,
-        display_width: float,
-        display_height: float,
-    ) -> None:
-        if request_id != self._active_probe_request_id:
-            return
-        if source_key != self._active_source_key:
-            return
-        if display_width <= 0.0 or display_height <= 0.0:
-            return
-        self._native_size_probe_cache[source_key] = (display_width, display_height)
-        self._current_native_size = QSizeF(display_width, display_height)
-        self._native_size_seeded_from_probe = True
-        self._native_size_seeded = True
-        self._apply_layout_for_anchor()
+    def _on_native_size_changed(self, size: QSizeF) -> None:
+        # Prepared dimensions are authoritative; transient decoder sizes must
+        # not rotate/resize a correctly oriented popup after its first frame.
+        if self._prepared is None and size.width() > 0 and size.height() > 0:
+            self._current_native_size = QSizeF(size)
+            self._apply_layout_for_anchor()
+
+    def _sync_shadow(self) -> None:
+        before = self._shadow_cache.generations
+        self._shadow_pixmap = self._shadow_cache.get(
+            self._content_size,
+            self._shadow_padding,
+            self._corner_radius,
+            self.devicePixelRatioF(),
+        )
+        self._shadow_key = self._shadow_cache.key
+        if before != self._shadow_cache.generations:
+            preview_event("shadow_generated", self._request_generation)
+
+    def paintEvent(self, event) -> None:
+        del event
+        self._sync_shadow()
+        if self._shadow_pixmap is not None:
+            painter = QPainter(self)
+            painter.drawPixmap(0, 0, self._shadow_pixmap)

@@ -348,7 +348,10 @@ class DesktopCoordinatorRuntime(QObject):
         self._preview_controller = PreviewController(
             edit_service_getter=edit_service_getter,
             preview_window_provider=self._ensure_preview_window,
+            session_getter=self._active_session,
+            library_epoch_getter=self._context_library_epoch,
         )
+        self._preview_controller.previewUnavailable.connect(self._status_bar.show_message)
         self._preview_controller.bind_view(window.ui.grid_view)
 
         self._selection_controller = SelectionController(
@@ -522,6 +525,9 @@ class DesktopCoordinatorRuntime(QObject):
                 location_info.drain()
 
             # 1. Stop UI-owned workers and widgets before their QObject graph is destroyed.
+            preview = getattr(self, "_preview_controller", None)
+            if preview is not None:
+                preview.shutdown()
             self._navigation.shutdown()
             if self._playback:
                 self._playback.shutdown()
@@ -911,6 +917,9 @@ class DesktopCoordinatorRuntime(QObject):
         session_changed = library_epoch != previous_epoch
         self._observed_library_epoch = library_epoch
         if session_changed:
+            preview = getattr(self, "_preview_controller", None)
+            if preview is not None:
+                preview.cancel_preview()
             self._navigation.bind_identity_queries(None)
             recognition_extension = getattr(self, "_recognition_extension", None)
             if recognition_extension is not None:
@@ -1257,6 +1266,7 @@ class DesktopCoordinatorRuntime(QObject):
     def _on_asset_clicked(self, index: QModelIndex):
         if self._selection_controller and self._selection_controller.is_active():
             return
+        self._preview_controller.cancel_preview()
         self._gallery_vm.open_row(index.row())
 
     def _on_favorite_clicked(self, index: QModelIndex):

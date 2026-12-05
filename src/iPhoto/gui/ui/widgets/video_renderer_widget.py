@@ -49,12 +49,13 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QRhiWidget, QWidget
 
+from iPhoto.gui.shader_data import shader_bytes
 from iPhoto.gui.detail_profile import emit_detail_event
 
 QVideoFrame = None  # type: ignore[assignment, misc]
 QVideoFrameFormat = None  # type: ignore[assignment, misc]
 
-from .render_backend import qrhi_api_name, select_qrhi_widget_api
+from .render_backend import is_opengl_api, qrhi_api_name, select_qrhi_widget_api
 
 _log = logging.getLogger(__name__)
 
@@ -98,7 +99,7 @@ _UBO_SIZE = 80
 
 def _load_shader(path: Path) -> QShader:
     """Load a pre-compiled QSB shader from *path*."""
-    data = path.read_bytes()
+    data = shader_bytes(path)
     shader = QShader.fromSerialized(data)
     if not shader.isValid():
         raise RuntimeError(f"Failed to load shader: {path}")
@@ -296,6 +297,13 @@ class VideoRendererWidget(QRhiWidget):
     _ZOOM_MAX = 4.0
     _ZOOM_STEP = 1.1
 
+    def _emit_profile_event(self, stage: str, *, generation: int, **details) -> None:
+        workflow = getattr(self, "_profile_scope", "detail")
+        if workflow != "detail":
+            stage = "preview_" + stage
+            details["workflow"] = workflow
+        emit_detail_event(stage, generation=generation, **details)
+
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -395,7 +403,7 @@ class VideoRendererWidget(QRhiWidget):
         self._presentation_suppressed_generation = generation
         self._frame_presentation_pending = False
         self._rendered_content_identity = None
-        emit_detail_event(
+        self._emit_profile_event(
             "presentation_suppressed",
             generation=generation,
             renderer="video_renderer",
@@ -407,7 +415,7 @@ class VideoRendererWidget(QRhiWidget):
         if int(generation) != self._presentation_suppressed_generation:
             return False
         self._presentation_suppressed_generation = None
-        emit_detail_event(
+        self._emit_profile_event(
             "presentation_resumed",
             generation=int(generation),
             renderer="video_renderer",
@@ -427,7 +435,7 @@ class VideoRendererWidget(QRhiWidget):
         self._frame_presentation_pending = False
         self._rendered_content_identity = None
         if generation is not None:
-            emit_detail_event(
+            self._emit_profile_event(
                 "presentation_suppression_cancelled",
                 generation=generation,
                 renderer="video_renderer",
@@ -591,6 +599,23 @@ class VideoRendererWidget(QRhiWidget):
         self._tex_y_fmt = None
         self._tex_uv_fmt = None
         self.update()
+
+    def release_media_textures(self) -> None:
+        """Retire source-sized textures while keeping the reusable GPU pipeline."""
+        rhi = self.rhi()
+        if rhi is None or not self._initialized:
+            return
+        if is_opengl_api(self._rhi_api):
+            rhi.makeThreadLocalNativeContextCurrent()
+        for name, fmt in (("_tex_y", QRhiTexture.Format.R8),
+                          ("_tex_uv", QRhiTexture.Format.RG8),
+                          ("_tex_rgba", QRhiTexture.Format.RGBA8)):
+            previous = getattr(self, name)
+            if previous is not None:
+                previous.destroy()
+            setattr(self, name, self._create_placeholder_texture(rhi, 1, 1, fmt))
+        self._tex_y_fmt = self._tex_uv_fmt = None
+        self._rebuild_srb(rhi)
 
     def _update_display_native_size(self, width: int, height: int) -> None:
         """Refresh the emitted display size using the effective rotation."""
@@ -890,7 +915,7 @@ class VideoRendererWidget(QRhiWidget):
                     # has already been copied into GPU textures.
                     self._current_frame = None
             elif suppressed_generation is not None:
-                emit_detail_event(
+                self._emit_profile_event(
                     "video_gpu_upload_retry",
                     generation=int(suppressed_generation),
                     renderer="video_renderer",

@@ -140,6 +140,7 @@ class DetailRenderTransaction:
     viewport_physical_size: tuple[int, int] = (0, 0)
     device_pixel_ratio: float = 1.0
     reason: DetailTransactionReason = "click"
+    workflow: str = "detail"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "generation", _non_negative_int(self.generation))
@@ -173,6 +174,7 @@ class DetailRenderTransaction:
             viewport_physical_size=viewport_physical_size,
             device_pixel_ratio=device_pixel_ratio,
             reason=self.reason,
+            workflow=self.workflow,
         )
 
 

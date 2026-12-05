@@ -1,0 +1,687 @@
+"""Opt-in native long-press benchmark, also usable as baseline instrumentation."""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+import sys
+import threading
+import time
+import weakref
+from pathlib import Path
+
+from PySide6.QtCore import QAbstractEventDispatcher, QEvent, QObject, QPointF, QTimer, Qt, qVersion
+from PySide6.QtGui import QCursor
+from PySide6.QtTest import QTest
+
+from iPhoto.gui.detail_profile import emit_detail_event
+from iPhoto.gui.ui.models.roles import Roles
+
+
+def event(stage, generation, **details):
+    emit_detail_event(
+        "preview_benchmark_" + stage,
+        generation=generation,
+        workflow="long_press_preview",
+        **details,
+    )
+
+
+class PreviewBenchmarkHarness(QObject):
+    def __init__(self, app, runtime, plan_path, metadata_path):
+        super().__init__(runtime)
+        self.app, self.runtime = app, runtime
+        self.plan_path, self.metadata_path = plan_path, metadata_path
+        self.grid = runtime._window.ui.grid_view
+        self.controller = runtime._preview_controller
+        self.queue = []
+        self.active = None
+        self.generation = 0
+        self.presented = False
+        self.failures = 0
+        self.completed = 0
+        self.attempts = 0
+        self.connected_areas = weakref.WeakSet()
+        self.connected_items = weakref.WeakSet()
+        self.connected_windows = weakref.WeakSet()
+        self.in_trigger = False
+        self.io_counts = {}
+        self._intermediate = False
+        self.restores = []
+        self.backend = "unknown"
+        self.device = "unknown"
+        self._stop = threading.Event()
+        self._heartbeat = QTimer(self)
+        self._heartbeat.setInterval(16)
+        self._heartbeat.setTimerType(Qt.TimerType.PreciseTimer)
+        self._heartbeat.timeout.connect(self._heartbeat_tick)
+        self._expected_tick = time.perf_counter() + 0.016
+
+        self.timeout = QTimer(self)
+        self.timeout.setSingleShot(True)
+        self.timeout.timeout.connect(lambda: self._finish("timeout", 2))
+        self.gui_task_started = None
+        self._finishing = False
+        self._scan_settled = False
+        self._press_attempts = 0
+        self._input_started = False
+        self.app.aboutToQuit.connect(self._unexpected_quit)
+
+    def start(self):
+        try:
+            self.app.setQuitOnLastWindowClosed(False)
+            self.plan = json.loads(self.plan_path.read_text())
+            self.root = Path(self.plan["library_root"])
+            samples = self.plan["samples"]
+            self.queue = [
+                dict(item)
+                for _ in range(max(1, int(self.plan.get("repetitions", 30))))
+                for item in samples
+            ]
+            self.samples = [
+                {
+                    "category": str(s.get("category", "unknown")),
+                    "cache_group": str(s.get("cache_group", "hot")),
+                }
+                for s in samples
+            ]
+            self.hold_ms = max(100, int(self.plan.get("hold_ms", 2500)))
+            self._instrument()
+            self._start_resources()
+            self._expected_tick = time.perf_counter() + 0.016
+            self._heartbeat.start()
+            self.runtime.gallery.open_album_from_path(
+                self.root,
+                on_opened=lambda: QTimer.singleShot(100, self._next),
+                on_failed=lambda _: self._finish("library_unavailable", 2),
+            )
+        except Exception as exc:
+            self._finish("invalid_plan:" + type(exc).__name__, 2)
+
+    def _instrument(self):
+        self.grid._press_timer.timeout.disconnect(self.grid._on_long_press_timeout)
+        self.grid._press_timer.timeout.connect(self._trigger)
+        for name in ("stat", "resolve", "read_bytes", "open"):
+            original = getattr(Path, name)
+
+            def measured(path, *args, _name=name, _original=original, **kwargs):
+                if self.in_trigger and threading.current_thread() is threading.main_thread():
+                    kind = (
+                        "shader_" + _name
+                        if path.suffix.lower() in {".qsb", ".vert", ".frag"}
+                        else _name
+                    )
+                    self.io_counts[kind] = self.io_counts.get(kind, 0) + 1
+                return _original(path, *args, **kwargs)
+
+            setattr(Path, name, measured)
+            self.restores.append(lambda n=name, f=original: setattr(Path, n, f))
+        from iPhoto.utils import ffmpeg
+
+        from iPhoto.gui.ui.media.media_controller import MediaController
+
+        original_load = MediaController.load
+
+        def load_media(owner, *args, **kwargs):
+            result = original_load(owner, *args, **kwargs)
+            if self.active is not None and not self._intermediate:
+                event("source_set", self.generation, backend="raster")
+            return result
+
+        MediaController.load = load_media
+        self.restores.append(lambda: setattr(MediaController, "load", original_load))
+        original_probe = ffmpeg.probe_media
+
+        def probe(*args, **kwargs):
+            event(
+                "probe", self.generation, gui=threading.current_thread() is threading.main_thread()
+            )
+            return original_probe(*args, **kwargs)
+
+        ffmpeg.probe_media = probe
+        self.restores.append(lambda: setattr(ffmpeg, "probe_media", original_probe))
+        resolver = self.controller._resolve_preview_window
+
+        def resolve():
+            window = resolver()
+            if window not in self.connected_windows:
+                self.connected_windows.add(window)
+                ensure = getattr(window, "_ensure_rhi_popup", None)
+                if ensure is not None:
+
+                    def ensure_popup(*args, **kwargs):
+                        result = ensure(*args, **kwargs)
+                        self._observe_area(window)
+                        return result
+
+                    window._ensure_rhi_popup = ensure_popup
+                for name in ("show_preview", "show_prepared"):
+                    original = getattr(window, name, None)
+                    if original is None:
+                        continue
+
+                    def show(*args, _original=original, **kwargs):
+                        result = _original(*args, **kwargs)
+                        self._observe_area(window)
+                        return result
+
+                    setattr(window, name, show)
+            self._observe_area(window)
+            return window
+
+        self.controller._resolve_preview_window = resolve
+        self.restores.append(lambda: setattr(self.controller, "_resolve_preview_window", resolver))
+        dispatcher = QAbstractEventDispatcher.instance()
+        dispatcher.awake.connect(self._awake)
+        dispatcher.aboutToBlock.connect(self._blocked)
+
+    def _observe_area(self, window):
+        self._observe_raster(window)
+        popup = getattr(window, "_rhi_popup", None)
+        area = getattr(popup, "_video_area", None)
+        if area is None or area in self.connected_areas:
+            return
+        self.connected_areas.add(area)
+        begin = area.begin_load
+
+        def load(*args, **kwargs):
+            result = begin(*args, **kwargs)
+            event("source_set", self.generation)
+            return result
+
+        area.begin_load = load
+        # All queued frames and GPU acknowledgements retain production guards.
+        queue = area._queue_video_frame
+
+        def queued(frame, *args, **kwargs):
+            current = kwargs.get("generation", area._media_generation) == area._media_generation
+            if (
+                self.active is not None
+                and not self._intermediate
+                and current
+                and area._accept_video_frames
+                and frame is not None
+                and frame.isValid()
+            ):
+                self._record_decoded(frame)
+            return queue(frame, *args, **kwargs)
+
+        area._queue_video_frame = queued
+        area.mediaFirstFrameReady.connect(lambda _g: self._first_frame(area))
+        area.surfaceFrameSubmitted.connect(lambda _g, serial: self._frame(area, serial))
+
+    def _record_decoded(self, frame):
+        if self.active is None or self._intermediate or frame is None or not frame.isValid():
+            return
+        timestamp = frame.startTime()
+        if timestamp != self._last_decoded_timestamp:
+            self._decoded_frames += 1
+            self._last_decoded_timestamp = timestamp
+        event("decoded_frame", self.generation)
+        if not self.format_recorded:
+            self.format_recorded = True
+            fmt = frame.surfaceFormat()
+            event(
+                "frame_format",
+                self.generation,
+                pixel_format=fmt.pixelFormat().name,
+                handle_type=frame.handleType().name,
+                transfer=fmt.colorTransfer().name,
+            )
+
+    def _observe_raster(self, window):
+        frame = getattr(window, "_frame", None)
+        if frame is None:
+            return
+        item = frame.video_item()
+        if item in self.connected_items:
+            return
+        self.connected_items.add(item)
+        item.videoSink().videoFrameChanged.connect(self._record_decoded)
+        painted = getattr(item, "framePainted", None)
+        if painted is not None:
+            painted.connect(lambda: self._raster_painted(item))
+        else:
+            # The baseline graphics item predates the paint acknowledgement.
+            cls = type(item)
+            original = cls.paint
+
+            def paint(owner, *args, **kwargs):
+                result = original(owner, *args, **kwargs)
+                self._raster_painted(owner)
+                return result
+
+            cls.paint = paint
+            self.restores.append(lambda: setattr(cls, "paint", original))
+
+    def _raster_painted(self, item):
+        if self.active is None or self._intermediate:
+            return
+        frame = item.videoSink().videoFrame()
+        if not frame.isValid():
+            return
+        stamp = frame.startTime()
+        if stamp == self.last_serial:
+            return
+        self.last_serial = stamp
+        self._presented_frames += 1
+        event("frame_presented", self.generation, serial=stamp)
+        if not self.presented:
+            self.presented = True
+            self.backend, self.device = "raster_qgraphics", "Qt graphics video item"
+            event("raster_presented", self.generation, backend=self.backend)
+            QTimer.singleShot(self.hold_ms, self._release)
+
+    def _trigger(self):
+        if self.active is None:
+            return
+        if self._intermediate:
+            self.grid._on_long_press_timeout()
+            return
+        event("trigger", self.generation)
+        started = time.perf_counter()
+        self.in_trigger = True
+        try:
+            self.grid._on_long_press_timeout()
+        finally:
+            self.in_trigger = False
+            event(
+                "gui_prepare",
+                self.generation,
+                duration_ms=(time.perf_counter() - started) * 1000,
+                io_counts=dict(self.io_counts),
+            )
+        window = getattr(self.controller, "_preview_window", None)
+        if window is not None:
+            popup = getattr(window, "_rhi_popup", None)
+            if window.isVisible() or (popup is not None and popup.isVisible()):
+                event("popup_visible", self.generation)
+            self._observe_area(window)
+
+    def _next(self):
+        if self.active is not None:
+            return
+        library = self.runtime._context.library
+        if not self._scan_settled:
+            if getattr(library, "_current_scanner_worker", None) is not None:
+                QTimer.singleShot(100, self._next)
+            else:
+                self._scan_settled = True
+                QTimer.singleShot(300, self._next)
+            return
+        if not self.queue:
+            self._finish(
+                "complete" if not self.failures else "scenario_failures",
+                0 if not self.failures else 2,
+            )
+            return
+        item = self.queue[0]
+        path = self.root / str(item["path"])
+        row = self.runtime._gallery_store.row_for_path(path)
+        if row is None:
+            self.attempts += 1
+            if self.attempts > 300:
+                self._finish("asset_not_indexed", 2)
+                return
+            QTimer.singleShot(100, self._next)
+            return
+        self.attempts = 0
+        self.queue.pop(0)
+        self.active = item
+        self.generation += 1
+        self.presented = False
+        self.last_serial = None
+        self._last_decoded_timestamp = None
+        self._decoded_frames = 0
+        self._presented_frames = 0
+        self.format_recorded = False
+        self.io_counts = {}
+        self._switch_queue = list(item.get("switch_paths", []))
+        self._intermediate = bool(self._switch_queue)
+        self._press_attempts = 0
+        self._input_started = False
+        self._current_path = path
+        self.index = self.grid.model().index(int(row), 0)
+        self.grid.scrollTo(self.index)
+        if item.get("cache_group") == "cold":
+            from iPhoto.utils import ffmpeg
+
+            ffmpeg._probe_video_rotation_info_cached.cache_clear()
+        self.timeout.start(15000 + self.hold_ms)
+        QTimer.singleShot(50, self._press)
+
+    def _press(self):
+        if self.active is None:
+            return
+        rect = self.grid.visualRect(self.index)
+        actual = self.index.data(Roles.ABS) if self.index.isValid() else None
+        playable = bool(self.index.data(Roles.IS_VIDEO) or self.index.data(Roles.IS_LIVE))
+        if not actual or Path(actual) != self._current_path or not playable or not rect.isValid():
+            self._press_attempts += 1
+            if self._press_attempts > 100:
+                self._finish("visible_row_not_ready", 2)
+                return
+            row = self.runtime._gallery_store.row_for_path(self._current_path)
+            if row is not None:
+                self.index = self.grid.model().index(int(row), 0)
+                self.grid.scrollTo(self.index)
+            QTimer.singleShot(100, self._press)
+            return
+        self.position = QPointF(rect.center())
+        QCursor.setPos(self.grid.viewport().mapToGlobal(self.position.toPoint()))
+        if not self._intermediate:
+            event(
+                "sample_started",
+                self.generation,
+                category=str(self.active.get("category", "unknown")),
+                cache_group=str(self.active.get("cache_group", "hot")),
+            )
+            event("press", self.generation)
+        else:
+            event("rapid_press", self.generation)
+        self._input_started = True
+        self._mouse(QEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton)
+        if self._intermediate:
+            QTimer.singleShot(int(self.active.get("switch_ms", 70)), self._switch)
+        elif self.active.get("scenario") == "cancel":
+            QTimer.singleShot(30, self._cancel_gesture)
+
+    def _cancel_gesture(self):
+        target = self.position.toPoint()
+        target.setX(target.x() + 10)
+        QTest.mouseMove(self.grid.viewport(), target, 0)
+        self._release()
+
+    def _switch(self):
+        # Drag cancellation suppresses normal click navigation for a short hold.
+        target = self.position.toPoint()
+        target.setX(target.x() + 10)
+        QTest.mouseMove(self.grid.viewport(), target, 0)
+        self._mouse(QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton)
+        relative = self._switch_queue.pop(0)
+        self._current_path = self.root / relative
+        row = self.runtime._gallery_store.row_for_path(self._current_path)
+        if row is None:
+            self._finish("switch_asset_not_indexed", 2)
+            return
+        self._intermediate = bool(self._switch_queue)
+        self.index = self.grid.model().index(int(row), 0)
+        self.grid.scrollTo(self.index)
+        QTimer.singleShot(10, self._press)
+
+    def _mouse(self, kind, buttons):
+        # QTest updates Qt's button state. Sending QMouseEvent directly leaves
+        # QApplication.mouseButtons() empty and incorrectly cancels macOS popups.
+        method = QTest.mousePress if kind == QEvent.Type.MouseButtonPress else QTest.mouseRelease
+        method(
+            self.grid.viewport(),
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+            self.position.toPoint(),
+            0,
+        )
+
+    def _first_frame(self, area):
+        if self.active is None or self.presented or self._intermediate or not self._input_started:
+            return
+        self.presented = True
+        surface = area._surface_stack.currentWidget()
+        self.backend = surface.render_backend_name()
+        try:
+            driver_info = surface.rhi().driverInfo()
+            self.device = bytes(driver_info.deviceName).decode(errors="replace")
+        except (AttributeError, TypeError, RuntimeError):
+            pass
+        popup = getattr(getattr(self.controller, "_preview_window", None), "_rhi_popup", None)
+        self._shadow_paints_at_first = getattr(
+            getattr(popup, "_shadow_frame", None), "_paint_count", None
+        )
+        self._shadow_generations_at_first = getattr(
+            getattr(popup, "_shadow_cache", None), "generations", None
+        )
+        event("gpu_presented", self.generation, backend=self.backend)
+        QTimer.singleShot(self.hold_ms, self._release)
+
+    def _frame(self, area, serial):
+        if (
+            self.active is None
+            or self._intermediate
+            or not self._input_started
+            or not serial
+            or self.last_serial == serial
+        ):
+            return
+        self.last_serial = serial
+        self._presented_frames += 1
+        event("frame_presented", self.generation, serial=serial)
+
+    def _release(self):
+        if self.active is None:
+            return
+        if self.presented and self.plan.get("capture_frames"):
+            window = getattr(self.controller, "_preview_window", None)
+            popup = getattr(window, "_rhi_popup", None)
+            image = None
+            if popup is not None and getattr(window, "_using_rhi_popup", False):
+                image = popup._video_area._surface_stack.currentWidget().grabFramebuffer()
+            elif getattr(window, "_frame", None) is not None:
+                image = window._frame.grab().toImage()
+            if image is not None and not image.isNull():
+                image.save(str(self.metadata_path.parent / f"frame-{self.generation:04d}.png"))
+        event("release", self.generation)
+        self._mouse(QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton)
+        QTimer.singleShot(200, self._after_close)
+
+    def _after_close(self):
+        self.timeout.stop()
+        objects = {}
+        for root in self.app.topLevelWidgets():
+            for obj in [root, *root.findChildren(QObject)]:
+                objects[id(obj)] = obj
+        players = sum(obj.metaObject().className() == "QMediaPlayer" for obj in objects.values())
+        areas = [obj for obj in objects.values() if obj.metaObject().className() == "VideoArea"]
+        retained = sum(
+            getattr(obj, "_last_presented_video_frame", None) is not None for obj in areas
+        )
+        sources = sum(getattr(obj, "_current_source", None) is not None for obj in areas)
+        sink_frames = 0
+        texture_bytes = 0
+        for area in areas:
+            sink = getattr(area, "_video_sink", None)
+            if sink is not None and sink.videoFrame().isValid():
+                sink_frames += 1
+            native = getattr(area, "_renderer", None)
+            edited = getattr(getattr(area, "_edit_viewer", None), "_renderer", None)
+            for renderer in (native, edited):
+                for name in ("_tex_rgba", "_tex_y", "_tex_uv"):
+                    texture = getattr(renderer, name, None)
+                    if texture is not None:
+                        size = texture.pixelSize()
+                        bpp = {"R8": 1, "RG8": 2, "R16": 2, "RG16": 4, "RGBA8": 4}.get(
+                            texture.format().name, 4
+                        )
+                        texture_bytes += size.width() * size.height() * bpp
+        from iPhoto.utils import ffmpeg
+
+        cache = ffmpeg._probe_video_rotation_info_cached.cache_info()
+        popup = getattr(getattr(self.controller, "_preview_window", None), "_rhi_popup", None)
+        shadow_now = getattr(getattr(popup, "_shadow_frame", None), "_paint_count", None)
+        shadow_before = getattr(self, "_shadow_paints_at_first", None)
+        shadow_generations = getattr(getattr(popup, "_shadow_cache", None), "generations", None)
+        shadow_generation_before = getattr(self, "_shadow_generations_at_first", None)
+
+        event(
+            "closed",
+            self.generation,
+            players=players,
+            video_areas=len(areas),
+            retained_frames=retained,
+            media_sources=sources,
+            sink_frames=sink_frames,
+            media_texture_bytes=texture_bytes,
+            probe_cache_hits=cache.hits,
+            probe_cache_misses=cache.misses,
+            shadow_paints_during_playback=(
+                shadow_now - shadow_before
+                if shadow_now is not None and shadow_before is not None
+                else None
+            ),
+            shadow_generations_during_playback=(
+                shadow_generations - shadow_generation_before
+                if shadow_generations is not None and shadow_generation_before is not None
+                else None
+            ),
+            decoded_frames=self._decoded_frames,
+            presented_frames=self._presented_frames,
+            coalesced_or_unpresented=max(0, self._decoded_frames - self._presented_frames),
+        )
+        if self.active.get("scenario") != "cancel" and not self.presented:
+            self.failures += 1
+        self.completed += 1
+        self.active = None
+        QTimer.singleShot(50, self._next)
+
+    def _heartbeat_tick(self):
+        now = time.perf_counter()
+        if self.active is not None:
+            event(
+                "gui_delay",
+                self.generation,
+                duration_ms=max(0.0, (now - self._expected_tick) * 1000),
+            )
+        self._expected_tick = now + 0.016
+
+    def _awake(self):
+        self.gui_task_started = time.perf_counter()
+
+    def _blocked(self):
+        if self.active is not None and self.gui_task_started is not None:
+            event(
+                "gui_task",
+                self.generation,
+                duration_ms=(time.perf_counter() - self.gui_task_started) * 1000,
+            )
+        self.gui_task_started = None
+
+    def _start_resources(self):
+        try:
+            import psutil
+        except ImportError:
+            self.resource_support = False
+            return
+        self.resource_support = True
+        process = psutil.Process()
+        process.cpu_percent(None)
+
+        def collect():
+            while not self._stop.wait(0.25):
+                generation = self.generation
+                if self.active is not None:
+                    try:
+                        event(
+                            "resource",
+                            generation,
+                            rss_bytes=process.memory_info().rss,
+                            cpu_percent=process.cpu_percent(None),
+                            threads=process.num_threads(),
+                            handles=process.num_handles()
+                            if hasattr(process, "num_handles")
+                            else process.num_fds(),
+                        )
+                    except (psutil.Error, OSError):
+                        pass
+
+        self.resource_thread = threading.Thread(
+            target=collect, name="preview-benchmark-resources", daemon=True
+        )
+        self.resource_thread.start()
+
+    def _finish(self, result, code):
+        if self._finishing:
+            return
+        self._finishing = True
+        self._stop.set()
+        self._heartbeat.stop()
+        self.timeout.stop()
+        self.controller.close_preview(False)
+        for restore in reversed(self.restores):
+            restore()
+        qt_platform = self.app.platformName()
+        software = any(
+            marker in (self.backend + " " + self.device).lower()
+            for marker in (
+                "software",
+                "null",
+                "llvmpipe",
+                "softpipe",
+                "swiftshader",
+                "lavapipe",
+                "basic render",
+            )
+        )
+        native = (
+            qt_platform not in ("offscreen", "minimal")
+            and self.backend != "unknown"
+            and not software
+        )
+        packaged = "__compiled__" in globals() or bool(getattr(sys, "frozen", False))
+        payload = dict(
+            schema=1,
+            result=result,
+            completed=self.completed,
+            failed=self.failures,
+            commit=os.environ.get("IPHOTO_PREVIEW_BENCHMARK_COMMIT", "unknown"),
+            platform=sys.platform,
+            machine=platform.machine(),
+            python=platform.python_version(),
+            qt=qVersion(),
+            graphics_backend=self.backend,
+            graphics_device=self.device,
+            qt_platform=qt_platform,
+            native=native,
+            packaged=packaged,
+            performance_evidence=native and packaged and not self.plan.get("capture_frames", False),
+            frame_captures=bool(self.plan.get("capture_frames", False)),
+            resource_metrics=getattr(self, "resource_support", False),
+            gpu_utilization="not_collected",
+            samples=getattr(self, "samples", []),
+        )
+        self.metadata_path.parent.mkdir(parents=True, exist_ok=True)
+        self.metadata_path.write_text(json.dumps(payload, indent=2) + "\n")
+        QTimer.singleShot(0, lambda: self.app.exit(code))
+
+    def _unexpected_quit(self):
+        if self._finishing:
+            return
+        self._stop.set()
+        self.metadata_path.parent.mkdir(parents=True, exist_ok=True)
+        self.metadata_path.write_text(
+            json.dumps(
+                dict(
+                    schema=1,
+                    result="interrupted",
+                    completed=self.completed,
+                    failed=self.failures,
+                    native=False,
+                    packaged=False,
+                    performance_evidence=False,
+                ),
+                indent=2,
+            )
+            + "\n"
+        )
+
+
+def maybe_start_preview_benchmark(app, runtime):
+    value = os.environ.get("IPHOTO_PREVIEW_BENCHMARK_PLAN", "").strip()
+    if not value:
+        return None
+    harness = PreviewBenchmarkHarness(
+        app,
+        runtime,
+        Path(value),
+        Path(os.environ.get("IPHOTO_PREVIEW_BENCHMARK_METADATA", "preview-runtime.json")),
+    )
+    QTimer.singleShot(0, harness.start)
+    return harness

@@ -56,9 +56,11 @@ class PetScanWorker(QThread):
         parent=None,
         *,
         pet_service: PetService | None = None,
+        foreground_activity=None,
     ) -> None:
         super().__init__(parent)
         self._library_root = Path(library_root)
+        self._foreground_activity = foreground_activity
         if pet_service is None:
             from ...bootstrap.library_pet_service import create_pet_service
 
@@ -103,6 +105,9 @@ class PetScanWorker(QThread):
         self._input_closed = True
 
     def run(self) -> None:  # type: ignore[override]
+        activity = self._foreground_activity
+        if activity is not None and not activity.wait_for_background(lambda: self._cancelled):
+            return
         if str(os.environ.get("IPHOTO_PET_SCAN_DISABLED", "")).strip() == "1":
             self._emit_status(PetScanStatusCode.DISABLED)
             return
@@ -138,6 +143,8 @@ class PetScanWorker(QThread):
                 return
 
             while not self._cancelled:
+                if activity is not None and not activity.wait_for_background(lambda: self._cancelled):
+                    return
                 self._top_up_pending_rows()
                 batch = self._next_batch()
                 if not batch:

@@ -37,6 +37,7 @@ class ScanLibraryRequest:
     recursive: bool = True
     commit_guard: Callable[[], AbstractContextManager[bool]] | None = None
     prepare_persisted_rows: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None
+    background_admission: Callable[[Callable[[], bool]], bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -68,14 +69,32 @@ class ScanLibraryUseCase:
         last_chunk_flush = scan_started
         scope_options = {} if request.recursive else {"recursive": False}
 
-        for scanned_row in self._scanner.scan(
+        source_rows = self._scanner.scan(
             request.root,
             request.include,
             request.exclude,
             existing_index=request.existing_index,
             progress_callback=request.progress_callback,
             **scope_options,
-        ):
+        )
+
+        def admitted_rows():
+            iterator = iter(source_rows)
+            cancelled = request.is_cancelled or (lambda: False)
+            try:
+                while not cancelled():
+                    if request.background_admission is not None and not request.background_admission(cancelled):
+                        break
+                    try:
+                        yield next(iterator)
+                    except StopIteration:
+                        break
+            finally:
+                close = getattr(iterator, "close", None)
+                if callable(close):
+                    close()
+
+        for scanned_row in admitted_rows():
             if request.is_cancelled is not None and request.is_cancelled():
                 break
 

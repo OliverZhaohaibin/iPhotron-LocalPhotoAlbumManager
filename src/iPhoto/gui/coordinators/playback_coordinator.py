@@ -54,7 +54,7 @@ from iPhoto.gui.ui.media.media_selection_session import MediaSelectionState
 from iPhoto.gui.ui.models.proxy_mapping import map_from_root_source, map_to_root_source
 from iPhoto.gui.ui.widgets import dialogs
 from iPhoto.gui.viewmodels.detail_viewmodel import DetailPresentation, DetailViewModel
-from iPhoto.utils.ffmpeg import probe_video_rotation_info
+from iPhoto.application.services.video_preparation_service import VideoPreparationRequest
 from iPhoto.utils.geocoding import resolve_location_name
 
 if TYPE_CHECKING:
@@ -172,68 +172,48 @@ class _VideoPreparationWorker(QRunnable):
         token: PlaybackAsyncToken,
         edit_service_getter: Callable[[], EditServicePort | None] | None,
         signals: _VideoPreparationSignals,
+        preparation_service=None,
+        adjustment_path: Path | None = None,
+        is_live: bool = False,
     ) -> None:
         super().__init__()
         self._presentation = presentation
         self._token = token
-        self._edit_service_getter = edit_service_getter
+        self._service = preparation_service
+        self._adjustment_path = adjustment_path or presentation.path
+        self._is_live = is_live
         self._signals = signals
 
     def run(self) -> None:  # pragma: no cover - worker thread
         presentation = self._presentation
-        generation = int(presentation.request_generation)
         try:
-            adjustments = dict(presentation.video_adjustments or {})
-            trim_range = presentation.video_trim_range_ms
-            adjusted_preview = bool(presentation.video_adjusted_preview)
-            edit_service = (
-                self._edit_service_getter()
-                if self._edit_service_getter is not None
-                else None
-            )
-            if edit_service is not None:
-                duration = (
-                    presentation.video_duration_hint
-                    if presentation.video_duration_hint is not None
-                    else presentation.info.get("dur")
-                )
+            if self._service is None:
+                raise RuntimeError("Video preparation requires an active library session")
+            info = dict(presentation.info)
+            if presentation.video_duration_hint is not None:
+                info["dur"] = presentation.video_duration_hint
+            duration = presentation.video_duration_hint
+            if duration is None and not self._is_live:
                 try:
-                    duration_hint = float(duration) if duration else None
+                    duration = float(info.get("dur") or 0) or None
                 except (TypeError, ValueError):
-                    duration_hint = None
-                edit_state = edit_service.describe_adjustments(
-                    presentation.path,
-                    duration_hint=duration_hint,
-                )
-                adjusted_preview = bool(edit_state.adjusted_preview)
-                trim_range = edit_state.trim_range_ms
-                adjustments = dict(
-                    edit_state.resolved_adjustments
-                    if adjusted_preview
-                    else (edit_state.raw_adjustments or {})
-                )
-            cached_rotation = presentation.info.get("video_rotation_cw")
-            cached_linux_hint = presentation.info.get("video_linux_180_hint")
-            if cached_rotation is None or cached_linux_hint is None:
-                rotation, raw_w, raw_h, linux_hint = probe_video_rotation_info(
-                    presentation.path
-                )
-            else:
-                rotation = int(cached_rotation) % 360
-                raw_w = int(presentation.info.get("w") or 0)
-                raw_h = int(presentation.info.get("h") or 0)
-                linux_hint = bool(cached_linux_hint)
+                    duration = None
+            prepared = self._service.prepare(VideoPreparationRequest(
+                presentation.asset_id, self._adjustment_path, presentation.path, self._is_live,
+                info, presentation.video_adjustments or {}, presentation.video_trim_range_ms,
+                presentation.video_adjusted_preview,
+                allow_qt_metadata_fallback=True,
+                duration_hint=duration,
+            ))
+            facts = prepared.metadata
             state = VideoPresentationState(
-                request_generation=generation,
-                adjustments=adjustments,
-                trim_range_ms=trim_range,
-                adjusted_preview=adjusted_preview,
-                rotation_cw=rotation,
-                raw_width=raw_w,
-                raw_height=raw_h,
-                linux_180_hint=linux_hint,
+                request_generation=int(presentation.request_generation),
+                adjustments=prepared.render_adjustments(), trim_range_ms=prepared.trim_range_ms,
+                adjusted_preview=prepared.adjusted_preview, rotation_cw=facts.rotation_cw or 0,
+                raw_width=facts.raw_width, raw_height=facts.raw_height,
+                linux_180_hint=facts.linux_180_hint,
             )
-        except Exception as exc:  # noqa: BLE001 - codec/sidecar boundary
+        except Exception as exc:  # noqa: BLE001 - async preparation boundary
             self._signals.failed.emit(self._token, exc)
             return
         self._signals.ready.emit(self._token, state)
@@ -1434,12 +1414,21 @@ class PlaybackCoordinator(QObject):
         token = self._token_for_presentation(presentation)
         self._pending_video_token = token
         self._video_prepare_pool.clear()
+        session = getattr(self._library_manager, "library_session", None)
+        # Capture the bound service now. A worker must never resolve a getter
+        # after a library switch and accidentally read a new library's sidecars.
+        service = session.media_preparation if session is not None else None
+        motion = getattr(self, "_active_live_motion", None)
+        live_still = (
+            getattr(self, "_active_live_still", None)
+            if motion is not None and Path(motion) == presentation.path else None
+        )
         self._video_prepare_pool.start(
             _VideoPreparationWorker(
-                presentation=presentation,
-                token=token,
-                edit_service_getter=self._edit_service_getter,
-                signals=self._video_prepare_signals,
+                presentation=presentation, token=token,
+                edit_service_getter=None, signals=self._video_prepare_signals,
+                preparation_service=service, adjustment_path=live_still or presentation.path,
+                is_live=bool(live_still),
             )
         )
 

@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Optional
 
 from OpenGL import GL as gl
+from iPhoto.gui.shader_data import shader_bytes
+
 from PySide6.QtCore import QObject
 from PySide6.QtOpenGL import (
     QOpenGLShader,
@@ -160,7 +162,7 @@ def _load_shader_source(filename: str) -> str:
 
     shader_path = Path(__file__).resolve().with_name(filename)
     try:
-        return shader_path.read_text(encoding="utf-8")
+        return shader_bytes(shader_path).decode("utf-8")
     except OSError as exc:
         raise RuntimeError(f"Failed to load shader '{filename}': {exc}") from exc
 

@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""Collect, summarize and compare isolated native long-press preview traces."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from collections import defaultdict
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from tools.detail_benchmark import _percentile
+from tools.run_detail_packaged_benchmark import _copy_benchmark_library, _resolve_executable
+
+PREFIX = "preview_benchmark_"
+
+
+def metric(values):
+    return dict(
+        count=len(values),
+        p50_ms=_percentile(values, 0.5),
+        p95_ms=_percentile(values, 0.95),
+        p99_ms=_percentile(values, 0.99),
+        max_ms=max(values) if values else None,
+    )
+
+
+def summarize(paths):
+    samples = defaultdict(list)
+    for path in paths:
+        for line in Path(path).read_text().splitlines():
+            try:
+                value = json.loads(line)
+                if str(value.get("stage", "")).startswith(PREFIX):
+                    samples[(str(path), int(value["generation"]))].append(value)
+            except (ValueError, TypeError, KeyError):
+                continue
+    values = defaultdict(list)
+    categories = defaultdict(lambda: defaultdict(list))
+    io = defaultdict(int)
+    resources = defaultdict(list)
+    probe_count = gui_probes = stale_presented = 0
+    fps = []
+    failures = cancelled = 0
+    for events in samples.values():
+        stages = {}
+        frames = []
+        category = "unknown"
+        released = None
+        is_presented = False
+        for value in events:
+            stage = value["stage"][len(PREFIX) :]
+            stamp = float(value["monotonic_ms"])
+            details = value.get("details", {})
+            stages.setdefault(stage, stamp)
+            if stage == "sample_started":
+                category = str(details.get("category", "unknown"))
+            if stage == "frame_presented":
+                frames.append(stamp)
+            if stage in ("gpu_presented", "raster_presented"):
+                if released is not None:
+                    stale_presented += 1
+                is_presented = True
+            if stage == "release":
+                released = stamp
+            if stage == "gui_prepare":
+                values["gui_prepare"].append(float(details["duration_ms"]))
+                for name, count in details.get("io_counts", {}).items():
+                    io[name] += int(count)
+            if stage == "gui_task":
+                values["gui_event_loop_task"].append(float(details["duration_ms"]))
+            if stage == "gui_delay":
+                values["gui_event_loop_delay"].append(float(details["duration_ms"]))
+            if stage == "probe":
+                probe_count += 1
+                gui_probes += int(bool(details.get("gui")))
+            if stage == "resource":
+                for name in ("rss_bytes", "cpu_percent", "threads", "handles"):
+                    if isinstance(details.get(name), (int, float)):
+                        resources[name].append(details[name])
+        for name, start, end in (
+            ("press_to_trigger", "press", "trigger"),
+            ("trigger_to_popup", "trigger", "popup_visible"),
+            ("trigger_to_source", "trigger", "source_set"),
+            ("trigger_to_decoded_frame", "trigger", "decoded_frame"),
+            ("trigger_to_gpu_presented", "trigger", "gpu_presented"),
+            ("trigger_to_raster_presented", "trigger", "raster_presented"),
+            ("release_to_closed", "release", "closed"),
+        ):
+            if start in stages and end in stages:
+                elapsed = stages[end] - stages[start]
+                values[name].append(elapsed)
+                categories[category][name].append(elapsed)
+        if "sample_started" in stages and not is_presented:
+            if "trigger" in stages:
+                failures += 1
+            else:
+                cancelled += 1
+        if len(frames) >= 3 and frames[-1] > frames[0]:
+            fps.append((len(frames) - 1) * 1000 / (frames[-1] - frames[0]))
+    return dict(
+        schema=1,
+        samples=sum(
+            1 for e in samples.values() if any(v["stage"] == PREFIX + "sample_started" for v in e)
+        ),
+        metrics={k: metric(v) for k, v in values.items()},
+        categories={
+            k: {n: metric(v) for n, v in groups.items()} for k, groups in categories.items()
+        },
+        diagnostics=dict(
+            gui_io=dict(io),
+            ffprobe_calls=probe_count,
+            gui_ffprobe_calls=gui_probes,
+            stale_presented=stale_presented,
+            failed=failures,
+            cancelled=cancelled,
+            fps=dict(count=len(fps), p50=_percentile(fps, 0.5), p95=_percentile(fps, 0.95)),
+            resource_peaks={k: max(v) for k, v in resources.items()},
+        ),
+    )
+
+
+def validate(summary, runtime=None, minimum_samples=30):
+    d = summary["diagnostics"]
+    checks = dict(
+        minimum_samples=summary["samples"] >= minimum_samples,
+        gui_ffprobe=d["gui_ffprobe_calls"] == 0,
+        gui_video_read=d["gui_io"].get("read_bytes", 0) == 0,
+        stale_presented=d["stale_presented"] == 0,
+        failed=d["failed"] == 0,
+    )
+    if runtime is not None:
+        checks["native_packaged_evidence"] = bool(runtime.get("performance_evidence"))
+    target = summary["metrics"].get("gui_prepare", {}).get("p95_ms")
+    return dict(
+        passed=all(checks.values()),
+        checks=checks,
+        targets=dict(
+            gui_prepare_p95_ms=target,
+            gui_prepare_target_met=isinstance(target, (int, float)) and target <= 5,
+        ),
+        pending=["hardware decode verification", "GPU utilization", "visual correctness sign-off"],
+    )
+
+
+def compare(baseline, candidate):
+    result = {}
+    for category, metrics in candidate["categories"].items():
+        result[category] = {}
+        for name, current in metrics.items():
+            previous = baseline.get("categories", {}).get(category, {}).get(name, {})
+            result[category][name] = {}
+            for field in ("p50_ms", "p95_ms", "p99_ms"):
+                before, after = previous.get(field), current.get(field)
+                result[category][name][field] = dict(
+                    baseline=before,
+                    candidate=after,
+                    improvement_percent=round((before - after) * 100 / before, 2)
+                    if isinstance(before, (int, float))
+                    and before > 0
+                    and isinstance(after, (int, float))
+                    else None,
+                )
+    return dict(schema=1, categories=result)
+
+
+def _manifest(path):
+    data = json.loads(path.read_text())
+    if not isinstance(data.get("samples"), list) or not data["samples"]:
+        raise ValueError("manifest requires samples")
+    for item in data["samples"]:
+        for value in [item["path"], *item.get("extra_paths", []), *item.get("switch_paths", [])]:
+            relative = Path(str(value))
+            if relative.is_absolute() or ".." in relative.parts:
+                raise ValueError("sample paths must remain inside the corpus")
+    return data
+
+
+def collect(args):
+    manifest = _manifest(args.manifest)
+    output = args.output_dir.absolute()
+    output.mkdir(parents=True, exist_ok=True)
+    events = output / "events.jsonl"
+    if events.exists():
+        raise ValueError("output directory already contains events.jsonl; choose a fresh directory")
+    with tempfile.TemporaryDirectory(prefix="iphoto-preview-benchmark-") as temporary:
+        scratch = Path(temporary)
+        library = (scratch / "library").resolve()
+        copy_items = []
+        for item in manifest["samples"]:
+            copy_items.append(
+                {
+                    "path": item["path"],
+                    "switch_paths": [*item.get("extra_paths", []), *item.get("switch_paths", [])],
+                }
+            )
+        _copy_benchmark_library(args.library.absolute(), library, copy_items)
+        plan_path = scratch / "plan.json"
+        plan_path.write_text(
+            json.dumps(
+                {
+                    **manifest,
+                    "library_root": str(library),
+                    "repetitions": args.repetitions,
+                    "hold_ms": args.hold_ms,
+                    "capture_frames": args.capture_frames,
+                }
+            )
+        )
+        env = os.environ.copy()
+        env.update(
+            IPHOTO_DETAIL_PROFILE="1",
+            IPHOTO_DETAIL_PROFILE_PATH=str(events),
+            IPHOTO_PREVIEW_BENCHMARK_PLAN=str(plan_path),
+            IPHOTO_PREVIEW_BENCHMARK_METADATA=str(output / "runtime.json"),
+            IPHOTO_PREVIEW_BENCHMARK_COMMIT=args.commit,
+            IPHOTO_SETTINGS_PATH=str(scratch / "settings.json"),
+        )
+        if args.source_tree:
+            command = [sys.executable, str(args.source_tree.absolute() / "src/entrypoint.py")]
+        else:
+            command = [str(_resolve_executable(args.app))]
+        with (
+            (output / "stdout.log").open("w") as stdout,
+            (output / "stderr.log").open("w") as stderr,
+        ):
+            completed = subprocess.run(
+                command,
+                env=env,
+                cwd=args.source_tree.absolute() if args.source_tree else None,
+                stdout=stdout,
+                stderr=stderr,
+                timeout=args.timeout_seconds,
+                check=False,
+            )
+    if not events.exists() or not (output / "runtime.json").exists():
+        print(
+            json.dumps(
+                {
+                    "result": "process_exited_before_completion",
+                    "returncode": completed.returncode,
+                    "performance_evidence": False,
+                    "output_dir": str(output),
+                }
+            )
+        )
+        return completed.returncode or 2
+    summary = summarize([events])
+    runtime = json.loads((output / "runtime.json").read_text())
+    validation = validate(summary, runtime, minimum_samples=args.repetitions)
+    _write(output / "summary.json", summary)
+    _write(output / "validation.json", validation)
+    if args.baseline_summary:
+        _write(
+            output / "comparison.json",
+            compare(json.loads(args.baseline_summary.read_text()), summary),
+        )
+    print(
+        json.dumps(
+            {
+                "result": runtime.get("result"),
+                "performance_evidence": runtime.get("performance_evidence"),
+                "samples": summary["samples"],
+                "output_dir": str(output),
+            },
+            ensure_ascii=False,
+        )
+    )
+    return (
+        (0 if runtime.get("result") == "complete" else 2)
+        if args.source_tree
+        else (0 if validation["passed"] and completed.returncode == 0 else 2)
+    )
+
+
+def _write(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("collect")
+    source = run.add_mutually_exclusive_group(required=True)
+    source.add_argument("--app", type=Path)
+    source.add_argument(
+        "--source-tree", type=Path, help="diagnostic source run; never formal packaged evidence"
+    )
+    run.add_argument("--library", type=Path, required=True)
+    run.add_argument("--manifest", type=Path, required=True)
+    run.add_argument("--output-dir", type=Path, required=True)
+    run.add_argument("--repetitions", type=int, default=30)
+    run.add_argument("--hold-ms", type=int, default=2500)
+    run.add_argument("--capture-frames", action="store_true", help="functional visual checks only; invalidates formal performance evidence")
+    run.add_argument("--timeout-seconds", type=int, default=1800)
+    run.add_argument("--commit", default="unknown")
+    run.add_argument("--baseline-summary", type=Path)
+    summary = commands.add_parser("summarize")
+    summary.add_argument("events", nargs="+", type=Path)
+    summary.add_argument("--output", type=Path, required=True)
+    check = commands.add_parser("validate")
+    check.add_argument("summary", type=Path)
+    check.add_argument("--runtime", type=Path)
+    check.add_argument("--minimum-samples", type=int, default=30)
+    check.add_argument("--output", type=Path, required=True)
+    comparison = commands.add_parser("compare")
+    comparison.add_argument("baseline", type=Path)
+    comparison.add_argument("candidate", type=Path)
+    comparison.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args(argv)
+    if args.command == "collect":
+        return collect(args)
+    if args.command == "summarize":
+        value = summarize(args.events)
+    elif args.command == "validate":
+        value = validate(
+            json.loads(args.summary.read_text()),
+            json.loads(args.runtime.read_text()) if args.runtime else None,
+            args.minimum_samples,
+        )
+    else:
+        value = compare(
+            json.loads(args.baseline.read_text()), json.loads(args.candidate.read_text())
+        )
+    _write(args.output, value)
+    return 0 if args.command != "validate" or value["passed"] else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

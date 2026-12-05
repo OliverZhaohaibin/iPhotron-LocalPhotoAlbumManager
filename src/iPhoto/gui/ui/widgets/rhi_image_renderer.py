@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Any, Mapping
 
 import numpy as np
+from iPhoto.gui.shader_data import shader_bytes
+
 from PySide6.QtCore import QPointF, QSize
 from PySide6.QtGui import (
     QColor,
@@ -89,7 +91,7 @@ _RANGE_FULL = 1
 
 
 def _load_shader(path: Path) -> QShader:
-    shader = QShader.fromSerialized(path.read_bytes())
+    shader = QShader.fromSerialized(shader_bytes(path))
     if not shader.isValid():
         raise RuntimeError(f"Failed to load shader: {path}")
     return shader
@@ -550,6 +552,18 @@ class RhiImageRenderer:
         self._video_colorspace = _CS_BT709
         self._video_transfer = _TF_SDR
         self._video_range = _RANGE_LIMITED
+
+    def release_video_textures(self) -> None:
+        """Release a closed preview's media allocations, preserving shaders/LUTs."""
+        self.delete_texture()
+        for name in ("_tex_rgba", "_tex_y", "_tex_uv"):
+            texture = getattr(self, name)
+            if texture is not None:
+                texture.destroy()
+                setattr(self, name, None)
+        self._tex_y_fmt = self._tex_uv_fmt = None
+        if self._rhi is not None:
+            self._rebuild_srb()
 
     def upload_curve_lut(self, lut_data: np.ndarray) -> None:
         if lut_data is None or lut_data.shape != (256, 3):

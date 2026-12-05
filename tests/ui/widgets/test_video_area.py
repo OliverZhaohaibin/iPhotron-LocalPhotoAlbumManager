@@ -3082,3 +3082,21 @@ def test_view_transform_compute_texture_rect_fit_uses_cover_when_fill_enabled(qa
     cover_zoom, cover_scale = controller.compute_texture_rect_fit(crop_rect)
     assert cover_zoom == pytest.approx(expected_cover_scale / base_scale)
     assert cover_scale == pytest.approx(expected_cover_scale)
+
+
+def test_video_sink_frame_and_old_errors_retire_before_next_source(qapp, mocker):
+    mocker.patch.object(video_area_module, "QVideoFrame", QVideoFrame)
+    area = VideoArea()
+    area.present_video(Path('/first.mov'))
+    old_error = area._error_occurred_handler
+    failures = []
+    area.mediaLoadFailed.connect(lambda *args: failures.append(args))
+    clear_sink = mocker.Mock()
+    area._video_sink.setVideoFrame = clear_sink
+    area.stop()
+    assert clear_sink.call_count == 1
+    assert not clear_sink.call_args.args[0].isValid()
+    area.present_video(Path('/second.mov'))
+    old_error(object(), 'retired decoder error')
+    assert not failures
+    area.stop()

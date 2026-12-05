@@ -1,0 +1,394 @@
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from unittest.mock import Mock
+
+import pytest
+
+from iPhoto.application.ports import EditRenderingState
+from iPhoto.application.services.video_preparation_service import (
+    VideoPreparationRequest,
+    VideoPreparationService,
+)
+from iPhoto.application.services.foreground_activity import ForegroundActivity
+from iPhoto.domain.video_metadata import VideoMetadata
+from iPhoto.infrastructure.services.video_metadata_service import FileVideoMetadataService
+from iPhoto.bootstrap.library_edit_service import LibraryEditService
+from iPhoto.utils import ffmpeg
+
+
+def _edit_state(**kwargs):
+    values = dict(
+        sidecar_exists=True,
+        raw_adjustments={"Crop_Rotate90": 1},
+        resolved_adjustments={"Crop_Rotate90": 1},
+        adjusted_preview=False,
+        has_visible_edits=True,
+        trim_range_ms=(100, 800),
+        effective_duration_sec=0.7,
+    )
+    values.update(kwargs)
+    return EditRenderingState(**values)
+
+
+def test_live_uses_motion_facts_still_sidecar_and_motion_duration(tmp_path):
+    still, motion = tmp_path / "still.heic", tmp_path / "motion.mov"
+    metadata = Mock()
+    metadata.prepare.return_value = (motion, 42, 900, VideoMetadata(90, 1920, 1080, False, 2.0))
+    edit = Mock()
+    edit.describe_adjustments.return_value = _edit_state()
+    service = VideoPreparationService(
+        edit=edit,
+        metadata=metadata,
+        live_partner=lambda _: {"rel": "motion.mov"},
+        library_root=tmp_path,
+    )
+    prepared = service.prepare(
+        VideoPreparationRequest("live", still, None, True, {"w": 100, "h": 200, "dur": 99})
+    )
+    assert metadata.prepare.call_args.args == (motion, {})
+    assert metadata.prepare.call_args.kwargs["cancelled"]() is False
+    edit.describe_adjustments.assert_called_once_with(
+        still, duration_hint=2.0, include_source_revision=True
+    )
+    assert prepared.metadata.display_size == (1080, 1920)
+    assert prepared.media_path == motion
+    assert prepared.adjustments["Crop_Rotate90"] == 1
+    assert prepared.trim_range_ms == (100, 800)
+    assert not prepared.raster_safe
+    with pytest.raises(TypeError):
+        prepared.adjustments["Crop_Rotate90"] = 0
+
+
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+def test_preparation_preserves_container_rotation_and_linux_hint(rotation, tmp_path):
+    adapter = Mock()
+    adapter.prepare.return_value = (
+        tmp_path / "v.mov",
+        10,
+        20,
+        VideoMetadata(rotation, 1920, 1080, rotation == 180, 1),
+    )
+    result = VideoPreparationService(edit=None, metadata=adapter).prepare(
+        VideoPreparationRequest("a", tmp_path / "v.mov", tmp_path / "v.mov")
+    )
+    assert result.metadata.rotation_cw == rotation
+    assert result.metadata.linux_180_hint == (rotation == 180)
+
+
+def test_source_replacement_invalidates_rotation_and_failures_are_retryable(tmp_path, monkeypatch):
+    path = tmp_path / "v.mov"
+    path.write_bytes(b"a")
+    calls = []
+
+    def probe(_):
+        calls.append(1)
+        if len(calls) == 1:
+            raise ffmpeg.ExternalToolError("temporary failure")
+        return {
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "width": 1920,
+                    "height": 1080,
+                    "side_data_list": [
+                        {
+                            "side_data_type": "Display Matrix",
+                            "rotation": -90 if len(calls) == 2 else 180,
+                        }
+                    ],
+                }
+            ]
+        }
+
+    ffmpeg._probe_video_rotation_info_cached.cache_clear()
+    monkeypatch.setattr(ffmpeg, "probe_media", probe)
+    adapter = FileVideoMetadataService()
+    with pytest.raises(ffmpeg.ExternalToolError):
+        adapter.prepare(path, {})
+    assert adapter.prepare(path, {})[3].rotation_cw == 90
+    assert adapter.prepare(path, {})[3].rotation_cw == 90
+    path.write_bytes(b"ab")
+    assert adapter.prepare(path, {})[3].rotation_cw == 180
+    assert len(calls) == 3
+
+
+def test_concurrent_same_version_probe_runs_once(tmp_path, monkeypatch):
+    path = tmp_path / "v.mov"
+    path.write_bytes(b"a")
+    entered, finish = Event(), Event()
+    calls = []
+
+    def probe(_):
+        calls.append(1)
+        entered.set()
+        assert finish.wait(3)
+        return {"streams": [{"codec_type": "video", "width": 1920, "height": 1080}]}
+
+    ffmpeg._probe_video_rotation_info_cached.cache_clear()
+    monkeypatch.setattr(ffmpeg, "probe_media", probe)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(ffmpeg.probe_video_metadata, path)
+        assert entered.wait(1)
+        second = pool.submit(ffmpeg.probe_video_metadata, path)
+        finish.set()
+        assert first.result() == second.result()
+    assert len(calls) == 1
+    assert not ffmpeg._PROBE_INFLIGHT
+
+
+def test_unknown_rotation_never_becomes_a_successful_zero(tmp_path, monkeypatch):
+    path = tmp_path / "v.mov"
+    path.write_bytes(b"a")
+    ffmpeg._probe_video_rotation_info_cached.cache_clear()
+    monkeypatch.setattr(ffmpeg, "probe_media", lambda _: {"streams": []})
+    with pytest.raises(ValueError):
+        FileVideoMetadataService().prepare(path, {})
+    assert ffmpeg._probe_video_rotation_info_cached.cache_info().currsize == 0
+
+
+def test_edit_revision_changes_without_reprobing_source(tmp_path, monkeypatch):
+    path = tmp_path / "v.mov"
+    path.write_bytes(b"a")
+    monkeypatch.setattr(
+        ffmpeg,
+        "probe_media",
+        lambda _: {
+            "streams": [{"codec_type": "video", "width": 1920, "height": 1080, "duration": 2}]
+        },
+    )
+    service = VideoPreparationService(
+        edit=LibraryEditService(tmp_path), metadata=FileVideoMetadataService()
+    )
+    request = VideoPreparationRequest("v", path, path)
+    first = service.prepare(request)
+    service._edit.write_adjustments(path, {"Exposure": 0.5})
+    second = service.prepare(request)
+    assert first.sidecar_revision != second.sidecar_revision
+    assert second.adjusted_preview
+    assert second.adjustments["Exposure"] == 0.05
+    assert (first.size_bytes, first.mtime_ns) == (second.size_bytes, second.mtime_ns)
+
+
+def test_cancelled_and_closed_service_never_touches_ports(tmp_path):
+    adapter = Mock()
+    service = VideoPreparationService(edit=None, metadata=adapter)
+    request = VideoPreparationRequest("a", tmp_path / "a.mov", tmp_path / "a.mov")
+    with pytest.raises(InterruptedError):
+        service.prepare(request, cancelled=lambda: True)
+    service.close()
+    with pytest.raises(InterruptedError):
+        service.prepare(request)
+    adapter.prepare.assert_not_called()
+
+
+def test_foreground_nested_release_cancel_and_shutdown():
+    policy = ForegroundActivity()
+    first, second = policy.acquire(), policy.acquire()
+    first.close()
+    first.close()
+    assert policy.active
+    assert not policy.wait_for_background(lambda: True)
+    second.close()
+    assert not policy.active
+    assert policy.wait_for_background(lambda: False)
+    lease = policy.acquire()
+    policy.close()
+    lease.close()
+    assert not policy.wait_for_background(lambda: False)
+
+
+def test_optional_probe_failure_preserves_detail_qt_frame_fallback(tmp_path, monkeypatch):
+    path = tmp_path / "v.mov"
+    path.write_bytes(b"a")
+    ffmpeg._probe_video_rotation_info_cached.cache_clear()
+
+    def fail(_):
+        raise ffmpeg.ExternalToolError("ffprobe unavailable")
+
+    monkeypatch.setattr(ffmpeg, "probe_media", fail)
+    service = VideoPreparationService(edit=None, metadata=FileVideoMetadataService())
+    request = VideoPreparationRequest("v", path, path, allow_qt_metadata_fallback=True)
+    result = service.prepare(request)
+    assert result.metadata.rotation_cw is None
+    assert result.metadata.raw_width == 0
+    assert not result.raster_safe
+    with pytest.raises(ffmpeg.ExternalToolError):
+        service.prepare(VideoPreparationRequest("v", path, path))
+
+
+def test_detail_restore_duration_remains_authoritative_for_trim(tmp_path):
+    metadata = Mock()
+    metadata.prepare.return_value = (
+        tmp_path / "v.mov",
+        10,
+        20,
+        VideoMetadata(0, 1920, 1080, False, 12),
+    )
+    edit = Mock()
+    edit.describe_adjustments.return_value = _edit_state()
+    service = VideoPreparationService(edit=edit, metadata=metadata)
+    service.prepare(
+        VideoPreparationRequest("v", tmp_path / "v.mov", tmp_path / "v.mov", duration_hint=10)
+    )
+    assert edit.describe_adjustments.call_args.kwargs["duration_hint"] == 10
+
+
+def test_nested_edit_values_are_immutable_but_render_copy_retains_curve_shape(tmp_path):
+    from iPhoto.application.services.video_preparation_service import PreparedVideo
+
+    values = {"Curves": {"points": [[0.0, 0.0], [1.0, 1.0]]}}
+    prepared = PreparedVideo(
+        "v",
+        tmp_path / "v.mov",
+        tmp_path / "v.mov",
+        1,
+        2,
+        VideoMetadata(0, 100, 100),
+        values,
+        None,
+        True,
+        True,
+    )
+    values["Curves"]["points"][1][1] = 0.5
+    assert prepared.adjustments["Curves"]["points"][1][1] == 1.0
+    render = prepared.render_adjustments()
+    assert render["Curves"]["points"] == [[0.0, 0.0], [1.0, 1.0]]
+    render["Curves"]["points"][0][0] = 0.2
+    assert prepared.adjustments["Curves"]["points"][0][0] == 0.0
+
+
+def test_cancelled_probe_subscriber_releases_its_worker_without_waiting_for_owner(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "v.mov"
+    path.write_bytes(b"a")
+    entered, release, cancel = Event(), Event(), Event()
+
+    def probe(_):
+        entered.set()
+        assert release.wait(3)
+        return {"streams": [{"codec_type": "video", "width": 10, "height": 10}]}
+
+    ffmpeg._probe_video_rotation_info_cached.cache_clear()
+    monkeypatch.setattr(ffmpeg, "probe_media", probe)
+    with ThreadPoolExecutor(2) as pool:
+        owner = pool.submit(ffmpeg.probe_video_metadata, path)
+        assert entered.wait(1)
+        subscriber = pool.submit(ffmpeg.probe_video_metadata, path, cancelled=cancel.is_set)
+        cancel.set()
+        try:
+            with pytest.raises(InterruptedError):
+                subscriber.result(timeout=1)
+            assert not owner.done()
+        finally:
+            release.set()
+        assert owner.result().raw_width == 10
+    assert not ffmpeg._PROBE_INFLIGHT
+
+
+def test_cancelled_owner_does_not_kill_probe_needed_by_live_subscriber(tmp_path, monkeypatch):
+    import time
+
+    path = tmp_path / "v.mov"
+    path.write_bytes(b"a")
+    entered, check, confirmed, release, cancel = Event(), Event(), Event(), Event(), Event()
+    calls = []
+
+    def probe(_):
+        calls.append(1)
+        entered.set()
+        assert check.wait(3)
+        assert ffmpeg._PROBE_CONTEXT.cancelled() is False
+        confirmed.set()
+        assert release.wait(3)
+        return {"streams": [{"codec_type": "video", "width": 10, "height": 10}]}
+
+    ffmpeg._probe_video_rotation_info_cached.cache_clear()
+    monkeypatch.setattr(ffmpeg, "probe_media", probe)
+    with ThreadPoolExecutor(2) as pool:
+        owner = pool.submit(ffmpeg.probe_video_metadata, path, cancelled=cancel.is_set)
+        assert entered.wait(1)
+        subscriber = pool.submit(ffmpeg.probe_video_metadata, path)
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
+            with ffmpeg._PROBE_LOCK:
+                shared = any(users == 2 for _lock, users in ffmpeg._PROBE_INFLIGHT.values())
+            if shared:
+                break
+            Event().wait(0.005)
+        assert shared
+        cancel.set()
+        check.set()
+        try:
+            assert confirmed.wait(1)
+        finally:
+            release.set()
+        with pytest.raises(InterruptedError):
+            owner.result(timeout=2)
+        assert subscriber.result(timeout=2).raw_width == 10
+    assert len(calls) == 1 and not ffmpeg._PROBE_INFLIGHT
+
+
+def test_same_size_replacement_with_preserved_mtime_invalidates_source_facts(tmp_path, monkeypatch):
+    import os
+
+    path = tmp_path / "v.mov"
+    path.write_bytes(b"a")
+    original = path.stat()
+    calls = []
+
+    def probe(_):
+        calls.append(1)
+        return {
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "width": 10,
+                    "height": 20,
+                    "side_data_list": [
+                        {
+                            "side_data_type": "Display Matrix",
+                            "rotation": -90 if len(calls) == 1 else 180,
+                        }
+                    ],
+                }
+            ]
+        }
+
+    ffmpeg._probe_video_rotation_info_cached.cache_clear()
+    monkeypatch.setattr(ffmpeg, "probe_media", probe)
+    adapter = FileVideoMetadataService()
+    hints = {
+        "bytes": 1,
+        "source_mtime_ns": original.st_mtime_ns,
+        "video_rotation_cw": 0,
+        "video_linux_180_hint": False,
+        "w": 10,
+        "h": 20,
+    }
+    assert adapter.prepare(path, hints)[3].rotation_cw == 90
+    replacement = tmp_path / "replacement.mov"
+    replacement.write_bytes(b"b")
+    os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+    replacement.replace(path)
+    assert (
+        path.stat().st_size == original.st_size and path.stat().st_mtime_ns == original.st_mtime_ns
+    )
+    assert adapter.prepare(path, hints)[3].rotation_cw == 180
+    assert len(calls) == 2
+
+
+def test_live_motion_duration_uses_container_timeline_not_short_video_track():
+    from iPhoto.core.video_metadata import video_metadata_from_probe
+
+    facts = video_metadata_from_probe(
+        {
+            "format": {"duration": "3.0"},
+            "streams": [
+                {"codec_type": "video", "width": 1920, "height": 1440, "duration": "1.166667"}
+            ],
+        }
+    )
+    assert facts.duration_sec == 3.0

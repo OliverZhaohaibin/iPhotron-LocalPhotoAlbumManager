@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 
-pytest.importorskip("PySide6", reason="PySide6 is required for preview window tests", exc_type=ImportError)
+pytest.importorskip(
+    "PySide6", reason="PySide6 is required for preview window tests", exc_type=ImportError
+)
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QSize, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QRect, QSize, Qt
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -29,82 +32,17 @@ def qapp():
     return app
 
 
-def test_do_close_unloads_media_and_hides_window() -> None:
-    window = PreviewWindow.__new__(PreviewWindow)
-    window._close_timer = Mock()
-    window._media = Mock()
-    window._rhi_popup = Mock()
-    window.hide = Mock()
-
-    PreviewWindow._do_close(window)
-
-    window._close_timer.stop.assert_called_once_with()
-    window._media.unload.assert_called_once_with()
-    window._rhi_popup.close_preview.assert_called_once_with()
-    window.hide.assert_called_once_with()
-
-
-def _make_preview_window_for_show() -> PreviewWindow:
-    window = PreviewWindow.__new__(PreviewWindow)
-    window._close_timer = Mock()
-    window._media = Mock()
-    window._rhi_popup = Mock()
-    window._current_native_size = None
-    window._native_size_seeded_from_probe = True
-    window._native_size_seeded = True
-    window._pending_orientation_flip = 90
-    window._aspect_ratio_hint = 16 / 9
-    window._active_probe_request_id = 0
-    window._active_source_key = ""
-    window._anchor_rect = None
-    window._anchor_point = None
-    window._prime_native_size_async = Mock()
-    window._apply_layout_for_anchor = Mock()
-    window.hide = Mock()
-    window.show = Mock()
-    window.raise_ = Mock()
-    return window
-
-
-def test_show_preview_uses_rhi_popup_for_unedited_video_on_macos() -> None:
-    window = _make_preview_window_for_show()
-    source = Path("/fake/video.mov")
-
-    with patch("iPhoto.gui.ui.widgets.preview_window.sys.platform", "darwin"):
-        PreviewWindow.show_preview(window, source, adjusted_preview=False)
-
-    assert window._using_rhi_popup is True
-    window._media.unload.assert_called_once_with()
-    window._media.load.assert_not_called()
-    window._media.play.assert_not_called()
-    window._rhi_popup.close_preview.assert_not_called()
-    window._rhi_popup.show_preview.assert_called_once_with(
-        source,
-        adjustments=None,
-        trim_range_ms=None,
-        adjusted_preview=False,
-    )
-    window.hide.assert_called_once_with()
-    window.show.assert_not_called()
-    window.raise_.assert_not_called()
-
-
-def test_show_preview_keeps_plain_media_path_for_unedited_video_off_macos() -> None:
-    window = _make_preview_window_for_show()
-    source = Path("/fake/video.mp4")
-
-    with patch("iPhoto.gui.ui.widgets.preview_window.sys.platform", "linux"):
-        PreviewWindow.show_preview(window, source, adjusted_preview=False)
-
-    assert window._using_rhi_popup is False
-    window._media.unload.assert_called_once_with()
-    window._media.load.assert_called_once_with(source)
-    window._media.play.assert_called_once_with()
-    window._rhi_popup.close_preview.assert_called_once_with()
-    window._rhi_popup.show_preview.assert_not_called()
-    window.show.assert_called_once_with()
-    window.raise_.assert_called_once_with()
-    window.hide.assert_not_called()
+@pytest.fixture(autouse=True)
+def _dispose_native_popups(qapp):
+    # Production popups are owned by MainWindow. Tests with parentless shells
+    # must retire their native QObject trees before Python cycle collection.
+    before = {id(widget) for widget in qapp.topLevelWidgets()}
+    yield
+    for widget in qapp.topLevelWidgets():
+        if id(widget) not in before:
+            widget.close()
+            widget.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 class _FakePopupVideoArea(QWidget):
@@ -120,6 +58,9 @@ class _FakePopupVideoArea(QWidget):
 
     def stop(self) -> None:
         pass
+
+    def has_video(self) -> bool:
+        return False
 
 
 def test_rhi_popup_resize_preview_includes_shadow_padding(qapp, monkeypatch) -> None:
@@ -151,7 +92,12 @@ def test_rhi_popup_resize_preview_includes_shadow_padding(qapp, monkeypatch) -> 
 
 
 def _make_rhi_popup_for_show() -> _RhiPreviewPopup:
-    popup = _RhiPreviewPopup.__new__(_RhiPreviewPopup)
+    # Exercise pure profile decisions without an uninitialised Shiboken QWidget.
+    popup = SimpleNamespace()
+    popup._render_profile = _RhiPreviewPopup._render_profile
+    popup._prepare_video_area_for_profile = lambda profile: (
+        _RhiPreviewPopup._prepare_video_area_for_profile(popup, profile)
+    )
     popup._video_area = Mock()
     popup._active_render_profile = None
     popup._set_rounding_mode = Mock()
@@ -183,57 +129,20 @@ def test_rhi_popup_forces_single_adjusted_surface_on_macos() -> None:
     popup._video_area.play.assert_called_once_with()
 
 
-def test_rhi_popup_rebuilds_from_edited_to_raw_profile_on_macos() -> None:
+@pytest.mark.parametrize("previous,next_adjusted", [("raw", True), ("edited", False)])
+def test_rhi_popup_profile_transition_requires_new_native_shell(previous, next_adjusted):
     popup = _make_rhi_popup_for_show()
-    source = Path("/fake/raw.mov")
-    popup._active_render_profile = _RhiPreviewPopup._PROFILE_EDITED
-    popup._rebuild_video_area = Mock()
-
+    popup._active_render_profile = previous
     with patch("iPhoto.gui.ui.widgets.preview_window.sys.platform", "darwin"):
-        _RhiPreviewPopup.show_preview(
-            popup,
-            source,
-            adjustments=None,
-            trim_range_ms=None,
-            adjusted_preview=False,
-        )
-
-    popup._rebuild_video_area.assert_called_once_with()
-    assert popup._active_render_profile == _RhiPreviewPopup._PROFILE_RAW
-    popup._video_area.stop.assert_not_called()
-    popup._video_area.present_video.assert_called_once_with(
-        source,
-        adjustments=None,
-        trim_range_ms=None,
-        adjusted_preview=True,
-    )
-
-
-def test_rhi_popup_rebuilds_from_raw_to_edited_profile_on_macos() -> None:
-    popup = _make_rhi_popup_for_show()
-    source = Path("/fake/edited.mov")
-    popup._active_render_profile = _RhiPreviewPopup._PROFILE_RAW
-    popup._rebuild_video_area = Mock()
-    adjustments = {"Exposure": 0.25}
-
-    with patch("iPhoto.gui.ui.widgets.preview_window.sys.platform", "darwin"):
-        _RhiPreviewPopup.show_preview(
-            popup,
-            source,
-            adjustments=adjustments,
-            trim_range_ms=None,
-            adjusted_preview=True,
-        )
-
-    popup._rebuild_video_area.assert_called_once_with()
-    assert popup._active_render_profile == _RhiPreviewPopup._PROFILE_EDITED
-    popup._video_area.stop.assert_not_called()
-    popup._video_area.present_video.assert_called_once_with(
-        source,
-        adjustments=adjustments,
-        trim_range_ms=None,
-        adjusted_preview=True,
-    )
+        with pytest.raises(RuntimeError, match="fresh native popup shell"):
+            _RhiPreviewPopup.show_preview(
+                popup,
+                Path("/fake/v.mov"),
+                adjustments={"Exposure": 0.25} if next_adjusted else None,
+                trim_range_ms=None,
+                adjusted_preview=next_adjusted,
+            )
+    popup._video_area.present_video.assert_not_called()
 
 
 def test_rhi_popup_reuses_same_profile_on_macos() -> None:
@@ -307,3 +216,214 @@ def test_preview_wheel_guard_ignores_non_wheel_events(qapp) -> None:
     event = QEvent(QEvent.Type.MouseMove)
 
     assert guard.eventFilter(Mock(), event) is False
+
+
+def _prepared_video(*, rotation=0, adjustments=None, trim=None, transfer="bt709"):
+    from iPhoto.application.services.video_preparation_service import PreparedVideo
+    from iPhoto.domain.video_metadata import VideoMetadata
+
+    return PreparedVideo(
+        "asset",
+        Path("/fake/v.mov"),
+        Path("/fake/v.mov"),
+        42,
+        99,
+        VideoMetadata(rotation, 1920, 1080, False, 2, transfer),
+        adjustments or {},
+        trim,
+        bool(adjustments),
+        bool(adjustments) or trim is not None,
+    )
+
+
+def _transaction(prepared, generation=1):
+    from iPhoto.gui.detail_pipeline import AssetSourceIdentity, DetailRenderTransaction
+
+    return DetailRenderTransaction(
+        generation,
+        "asset",
+        "video",
+        AssetSourceIdentity.create(prepared.media_path),
+        workflow="long_press_preview",
+    )
+
+
+def test_preview_construction_and_placeholder_never_create_players(qapp, monkeypatch):
+    from iPhoto.gui.ui.widgets import preview_window as module
+
+    monkeypatch.setattr(
+        module, "MediaController", Mock(side_effect=AssertionError("eager raster player"))
+    )
+    monkeypatch.setattr(
+        module, "_RhiPreviewPopup", Mock(side_effect=AssertionError("eager GPU player"))
+    )
+    window = PreviewWindow()
+    try:
+        window.show_placeholder(None, QRect(20, 20, 100, 80), request_generation=1)
+        assert window._media is None and window._rhi_popup is None
+        window.close_preview(False)
+        assert not window.isVisible()
+    finally:
+        window.close()
+
+
+@pytest.mark.parametrize("platform", ["win32", "linux", "darwin"])
+def test_prepared_video_defaults_gpu_with_complete_presentation(qapp, monkeypatch, platform):
+    from iPhoto.gui.ui.widgets import preview_window as module
+
+    monkeypatch.setattr(module.sys, "platform", platform)
+    window = PreviewWindow()
+    popup = QWidget()
+    popup.resize_preview = lambda size: popup.resize(size)
+    popup._shadow_padding = 60
+    popup._video_area = Mock()
+    popup._video_area.geometry.return_value = QRect(0, 0, 320, 180)
+    popup._cover = QWidget(popup)
+    popup.show_preview = Mock()
+    popup.close_preview = Mock()
+    window._ensure_rhi_popup = lambda _: setattr(window, "_rhi_popup", popup)
+    try:
+        prepared = _prepared_video(rotation=180, adjustments={"Exposure": 0.5}, trim=(100, 900))
+        window.show_placeholder(None, QRect(20, 20, 100, 80), request_generation=1)
+        window.show_prepared(prepared, _transaction(prepared))
+        state = popup.show_preview.call_args.kwargs["presentation_state"]
+        assert (state.rotation_cw, state.raw_width, state.raw_height) == (180, 1920, 1080)
+        assert state.trim_range_ms == (100, 900)
+        assert state.adjustments == {"Exposure": 0.5}
+        assert window._using_rhi_popup and window._media is None
+        window._gpu_presented(0)
+        assert not window._presented
+        window._gpu_presented(1)
+        assert window._presented and not window.isVisible()
+    finally:
+        window.close()
+        popup.close()
+
+
+def test_gpu_failure_never_plays_unedited_substitute(qapp):
+    window = PreviewWindow()
+    try:
+        prepared = _prepared_video(adjustments={"Exposure": 0.5})
+        window._ensure_rhi_popup = Mock(side_effect=RuntimeError("GPU unavailable"))
+        window.show_placeholder(None, request_generation=1)
+        window.show_prepared(prepared, _transaction(prepared))
+        assert window._media is None
+        assert window._unavailable_reported and window.isVisible()
+        assert window._placeholder.isVisible()
+        assert window._gpu_failed
+    finally:
+        window.close()
+
+
+def test_safe_raster_fallback_streams_and_closes_without_player_stop(qapp, monkeypatch):
+    monkeypatch.setenv("IPHOTO_PREVIEW_BACKEND", "raster")
+    window = PreviewWindow()
+    window._media = Mock()
+    frame = QWidget(window)
+    frame.video_item = Mock()
+    window._frame = frame
+    try:
+        prepared = _prepared_video()
+        window.show_placeholder(None, request_generation=1)
+        window.show_prepared(prepared, _transaction(prepared))
+        window._media.load.assert_called_once_with(prepared.media_path, allow_memory_cache=False)
+        window.close_preview(False)
+        window._media.unload.assert_called_with(release_video_output=True)
+    finally:
+        window.close()
+
+
+def test_close_timer_and_old_frame_cannot_close_or_present_new_request(qapp):
+    window = PreviewWindow()
+    try:
+        window.show_placeholder(None, request_generation=1)
+        window.close_preview(True)
+        window.show_placeholder(None, request_generation=2)
+        window._close_current_generation()
+        assert window.isVisible()
+        window.close_preview(False)
+        window._gpu_presented(2)
+        assert not window._presented
+    finally:
+        window.close()
+
+
+def test_shadow_is_not_regenerated_by_video_paints_and_dpr_is_versioned(qapp):
+    window = PreviewWindow()
+    try:
+        window._sync_shadow()
+        key = window._shadow_pixmap.cacheKey()
+        for _ in range(100):
+            window._sync_shadow()
+        assert window._shadow_pixmap.cacheKey() == key
+        window._corner_radius += 1
+        window._sync_shadow()
+        assert window._shadow_pixmap.cacheKey() != key
+        assert window._shadow_pixmap.devicePixelRatio() == window.devicePixelRatioF()
+    finally:
+        window.close()
+
+
+def test_macos_profile_switch_replaces_popup_without_reparenting_existing_surface(
+    qapp, monkeypatch
+):
+    from PySide6.QtCore import Signal, QSizeF
+    from iPhoto.gui.ui.widgets import preview_window as module
+
+    class Surface(QWidget):
+        renderFailed = Signal()
+
+    class Area(QWidget):
+        mediaFirstFrameReady = Signal(int)
+        mediaLoadFailed = Signal(Path, str)
+
+        def __init__(self, parent):
+            super().__init__(parent)
+            self.renderer = Surface(self)
+            self.edit_viewer = Surface(self)
+
+    class Popup(QWidget):
+        displaySizeChanged = Signal(QSizeF)
+        _render_profile = _RhiPreviewPopup._render_profile
+
+        def __init__(self, parent):
+            super().__init__(parent)
+            self._content_frame = QWidget(self)
+            self._video_area = Area(self._content_frame)
+            self._active_render_profile = None
+            self.closed = 0
+
+        def close_preview(self):
+            self.closed += 1
+
+    monkeypatch.setattr(module, "_RhiPreviewPopup", Popup)
+    monkeypatch.setattr(module.sys, "platform", "darwin")
+    window = PreviewWindow()
+    raw = _prepared_video()
+    edited = _prepared_video(adjustments={"Exposure": 0.5})
+    window._ensure_rhi_popup(raw)
+    old = window._rhi_popup
+    old_parent = old._video_area.parent()
+    old._active_render_profile = "raw"
+    window._ensure_rhi_popup(edited)
+    assert window._rhi_popup is not old
+    assert old.closed == 1
+    assert old._video_area.parent() is old_parent
+    assert window._rhi_popup._video_area.parent() is window._rhi_popup._content_frame
+    window._rhi_popup._active_render_profile = "edited"
+    window.close()
+
+
+def test_rhi_and_raster_shadow_reuse_the_same_static_blur_contract(qapp):
+    from iPhoto.gui.ui.widgets.preview_window import _StaticPreviewShadow
+
+    owner = QWidget()
+    cache = _StaticPreviewShadow(owner)
+    first = cache.get(QSize(320, 180), 60, 12, 1.0)
+    for _ in range(100):
+        assert cache.get(QSize(320, 180), 60, 12, 1.0).cacheKey() == first.cacheKey()
+    assert cache.generations == 1
+    assert owner.graphicsEffect() is None
+    high_dpi = cache.get(QSize(320, 180), 60, 12, 2.0)
+    assert cache.generations == 2 and high_dpi.devicePixelRatio() == 2.0
+    owner.close()

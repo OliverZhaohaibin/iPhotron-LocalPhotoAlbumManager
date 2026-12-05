@@ -47,9 +47,11 @@ class FaceScanWorker(QThread):
         parent=None,
         *,
         people_service: PeopleService | None = None,
+        foreground_activity=None,
     ) -> None:
         super().__init__(parent)
         self._library_root = Path(library_root)
+        self._foreground_activity = foreground_activity
         if people_service is None:
             from ...bootstrap.library_people_service import create_people_service
 
@@ -94,6 +96,9 @@ class FaceScanWorker(QThread):
         self._input_closed = True
 
     def run(self) -> None:  # type: ignore[override]
+        activity = self._foreground_activity
+        if activity is not None and not activity.wait_for_background(lambda: self._cancelled):
+            return
         self._emit_status(FaceScanStatusCode.PREPARING)
         self._prime_pending_rows()
         if self._cancelled:
@@ -110,6 +115,8 @@ class FaceScanWorker(QThread):
                 return
 
             while not self._cancelled:
+                if activity is not None and not activity.wait_for_background(lambda: self._cancelled):
+                    return
                 self._top_up_pending_rows()
                 batch = self._next_batch()
                 if not batch:

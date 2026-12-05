@@ -59,6 +59,19 @@
   People 或 Info 面板。媒体返回后当前画廊应自动刷新；切库、同路径重开及关窗后不应
   遗留旧会话的可用性监听或应用已排队的刷新。
 
+## Long-press preview lifecycle
+
+- First long press after startup does not construct a second Detail player or
+  reparent any existing QRhi surface. The independent popup owns final native
+  parents before its own show; multimedia completes only for real playback.
+- Alternate raw/edited previews, release then immediately press another asset,
+  double-click into Detail, switch libraries and close during preparation.
+  Reject all old callbacks and release the preview activity lease/source/sink.
+- Verify macOS shows a single popup per gesture; profile changes create a fresh
+  owned popup shell. No old close timer may hide the next request.
+- Use the long-press benchmark runbook for 100-cycle resources and codec/FPS
+  checks. Windows/Linux compositor and packaged checks remain required.
+
 ## macOS Apple Silicon / Intel
 
 Metal 与 OpenGL 分开采集：

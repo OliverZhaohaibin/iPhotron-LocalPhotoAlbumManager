@@ -344,7 +344,13 @@ class Ui_MainWindow(QObject):
         from .widgets.preview_window import PreviewWindow
 
         assert self._main_window is not None
-        self.preview_window = PreviewWindow(self._main_window)
+        self.preview_window = PreviewWindow(
+            self._main_window,
+            preparation_service_getter=lambda: (
+                self._library.library_session.media_preparation
+                if self._library.library_session is not None else None
+            ),
+        )
         return self.preview_window
 
     def _create_map_feature(self) -> object:

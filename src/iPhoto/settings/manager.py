@@ -27,7 +27,8 @@ def default_settings_path() -> Path:
         and os.environ.get("IPHOTO_STARTUP_PROFILE", "").strip().lower()
         in {"1", "true", "yes", "on"}
     )
-    if benchmark_mode and benchmark_override:
+    preview_benchmark = bool(os.environ.get("IPHOTO_PREVIEW_BENCHMARK_PLAN", "").strip())
+    if (benchmark_mode or preview_benchmark) and benchmark_override:
         return Path(benchmark_override).expanduser()
 
     if os.name == "nt":

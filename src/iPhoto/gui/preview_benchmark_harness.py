@@ -147,6 +147,13 @@ class PreviewBenchmarkHarness(QObject):
             window = resolver()
             if window not in self.connected_windows:
                 self.connected_windows.add(window)
+                presented = getattr(window, "mediaPresented", None)
+                if presented is not None:
+                    presented.connect(
+                        lambda generation, bound_window=window: self._window_presented(
+                            bound_window, generation
+                        )
+                    )
                 ensure = getattr(window, "_ensure_rhi_popup", None)
                 if ensure is not None:
 
@@ -208,7 +215,9 @@ class PreviewBenchmarkHarness(QObject):
             return queue(frame, *args, **kwargs)
 
         area._queue_video_frame = queued
-        area.mediaFirstFrameReady.connect(lambda _g: self._first_frame(area))
+        if getattr(window, "mediaPresented", None) is None:
+            # Compatibility for the player used by older benchmark baselines.
+            area.mediaFirstFrameReady.connect(lambda _g: self._first_frame(area))
         area.surfaceFrameSubmitted.connect(lambda _g, serial: self._frame(area, serial))
 
     def _record_decoded(self, frame):
@@ -241,7 +250,11 @@ class PreviewBenchmarkHarness(QObject):
         item.videoSink().videoFrameChanged.connect(self._record_decoded)
         painted = getattr(item, "framePainted", None)
         if painted is not None:
-            painted.connect(lambda: self._raster_painted(item))
+            painted.connect(
+                lambda: self._raster_painted(
+                    item, observe_reveal=getattr(window, "mediaPresented", None) is None
+                )
+            )
         else:
             # The baseline graphics item predates the paint acknowledgement.
             cls = type(item)
@@ -255,7 +268,23 @@ class PreviewBenchmarkHarness(QObject):
             cls.paint = paint
             self.restores.append(lambda: setattr(cls, "paint", original))
 
-    def _raster_painted(self, item):
+    def _window_presented(self, window, generation):
+        if generation != window._request_generation:
+            return
+        if getattr(window, "_using_rhi_popup", False):
+            self._first_frame(window._rhi_popup._video_area)
+        else:
+            self._first_raster_frame()
+
+    def _first_raster_frame(self):
+        if self.active is None or self.presented or self._intermediate or not self._input_started:
+            return
+        self.presented = True
+        self.backend, self.device = "raster_qgraphics", "Qt graphics video item"
+        event("raster_presented", self.generation, backend=self.backend)
+        QTimer.singleShot(self.hold_ms, self._release)
+
+    def _raster_painted(self, item, *, observe_reveal=True):
         if self.active is None or self._intermediate:
             return
         frame = item.videoSink().videoFrame()
@@ -267,11 +296,8 @@ class PreviewBenchmarkHarness(QObject):
         self.last_serial = stamp
         self._presented_frames += 1
         event("frame_presented", self.generation, serial=stamp)
-        if not self.presented:
-            self.presented = True
-            self.backend, self.device = "raster_qgraphics", "Qt graphics video item"
-            event("raster_presented", self.generation, backend=self.backend)
-            QTimer.singleShot(self.hold_ms, self._release)
+        if observe_reveal:
+            self._first_raster_frame()
 
     def _trigger(self):
         if self.active is None:
@@ -295,7 +321,9 @@ class PreviewBenchmarkHarness(QObject):
         window = getattr(self.controller, "_preview_window", None)
         if window is not None:
             popup = getattr(window, "_rhi_popup", None)
-            if window.isVisible() or (popup is not None and popup.isVisible()):
+            if window.isVisible() or (
+                popup is not None and popup.isVisible() and popup.windowOpacity() > 0.0
+            ):
                 event("popup_visible", self.generation)
             self._observe_area(window)
 

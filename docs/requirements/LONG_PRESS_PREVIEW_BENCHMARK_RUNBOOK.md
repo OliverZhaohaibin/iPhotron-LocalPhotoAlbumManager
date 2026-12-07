@@ -89,8 +89,12 @@ the output to packaged evidence. Regenerate summaries and comparisons with:
   includes scheduling jitter; all first-frame metrics start at trigger.
 - `trigger_to_decoded_frame` measures first valid sink arrival, including Qt
   dispatch; it is not an isolated codec execution duration. `gpu_presented` uses
-  identified current-generation content submission, not an opaque-clear signal.
-  Submission is not an OS compositor scanout fence.
+  `PreviewWindow.mediaPresented` after the actual reveal, not the earlier
+  `mediaFirstFrameReady` content submission. The hold interval also starts at
+  reveal. Windows first waits for current content and an additional active-surface
+  composition with its native popup at zero opacity, preserving Gallery and
+  transparent corners. Older baselines without `mediaPresented` retain their
+  first-frame observation. Submission is not an OS compositor scanout fence.
 - Per-sample FPS uses distinct submitted content serials. Paused/retained-frame
   redraws do not count as new frames. Very short clips and VFR require separate
   interpretation; never discard slow samples to improve the percentiles.
@@ -144,3 +148,89 @@ scan and i18n regression groups from `docs/architecture.md`. Changes to demand
 admission additionally require the real Gallery scroll benchmark on Windows and
 Linux before merge. Native/source/offscreen results do not replace packaged
 validation; record every unavailable platform as `pending_manual_validation`.
+
+## Windows handoff and transparent-corner regression
+
+Run the production popup against three synthetic solid-color motion sources on
+light, dark and colored backdrops. This exercises raw, edited and Live Motion
+presentation transactions; use the Gallery manifest for actual Live Photo pairing
+and gestures. The probe samples desktop pixels during the hidden/reveal/playback
+phases, compares all four cutouts against the cached shadow composited over the
+known backdrop, and checks closed source/sink/frame/texture ownership. Fixed 1x1
+placeholder textures are excluded from source-sized texture accounting.
+
+```powershell
+..\.venv\Scripts\python.exe tools/windows_preview_probe.py `
+  --output-dir benchmark-output/preview/windows-corners --repetitions 100
+# Adjust QT_SCALE_FACTOR in fresh processes to obtain dpr=1, 1.25, 1.5, 2.
+$env:IPHOTO_RUN_WINDOWS_COMPOSITOR_TESTS = "1"
+..\.venv\Scripts\python.exe -m pytest -q tests/test_windows_preview_probe.py
+```
+
+Each output directory must be new. Keep the desktop idle and the probe unobscured.
+Qt scale overrides are per-process diagnostics; retain actual `dpr` and separately
+validate OS display-scale and mixed-monitor behavior. Desktop captures affect
+timing, so this probe always reports `performance_evidence=false`. It does not
+replace packaged acceptance or the performance harness above.
+
+### Windows source follow-up, 2026-12-07
+
+Validated against the working-tree fix after `40c21716`, Python 3.12.6 and Qt
+6.10.1, with the production OpenGL backend. These are source diagnostics, not
+packaged performance evidence. Raw artifacts are ignored under
+`benchmark-output/windows-preview-fix/`.
+
+| Check | Observed result |
+| --- | --- |
+| Desktop pixels, DPR 1 / 1.25 / 2 | 9 final-code previews per scale; raw, edited and Live Motion transactions crossed with all three backgrounds and alternating landscape/portrait/wide geometry; zero stale-media or opaque-corner errors |
+| Desktop pixels, DPR 1.5 | 100 continuous final-code previews with the same geometry/background changes; zero errors; first revealed images inspected, including the edited surface's antialiased boundary |
+| Negative corner control | Disabling alpha-rounded clipping at runtime produced 84 `opaque_corner` failures across three samples; the pixel checker rejects opaque corners |
+| Production Gallery gesture harness | 11 scenarios completed: H.264, Main10 SDR, 90/180/270-degree rotation, edits, trim, cancel, rapid A/B/A and raw/edited paired Live Photos; 10 presentations, 1 intentional cancellation, 0 failures and 0 stale presentations |
+| Focused preview/video/init-cover/transaction/startup regressions | 307 passed, 3 visible-compositor cases skipped in the offscreen run; final output in `final-regressions.log` |
+| Opt-in desktop regression | `tests/test_windows_preview_probe.py`: 1 passed in a separate real-Windows child process |
+| Architecture | `tools/check_architecture.py` passed; `tests/architecture`: 24 passed |
+| Syntax and basic lint | Product `src`, both preview tools and Ruff `E9,F` checks passed; `git diff --check` passed |
+
+The 100-preview run kept 20 QWidget objects. Every closed snapshot had no media
+source, retained frame, valid sink frame or source-sized texture allocation.
+Shadow generations advanced once per changed geometry and never during playback.
+Handle counts were 662 / 677 / 674 at samples 1 / 50 / 100, with peak 678. RSS
+started at 252.6 MiB, peaked at 358.9 MiB and ended at 352.1 MiB; the last three
+20-sample windows peaked at 357.3 / 358.9 / 358.3 MiB. This records the
+allocator/driver warm-up high water, not total driver VRAM or proof of arbitrary
+duration leak freedom.
+
+Representative commands actually run (with new output directories):
+
+```powershell
+..\.venv\Scripts\python.exe tools/windows_preview_probe.py `
+  --output-dir benchmark-output/windows-preview-fix/final-stress-100 `
+  --repetitions 100 --hold-ms 150
+..\.venv\Scripts\python.exe tools/long_press_preview_benchmark.py collect `
+  --source-tree . --library benchmark-output/windows-flicker/fixtures `
+  --manifest benchmark-output/windows-preview-fix/gallery-manifest.json `
+  --commit working-tree-after-40c21716 --repetitions 1 --hold-ms 400 `
+  --timeout-seconds 180 --output-dir benchmark-output/windows-preview-fix/gallery-source
+..\.venv\Scripts\python.exe tools/check_architecture.py
+..\.venv\Scripts\python.exe -m pytest -q -p pytest_mock tests/architecture
+..\.venv\Scripts\python.exe -m compileall -q src `
+  tools/windows_preview_probe.py tools/long_press_preview_benchmark.py
+```
+
+Broader checks were not all green on this runner. PlaybackCoordinator had 10
+Windows root-relative fake-path failures; loading the unmodified HEAD preview
+modules in memory reproduced the same 10 failures. Offscreen Edit geometry tests
+had 8 failures; the two German-width cases also reproduced with HEAD modules.
+The separate Edit Done integration group aborted in Qt during transition event
+processing, so it has no successful result. Three cache checks failed with a
+long benchmark temporary path and passed when rerun with `--basetemp=tmp/pv-cache`.
+Recursive compilation of all `tools` also encounters vendored Python 2 scripts;
+the scoped product/preview compilation above passed. None of these broader
+failures is counted as a passing check.
+
+The Gallery source run recorded `trigger_to_gpu_presented` P50 263.5 ms / P95
+1328.5 ms across its 10 mixed-media presentations, zero GUI ffprobe calls and no
+full-media byte reads. It is not a controlled cold/hot or packaged performance
+comparison and does not establish the timing targets above. Packaged Windows,
+macOS/Linux native rendering, real HDR/Dolby Vision, OS display-scale changes and
+mixed-monitor acceptance remain `pending_manual_validation`.

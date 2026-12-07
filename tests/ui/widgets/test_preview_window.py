@@ -11,7 +11,7 @@ pytest.importorskip(
     "PySide6", reason="PySide6 is required for preview window tests", exc_type=ImportError
 )
 
-from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QRect, QSize, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QRect, QSize, Qt, Signal
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -281,7 +281,12 @@ def test_prepared_video_defaults_gpu_with_complete_presentation(qapp, monkeypatc
     popup._cover = QWidget(popup)
     popup.show_preview = Mock()
     popup.close_preview = Mock()
-    window._ensure_rhi_popup = lambda _: setattr(window, "_rhi_popup", popup)
+    def ensure(_prepared):
+        window._rhi_popup = popup
+        if window._requires_gpu_reveal_barrier:
+            window._begin_gpu_reveal(popup)
+
+    window._ensure_rhi_popup = ensure
     try:
         prepared = _prepared_video(rotation=180, adjustments={"Exposure": 0.5}, trim=(100, 900))
         window.show_placeholder(None, QRect(20, 20, 100, 80), request_generation=1)
@@ -294,6 +299,11 @@ def test_prepared_video_defaults_gpu_with_complete_presentation(qapp, monkeypatc
         window._gpu_presented(0)
         assert not window._presented
         window._gpu_presented(1)
+        if platform == "win32":
+            assert not window._presented
+            window._on_gpu_content_submitted(popup, 1, 1)
+            qapp.processEvents()
+            window._on_gpu_composition_submitted(popup)
         assert window._presented and not window.isVisible()
     finally:
         window.close()
@@ -427,3 +437,212 @@ def test_rhi_and_raster_shadow_reuse_the_same_static_blur_contract(qapp):
     high_dpi = cache.get(QSize(320, 180), 60, 12, 2.0)
     assert cache.generations == 2 and high_dpi.devicePixelRatio() == 2.0
     owner.close()
+
+
+@pytest.fixture
+def windows_preview(qapp, monkeypatch):
+    from iPhoto.gui.ui.widgets import preview_window as module
+
+    class Surface(QWidget):
+        renderFailed = Signal()
+
+    class Area(QWidget):
+        mediaFirstFrameReady = Signal(int)
+        mediaLoadFailed = Signal(Path, str)
+        surfaceFrameSubmitted = Signal(int, int)
+        surfaceCompositionSubmitted = Signal()
+        surfaceInvalidated = Signal(int, int)
+
+        def __init__(self, parent):
+            super().__init__(parent)
+            self.renderer = Surface(self)
+            self.edit_viewer = Surface(self)
+            self.active_surface = self.renderer
+            self.request_active_surface_update = Mock()
+
+        def video_view(self):
+            return self.active_surface
+
+    class Popup(QWidget):
+        displaySizeChanged = Signal(object)
+        _render_profile = _RhiPreviewPopup._render_profile
+        _shadow_padding = 60
+
+        def __init__(self, parent):
+            super().__init__(parent)
+            self._content_frame = QWidget(self)
+            self._video_area = Area(self._content_frame)
+            self._active_render_profile = None
+            self.opacity_at_load = None
+
+        def resize_preview(self, size):
+            self.resize(size)
+
+        def show_preview(self, *args, **kwargs):
+            self.opacity_at_load = self.windowOpacity()
+            self.show()
+
+        def close_preview(self):
+            self.hide()
+
+    monkeypatch.setattr(module, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(module, "_RhiPreviewPopup", Popup)
+    window = PreviewWindow()
+    prepared = _prepared_video()
+    window.show_placeholder(None, request_generation=1, defer_show=True)
+    window.show_prepared(prepared, _transaction(prepared))
+    yield window, window._rhi_popup, prepared
+    window.close()
+
+
+def _submit_and_compose(qapp, area, generation, serial):
+    area.surfaceFrameSubmitted.emit(generation, serial)
+    area.surfaceCompositionSubmitted.emit()
+    qapp.processEvents()
+    area.surfaceCompositionSubmitted.emit()
+
+
+def test_windows_reveal_waits_for_current_content_and_later_composition(qapp, windows_preview):
+    window, popup, _prepared = windows_preview
+    area = popup._video_area
+    presented = Mock()
+    window.mediaPresented.connect(presented)
+    assert popup.opacity_at_load == 0.0
+    assert popup._cover.isHidden()
+    area.mediaFirstFrameReady.emit(1)
+    area.surfaceFrameSubmitted.emit(0, 7)
+    area.surfaceFrameSubmitted.emit(1, 0)
+    area.surfaceCompositionSubmitted.emit()
+    qapp.processEvents()
+    assert popup.windowOpacity() == 0.0
+    area.request_active_surface_update.assert_not_called()
+
+    area.surfaceFrameSubmitted.emit(1, 7)
+    area.surfaceCompositionSubmitted.emit()
+    assert popup.windowOpacity() == 0.0
+    qapp.processEvents()
+    area.request_active_surface_update.assert_called_once_with()
+    # More decoded frames cannot continually re-arm and starve the reveal.
+    area.surfaceFrameSubmitted.emit(1, 8)
+    assert window._gpu_reveal_submission[2] == 7
+    assert popup.windowOpacity() == 0.0
+    area.surfaceCompositionSubmitted.emit()
+    assert popup.windowOpacity() == 1.0
+    assert popup._cover.isHidden() and not window._first_frame_timer.isActive()
+    presented.assert_called_once_with(1)
+    _submit_and_compose(qapp, area, 1, 9)
+    presented.assert_called_once_with(1)
+
+
+def test_windows_new_request_expires_queued_old_reveal(qapp, windows_preview):
+    window, popup, prepared = windows_preview
+    area = popup._video_area
+    area.surfaceFrameSubmitted.emit(1, 1)
+    window.close_preview(True)
+    window.show_placeholder(None, request_generation=2, defer_show=True)
+    window.show_prepared(prepared, _transaction(prepared, generation=2))
+    area.surfaceFrameSubmitted.emit(1, 2)
+    area.surfaceCompositionSubmitted.emit()
+    qapp.processEvents()
+    assert popup.windowOpacity() == 0.0
+    assert not window._presented
+    area.request_active_surface_update.assert_not_called()
+    _submit_and_compose(qapp, area, 2, 1)
+    assert popup.windowOpacity() == 1.0
+
+
+@pytest.mark.parametrize("delayed", [True, False])
+def test_windows_close_cannot_be_undone_by_submissions(qapp, windows_preview, delayed):
+    window, popup, _prepared = windows_preview
+    area = popup._video_area
+    area.surfaceFrameSubmitted.emit(1, 1)
+    qapp.processEvents()
+    window.close_preview(delayed)
+    _submit_and_compose(qapp, area, 1, 2)
+    assert not window._presented
+    assert popup.windowOpacity() == 0.0
+
+
+def test_windows_surface_change_restarts_reveal(qapp, windows_preview):
+    window, popup, _prepared = windows_preview
+    area = popup._video_area
+    area.surfaceFrameSubmitted.emit(1, 1)
+    qapp.processEvents()
+    area.active_surface = area.edit_viewer
+    area.surfaceCompositionSubmitted.emit()
+    assert popup.windowOpacity() == 0.0
+    _submit_and_compose(qapp, area, 1, 2)
+    assert popup.windowOpacity() == 1.0
+
+
+def test_windows_resource_recovery_conceals_then_resubmits_without_second_presentation(
+    qapp, windows_preview
+):
+    window, popup, _prepared = windows_preview
+    area = popup._video_area
+    presented = Mock()
+    window.mediaPresented.connect(presented)
+    _submit_and_compose(qapp, area, 1, 7)
+    area.surfaceInvalidated.emit(1, 7)
+    assert popup.windowOpacity() == 0.0
+    assert window._first_frame_timer.isActive()
+    _submit_and_compose(qapp, area, 1, 6)
+    assert popup.windowOpacity() == 0.0
+    _submit_and_compose(qapp, area, 1, 7)
+    assert popup.windowOpacity() == 1.0
+    presented.assert_called_once_with(1)
+
+
+def test_windows_resource_invalidation_expires_pending_arm(qapp, windows_preview):
+    window, popup, _prepared = windows_preview
+    area = popup._video_area
+    area.surfaceFrameSubmitted.emit(1, 7)
+    area.surfaceInvalidated.emit(1, 7)
+    qapp.processEvents()
+    area.surfaceCompositionSubmitted.emit()
+    assert popup.windowOpacity() == 0.0
+    area.request_active_surface_update.assert_not_called()
+    _submit_and_compose(qapp, area, 1, 7)
+    assert popup.windowOpacity() == 1.0
+
+
+def test_windows_resource_recovery_timeout_keeps_current_thumbnail(qapp, windows_preview):
+    window, popup, _prepared = windows_preview
+    area = popup._video_area
+    _submit_and_compose(qapp, area, 1, 7)
+    area.surfaceInvalidated.emit(1, 7)
+    window._first_frame_timeout()
+    area.surfaceFrameSubmitted.emit(1, 7)
+    area.surfaceCompositionSubmitted.emit()
+    qapp.processEvents()
+    assert popup.windowOpacity() == 0.0 and not popup.isVisible()
+    assert window._placeholder.isVisible() and window._unavailable_reported
+
+
+def test_windows_old_popup_callbacks_cannot_touch_active_preview(qapp, windows_preview):
+    window, popup, _prepared = windows_preview
+    old = QWidget()
+    window._on_gpu_content_submitted(old, 1, 1)
+    window._on_gpu_surface_invalidated(old, 1, 1)
+    window._on_gpu_composition_submitted(old)
+    qapp.processEvents()
+    assert popup.windowOpacity() == 0.0
+    assert window._gpu_reveal_submission is None
+    _submit_and_compose(qapp, popup._video_area, 1, 1)
+    window._on_gpu_surface_invalidated(old, 1, 1)
+    assert popup.windowOpacity() == 1.0
+
+
+def test_windows_queued_render_failure_cannot_fail_next_request(qapp, windows_preview):
+    window, popup, prepared = windows_preview
+    failure = Mock()
+    window._gpu_failure = failure
+    popup._video_area.renderer.renderFailed.emit()
+    window.close_preview(False)
+    window.show_placeholder(None, request_generation=2, defer_show=True)
+    window.show_prepared(prepared, _transaction(prepared, generation=2))
+    qapp.processEvents()
+    failure.assert_not_called()
+    popup._video_area.renderer.renderFailed.emit()
+    qapp.processEvents()
+    failure.assert_called_once_with()

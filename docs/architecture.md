@@ -950,6 +950,14 @@ surface and rebuilds an independent popup shell for profile transitions. Each
 popup prepares final QRhi parents before its own native show; MainWindow's
 pre-show contract is unchanged. Gallery remains the stable placeholder while
 preparation is pending so macOS does not see two competing tool windows.
+Windows also retains the Gallery thumbnail while the native preview popup renders
+at zero window opacity. Current-generation content submission arms a reveal only
+in the next event-loop turn; a further active-surface composition must complete
+before window opacity becomes one. Request/popup/surface identities and transition
+epochs retire stale callbacks, including resource-loss recovery. Transparent
+rounded surfaces keep `WA_AlwaysStackOnTop`: removing it allows QWidget covers
+but regresses transparent corners. The window-level reveal gate preserves that
+alpha contract without another decoder, framebuffer readback, or native reparent.
 Raster compatibility is lazy, file-URL-only and restricted to presentations it
 can preserve. GPU failure never silently drops edits or changes the global QRhi
 API. Close invalidates delivery, drops frame/sink references, clears the source,

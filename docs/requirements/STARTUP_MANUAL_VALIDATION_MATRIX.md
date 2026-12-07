@@ -69,6 +69,15 @@
   Reject all old callbacks and release the preview activity lease/source/sink.
 - Verify macOS shows a single popup per gesture; profile changes create a fresh
   owned popup shell. No old close timer may hide the next request.
+- On Windows, the popup must remain fully transparent until current content and
+  an additional active-surface composition have been submitted. Rapid A/B/A,
+  close during the pending reveal, and resource recovery must not expose old
+  content. The existing alpha/rounded clipping and GPU stacking flags remain.
+- Check all four corners on light, dark and colored backgrounds at 100%, 125%,
+  150% and 200% scale, for raw/edited video and Live Photo. Include pending,
+  first reveal, playback, resize and raster fallback. Reject opaque corner
+  blocks, square borders and per-frame shadow generation. Desktop capture must
+  show the background through the rounded cutouts, with only the expected shadow.
 - Use the long-press benchmark runbook for 100-cycle resources and codec/FPS
   checks. Windows/Linux compositor and packaged checks remain required.
 

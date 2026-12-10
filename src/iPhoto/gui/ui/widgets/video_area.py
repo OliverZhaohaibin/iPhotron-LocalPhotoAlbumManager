@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from iPhoto.gui.detail_profile import profiled_render_stage, render_stage
+
 import logging
 import os
 import sys
@@ -313,6 +315,7 @@ class VideoArea(QWidget):
         if not staged:
             self.complete_runtime()
 
+    @profiled_render_stage("runtime_completion")
     def complete_runtime(self) -> None:
         """Create playback services while preserving the prepared surfaces."""
 
@@ -324,7 +327,8 @@ class VideoArea(QWidget):
             complete_edit_viewer()
 
         _load_video_adjustment_helpers()
-        _load_qt_multimedia_runtime()
+        with render_stage(self, "multimedia_imports"):
+            _load_qt_multimedia_runtime()
         player_bar_class = _load_player_bar_class()
         if QMediaPlayer is None or QAudioOutput is None or QVideoSink is None:
             raise RuntimeError(
@@ -332,7 +336,8 @@ class VideoArea(QWidget):
             )
 
         # --- Media Player Setup ---
-        self._player = QMediaPlayer(self)
+        with render_stage(self, "multimedia_player_create"):
+            self._player = QMediaPlayer(self)
         self._audio_output = QAudioOutput(self)
         self._player.setAudioOutput(self._audio_output)
 
@@ -890,6 +895,9 @@ class VideoArea(QWidget):
     ) -> int:
         """Set the source on the GUI thread and return its media generation."""
 
+        self._profile_request_generation = int(request_generation)
+        for surface in (self._renderer, self._edit_viewer):
+            surface._profile_request_generation = int(request_generation)
         load_started = time.perf_counter()
         prev_source = self._current_source
         previous_duration_ms = self._current_duration_ms
@@ -1586,6 +1594,8 @@ class VideoArea(QWidget):
         )
         if event_generation != self._media_generation:
             return
+        if status == QMediaPlayer.MediaStatus.LoadedMedia:
+            self._emit_profile_event("media_loaded", generation=self._detail_request_generation)
         if status == QMediaPlayer.MediaStatus.EndOfMedia:
             if not self._end_detection_is_armed(event_generation):
                 return

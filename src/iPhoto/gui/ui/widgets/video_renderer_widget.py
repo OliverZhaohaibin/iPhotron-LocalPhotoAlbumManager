@@ -17,6 +17,8 @@ parent-widget background colour.
 
 from __future__ import annotations
 
+from iPhoto.gui.detail_profile import profiled_render_stage, render_stage
+
 import logging
 import os
 import struct
@@ -699,6 +701,7 @@ class VideoRendererWidget(QRhiWidget):
     # ------------------------------------------------------------------
     # QRhiWidget overrides
     # ------------------------------------------------------------------
+    @profiled_render_stage("gpu_initialize")
     def initialize(self, cb) -> None:  # type: ignore[override]
         """Create GPU resources the first time the widget is rendered."""
         if self._initialized:
@@ -821,7 +824,8 @@ class VideoRendererWidget(QRhiWidget):
         input_layout_desc.setAttributes([attr_pos, attr_uv])
         self._pipeline.setVertexInputLayout(input_layout_desc)
 
-        self._pipeline.create()
+        with render_stage(self, "qrhi_pipeline_create"):
+            self._pipeline.create()
 
         # Upload vertex data
         ru = rhi.nextResourceUpdateBatch()
@@ -1034,6 +1038,7 @@ class VideoRendererWidget(QRhiWidget):
     # ------------------------------------------------------------------
     # Frame upload helpers
     # ------------------------------------------------------------------
+    @profiled_render_stage("video_gpu_upload")
     def _upload_frame(self, rhi: QRhi, ru) -> bool:
         """Upload the current video frame data to GPU textures.
 

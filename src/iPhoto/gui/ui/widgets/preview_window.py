@@ -586,6 +586,7 @@ class PreviewWindow(QWidget):
             | Qt.WindowType.NoDropShadowWindowHint
         )
         super().__init__(parent, flags)
+        self._profile_scope = "long_press_preview"
         self._preparation_service_getter = preparation_service_getter
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
@@ -703,6 +704,9 @@ class PreviewWindow(QWidget):
                 metadata.linux_180_hint,
                 transaction,
             )
+            self._rhi_popup._video_area._profile_request_generation = transaction.generation
+            for surface in (self._rhi_popup._video_area.renderer, self._rhi_popup._video_area.edit_viewer):
+                surface._profile_request_generation = transaction.generation
             self._rhi_popup.show_preview(
                 prepared.media_path,
                 adjustments=prepared.adjustments,

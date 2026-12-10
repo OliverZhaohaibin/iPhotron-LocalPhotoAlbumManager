@@ -16,6 +16,8 @@ Implementation is split across helper modules:
 
 from __future__ import annotations
 
+from iPhoto.gui.detail_profile import profiled_render_stage
+
 import logging
 import math
 import sys
@@ -125,6 +127,7 @@ class GLRenderer:
     # ------------------------------------------------------------------
     # Resource management
     # ------------------------------------------------------------------
+    @profiled_render_stage("gl_resources")
     def initialize_resources(self) -> None:
         """Compile the shader program and set up immutable GL state."""
 

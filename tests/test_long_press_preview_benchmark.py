@@ -69,3 +69,23 @@ def test_manifest_rejects_source_escape(tmp_path):
 
     with pytest.raises(ValueError):
         _manifest(path)
+
+
+def test_pretrigger_production_events_are_bound_without_changing_visible_endpoint(tmp_path):
+    path = tmp_path / "events.jsonl"
+    _events(path)
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    records += [
+        dict(stage="preview_benchmark_request_bound", generation=1, monotonic_ms=1,
+             details={"request_generation": 7}),
+        dict(stage="preview_video_source_set", generation=7, monotonic_ms=20, details={}),
+        dict(stage="preview_gpu_initialize_end", generation=7, monotonic_ms=155,
+             details={"duration_ms": 12}),
+        dict(stage="preview_placeholder_visible", generation=7, monotonic_ms=131, details={}),
+    ]
+    path.write_text("\n".join(json.dumps(value) for value in records))
+    result = summarize([path])
+    assert result["metrics"]["trigger_to_source"]["p50_ms"] == -110
+    assert result["metrics"]["trigger_to_gpu_presented"]["p50_ms"] == 30
+    assert result["metrics"]["trigger_to_placeholder"]["p50_ms"] == 1
+    assert result["metrics"]["gpu_initialize"]["p50_ms"] == 12

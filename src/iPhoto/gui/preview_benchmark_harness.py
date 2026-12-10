@@ -410,6 +410,8 @@ class PreviewBenchmarkHarness(QObject):
             event("rapid_press", self.generation)
         self._input_started = True
         self._mouse(QEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton)
+        if not self._intermediate:
+            event("request_bound", self.generation, request_generation=self.controller._generation)
         if self._intermediate:
             QTimer.singleShot(int(self.active.get("switch_ms", 70)), self._switch)
         elif self.active.get("scenario") == "cancel":

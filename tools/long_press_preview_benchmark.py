@@ -32,27 +32,43 @@ def metric(values):
 def summarize(paths):
     samples = defaultdict(list)
     for path in paths:
+        records = []
         for line in Path(path).read_text().splitlines():
             try:
                 value = json.loads(line)
+                records.append(value)
                 if str(value.get("stage", "")).startswith(PREFIX):
                     samples[(str(path), int(value["generation"]))].append(value)
             except (ValueError, TypeError, KeyError):
                 continue
+        bindings = {
+            int(v["details"]["request_generation"]): int(v["generation"])
+            for v in records if v.get("stage") == PREFIX + "request_bound"
+        }
+        aliases = {"preparation_started": "metadata_prepare_start",
+                   "preparation_ready": "metadata_ready", "video_source_set": "source_set"}
+        for value in records:
+            stage = str(value.get("stage", ""))
+            request = value.get("generation")
+            if stage.startswith("preview_") and not stage.startswith(PREFIX) and request in bindings:
+                stage = stage[len("preview_"):]
+                samples[(str(path), bindings[request])].append({
+                    **value, "stage": PREFIX + aliases.get(stage, stage),
+                })
     values = defaultdict(list)
     categories = defaultdict(lambda: defaultdict(list))
     io = defaultdict(int)
     resources = defaultdict(list)
     probe_count = gui_probes = stale_presented = 0
     fps = []
-    failures = cancelled = 0
+    failures = cancelled = decoded_before_trigger = 0
     for events in samples.values():
         stages = {}
         frames = []
         category = "unknown"
         released = None
         is_presented = False
-        for value in events:
+        for value in sorted(events, key=lambda v: float(v["monotonic_ms"])):
             stage = value["stage"][len(PREFIX) :]
             stamp = float(value["monotonic_ms"])
             details = value.get("details", {})
@@ -75,6 +91,8 @@ def summarize(paths):
                 values["gui_event_loop_task"].append(float(details["duration_ms"]))
             if stage == "gui_delay":
                 values["gui_event_loop_delay"].append(float(details["duration_ms"]))
+            if stage.endswith("_end") and isinstance(details.get("duration_ms"), (int, float)):
+                values[stage[:-4]].append(float(details["duration_ms"]))
             if stage == "probe":
                 probe_count += 1
                 gui_probes += int(bool(details.get("gui")))
@@ -90,11 +108,23 @@ def summarize(paths):
             ("trigger_to_gpu_presented", "trigger", "gpu_presented"),
             ("trigger_to_raster_presented", "trigger", "raster_presented"),
             ("release_to_closed", "release", "closed"),
+            ("press_to_decoded_frame", "press", "decoded_frame"),
+            ("trigger_to_placeholder", "trigger", "placeholder_visible"),
+            ("trigger_to_animation", "trigger", "animation_start"),
+            ("animation_duration", "animation_start", "animation_end"),
+            ("media_load", "source_set", "media_loaded"),
+            ("metadata_prepare", "metadata_prepare_start", "metadata_ready"),
+            ("trigger_to_video_visible", "trigger", "video_visible"),
+            ("release_to_resources_released", "release", "resources_released"),
         ):
             if start in stages and end in stages:
                 elapsed = stages[end] - stages[start]
                 values[name].append(elapsed)
                 categories[category][name].append(elapsed)
+        if "source_set" in stages and "trigger" in stages and "decoded_frame" in stages:
+            overlap = max(0, min(stages["trigger"], stages["decoded_frame"]) - stages["source_set"])
+            values["pretrigger_media_preparation"].append(overlap)
+            decoded_before_trigger += int(stages["decoded_frame"] < stages["trigger"])
         if "sample_started" in stages and not is_presented:
             if "trigger" in stages:
                 failures += 1
@@ -103,7 +133,7 @@ def summarize(paths):
         if len(frames) >= 3 and frames[-1] > frames[0]:
             fps.append((len(frames) - 1) * 1000 / (frames[-1] - frames[0]))
     return dict(
-        schema=1,
+        schema=2,
         samples=sum(
             1 for e in samples.values() if any(v["stage"] == PREFIX + "sample_started" for v in e)
         ),
@@ -118,6 +148,7 @@ def summarize(paths):
             stale_presented=stale_presented,
             failed=failures,
             cancelled=cancelled,
+            decoded_before_trigger=decoded_before_trigger,
             fps=dict(count=len(fps), p50=_percentile(fps, 0.5), p95=_percentile(fps, 0.95)),
             resource_peaks={k: max(v) for k, v in resources.items()},
         ),

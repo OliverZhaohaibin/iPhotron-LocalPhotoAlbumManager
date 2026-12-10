@@ -8,6 +8,8 @@ Metal without ``beginExternal()`` raw GL interop.
 
 from __future__ import annotations
 
+from iPhoto.gui.detail_profile import profiled_render_stage, render_stage
+
 import logging
 import sys
 import time
@@ -366,7 +368,8 @@ class GLImageViewer(QRhiWidget):
 
         if self._runtime_ready:
             return
-        _load_viewer_runtime_dependencies()
+        with render_stage(self, "python_viewer_imports"):
+            _load_viewer_runtime_dependencies()
 
         # Texture resource manager
         self._texture_manager = TextureResourceManager(
@@ -1059,6 +1062,7 @@ class GLImageViewer(QRhiWidget):
         height = int(fmt.frameHeight())
         return width > 0 and height > 0 and image.width() == height and image.height() == width
 
+    @profiled_render_stage("video_gpu_upload")
     def _stage_pending_video_source(self) -> _PendingVideoUploadState | None:
         """Upload/stage a video source while retaining retryable input state."""
 
@@ -1108,6 +1112,7 @@ class GLImageViewer(QRhiWidget):
         self._video_frame_presentation_pending = True
         self._pending_video_reset_view = False
 
+    @profiled_render_stage("video_gpu_upload")
     def _upload_pending_video_source(self) -> bool:
         """Upload and consume a video source outside a suppressed transition."""
 
@@ -1683,6 +1688,7 @@ class GLImageViewer(QRhiWidget):
 
     # --------------------------- GL lifecycle ---------------------------
 
+    @profiled_render_stage("gpu_initialize")
     def initialize(self, cb) -> None:  # type: ignore[override]
         """QRhiWidget override: initialise renderer resources once."""
         self.complete_runtime()
@@ -1748,13 +1754,15 @@ class GLImageViewer(QRhiWidget):
                 duration_ms=(time.perf_counter() - initialize_started) * 1000.0,
             )
             return
-        gf = current_context.extraFunctions()
+        with render_stage(self, "opengl_functions"):
+            gf = current_context.extraFunctions()
         self._gl_funcs = gf
 
         if self._renderer is not None:
             self._renderer.destroy_resources()
 
-        renderer_cls = _load_gl_renderer_class()
+        with render_stage(self, "python_opengl_imports"):
+            renderer_cls = _load_gl_renderer_class()
         self._renderer = renderer_cls(gf, parent=self)
         self._renderer.initialize_resources()
         self._adjustment_applicator.invalidate_cache()

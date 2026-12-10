@@ -7,6 +7,8 @@ import logging
 import os
 import time
 from pathlib import Path
+from contextlib import contextmanager
+from functools import wraps
 from queue import Empty, Full, Queue
 from threading import Lock, Thread
 from typing import Final
@@ -17,6 +19,39 @@ _TRUTHY: Final = {"1", "true", "yes", "on"}
 _PROFILE_LOCK = Lock()
 _STOP: Final = object()
 _WRITER: _AsyncDetailEventWriter | None = None
+
+
+@contextmanager
+def render_stage(owner, stage: str):
+    """Measure CPU work without synchronizing the driver or creating a context."""
+    if not detail_profile_enabled():
+        yield
+        return
+    workflow = getattr(owner, "_profile_scope", "detail")
+    generation = getattr(owner, "_profile_request_generation", getattr(owner, "_request_generation", 0))
+    prefix = "preview_" if workflow == "long_press_preview" else ""
+    started = time.perf_counter()
+    emit_detail_event(prefix + stage + "_start", generation=generation, workflow=workflow)
+    success = False
+    try:
+        yield
+        success = True
+    finally:
+        emit_detail_event(
+            prefix + stage + "_end", generation=generation, workflow=workflow,
+            success=success, duration_ms=(time.perf_counter() - started) * 1000,
+        )
+
+
+def profiled_render_stage(stage: str):
+    def decorate(method):
+        @wraps(method)
+        def measured(self, *args, **kwargs):
+            owner = getattr(self, "_parent", None) or self
+            with render_stage(owner, stage):
+                return method(self, *args, **kwargs)
+        return measured
+    return decorate
 
 
 def detail_profile_enabled() -> bool:

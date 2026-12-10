@@ -954,7 +954,10 @@ muted Qt Multimedia session without waiting for the 130 ms threshold. LoadedMedi
 is only a load milestone: trim positioning is applied after loading, pre-trim
 frames are rejected by PTS, and the first eligible frame pauses speculative
 playback. Confirmation promotes that same source/sink generation rather than
-loading it again. Speculative cancellation releases it immediately; confirmed
+loading it again. The retained frame stays paused through the thumbnail animation
+and resumes when the GPU handoff reveals it. Raster compatibility waits until
+the animation ends to start its playback. Speculative cancellation releases
+the session immediately. Confirmed
 release retains the existing 150 ms close delay. Cached source-revision changes,
 model resets, library epochs and session replacement retire the request.
 While the left button is held, Windows hover changes from the preview tools

@@ -346,6 +346,29 @@ def test_safe_raster_fallback_streams_and_closes_without_player_stop(qapp, monke
         window.close()
 
 
+def test_raster_loads_without_playing_during_thumbnail_animation(qapp, monkeypatch):
+    monkeypatch.setenv("IPHOTO_PREVIEW_BACKEND", "raster")
+    window = PreviewWindow()
+    window._media = Mock()
+    frame = QWidget(window)
+    frame.video_item = Mock()
+    window._frame = frame
+    prepared = _prepared_video()
+    try:
+        window.show_placeholder(None, request_generation=1, defer_show=True)
+        window.prepare_preview(prepared, _transaction(prepared))
+        window.activate_preview(1)
+        window._media.load.assert_called_once_with(prepared.media_path, allow_memory_cache=False)
+        window._media.play.assert_not_called()
+        assert frame.isHidden()
+
+        window._finish_animation(1, window._animation_epoch)
+        window._media.play.assert_called_once_with()
+        assert frame.isVisible()
+    finally:
+        window.close()
+
+
 def test_close_timer_and_old_frame_cannot_close_or_present_new_request(qapp):
     window = PreviewWindow()
     try:
@@ -462,6 +485,7 @@ def windows_preview(qapp, monkeypatch):
             self.edit_viewer = Surface(self)
             self.active_surface = self.renderer
             self.request_active_surface_update = Mock()
+            self.activate_preview_playback = Mock()
 
         def video_view(self):
             return self.active_surface
@@ -726,7 +750,7 @@ def test_windows_feedback_paints_centered_thumbnail_crop_at_high_dpi(
 
 def test_windows_feedback_is_visible_while_gpu_waits_and_handoff_waits_for_animation(qapp, windows_preview):
     window, popup, prepared = windows_preview
-    popup._video_area.activate_preview_playback = Mock()
+    resume = popup._video_area.activate_preview_playback
     presented = Mock()
     window.mediaPresented.connect(presented)
     window.activate_preview(1)
@@ -735,8 +759,10 @@ def test_windows_feedback_is_visible_while_gpu_waits_and_handoff_waits_for_anima
     _submit_and_compose(qapp, popup._video_area, 1, 1)
     assert popup.windowOpacity() == 0 and not window._presented
     presented.assert_not_called()
+    resume.assert_not_called()
     window._finish_animation(1, window._animation_epoch)
     assert popup.windowOpacity() == 1 and not window.isVisible()
+    resume.assert_called_once_with()
     presented.assert_called_once_with(1)
 
 

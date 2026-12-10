@@ -415,6 +415,7 @@ class _RhiPreviewPopup(QWidget):
             speculative=False,
         )
         self.activate_preview()
+        self._video_area.activate_preview_playback()
 
     def prepare_media(
         self, source: Path, *, adjustments, trim_range_ms, adjusted_preview,
@@ -461,7 +462,6 @@ class _RhiPreviewPopup(QWidget):
         self._active_render_profile = self._prepared_render_profile
         self.show()
         self.raise_()
-        self._video_area.activate_preview_playback()
 
     def close_preview(self) -> None:
         if getattr(self._video_area, "_runtime_ready", True) and self._video_area.has_video():
@@ -669,6 +669,7 @@ class PreviewWindow(QWidget):
         self._media = None
         self._raster_frame_handler = None
         self._raster_error_handler = None
+        self._raster_play_pending = False
         self._frame = None
         self._placeholder = _PreviewPlaceholder(self)
         self._placeholder.painted.connect(self._placeholder_painted)
@@ -720,6 +721,7 @@ class PreviewWindow(QWidget):
         self._request_generation = int(request_generation)
         self._prepared = self._transaction = None
         self._fallback_attempted = self._presented = self._unavailable_reported = False
+        self._raster_play_pending = False
         self._activated = not defer_show
         self._preparation_unavailable = False
         self._current_native_size = QSizeF()
@@ -768,8 +770,6 @@ class PreviewWindow(QWidget):
         if self._preparation_unavailable:
             self.show_unavailable()
         elif self._using_rhi_popup and self._rhi_popup is not None:
-            if self._feedback_started:
-                self._rhi_popup._video_area.activate_preview_playback()
             self._maybe_start_gpu()
         elif self._prepared is not None:
             self._fallback()
@@ -830,8 +830,6 @@ class PreviewWindow(QWidget):
                 speculative=speculative or self._feedback_started,
             )
             if self._activated:
-                if self._feedback_started:
-                    self._rhi_popup._video_area.activate_preview_playback()
                 self._maybe_start_gpu()
             if self._activated and not self._requires_gpu_reveal_barrier:
                 preview_event("popup_visible", transaction.generation)
@@ -984,9 +982,10 @@ class PreviewWindow(QWidget):
         self._animation_complete = True
         self._update_feedback_geometry()
         preview_event("animation_end", generation)
-        if self._media is not None and not self._using_rhi_popup and self._frame is not None:
+        if self._raster_play_pending:
             self._frame.show()
             self._show_feedback_host()
+            self._start_raster_playback()
         self._maybe_start_gpu()
         if self._gpu_ready_generation == generation:
             self._gpu_presented(generation)
@@ -1222,6 +1221,7 @@ class PreviewWindow(QWidget):
                 preview_event("popup_visible", generation)
             preview_event("gpu_presented", generation)
             preview_event("video_visible", generation)
+            self._rhi_popup._video_area.activate_preview_playback()
             self.mediaPresented.emit(generation)
 
     def _queue_gpu_failure(self, popup: _RhiPreviewPopup) -> None:
@@ -1312,12 +1312,18 @@ class PreviewWindow(QWidget):
                 self._placeholder.raise_()
                 self.show()
                 self.raise_()
+            self._raster_play_pending = True
             self._media.load(prepared.media_path, allow_memory_cache=False)
-            self._media.play()
             preview_event("source_set", self._request_generation, backend="raster")
+            self._start_raster_playback()
         except Exception:  # noqa: BLE001 - compatibility backend is optional
             logging.getLogger(__name__).exception("Raster long-press preview initialization failed")
             self.show_unavailable()
+
+    def _start_raster_playback(self) -> None:
+        if self._animation_complete and self._raster_play_pending:
+            self._raster_play_pending = False
+            self._media.play()
 
     def _raster_failed(self, _message, generation=None) -> None:
         if (generation is None or generation == self._request_generation) and self._closing_generation is None:
@@ -1451,6 +1457,7 @@ class PreviewWindow(QWidget):
     def _stop_media(self) -> None:
         self._invalidate_gpu_reveal()
         self._using_rhi_popup = False
+        self._raster_play_pending = False
         if self._media is not None:
             self._media.unload(release_video_output=True)
         if self._rhi_popup is not None:

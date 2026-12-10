@@ -3,9 +3,9 @@ import json
 from tools.long_press_preview_benchmark import compare, summarize, validate, _manifest
 
 
-def _events(path, *, stale=False):
+def _events(path, *, stale=False, cache_group="hot", platform="win32"):
     sequence = [
-        ("sample_started", 0, {"category": "video-hot"}),
+        ("sample_started", 0, {"category": "video-hot", "cache_group": cache_group, "platform": platform}),
         ("press", 0, {}),
         ("trigger", 130, {}),
         ("gui_prepare", 133, {"duration_ms": 3, "io_counts": {}}),
@@ -60,6 +60,38 @@ def test_comparison_retains_category_and_percentiles(tmp_path):
         ]
         == 0
     )
+
+
+def test_cancelled_gestures_cannot_satisfy_the_presentation_minimum(tmp_path):
+    path = tmp_path / "events.jsonl"
+    _events(path)
+    with path.open("a") as stream:
+        for generation in range(2, 31):
+            stream.write("\n" + json.dumps(dict(
+                stage="preview_benchmark_sample_started",
+                generation=generation,
+                monotonic_ms=generation * 1000,
+                details={"category": "video-hot", "cache_group": "hot", "platform": "win32",
+                         "scenario": "cancel"},
+            )))
+
+    summary = summarize([path])
+    assert summary["samples"] == 30
+    assert [group["count"] for group in summary["presentation_samples"]] == [1]
+    assert not validate(summary)["checks"]["minimum_samples"]
+
+
+def test_presentation_minimum_is_per_cache_group_and_platform(tmp_path):
+    paths = [tmp_path / f"events-{number}.jsonl" for number in range(3)]
+    _events(paths[0])
+    _events(paths[1], cache_group="cold")
+    _events(paths[2], platform="linux")
+
+    summary = summarize(paths)
+    assert summary["samples"] == 3
+    assert len(summary["presentation_samples"]) == 3
+    assert validate(summary, minimum_samples=1)["passed"]
+    assert not validate(summary, minimum_samples=2)["checks"]["minimum_samples"]
 
 
 def test_preview_closed_while_held_fails_even_after_the_first_frame(tmp_path):

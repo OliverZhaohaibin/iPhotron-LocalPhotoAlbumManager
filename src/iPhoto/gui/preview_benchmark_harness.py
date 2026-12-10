@@ -490,6 +490,8 @@ class PreviewBenchmarkHarness(QObject):
                 self.generation,
                 category=str(self.active.get("category", "unknown")),
                 cache_group=str(self.active.get("cache_group", "hot")),
+                platform=sys.platform,
+                scenario=str(self.active.get("scenario", "open")),
             )
             event("press", self.generation)
         else:

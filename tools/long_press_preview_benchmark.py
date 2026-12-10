@@ -59,6 +59,7 @@ def summarize(paths):
                 })
     values = defaultdict(list)
     categories = defaultdict(lambda: defaultdict(list))
+    presentation_samples = defaultdict(int)
     io = defaultdict(int)
     resources = defaultdict(list)
     probe_count = gui_probes = stale_presented = 0
@@ -70,6 +71,8 @@ def summarize(paths):
         category = "unknown"
         released = None
         is_presented = False
+        sample_details = None
+        trim_verified = True
         for value in sorted(events, key=lambda v: float(v["monotonic_ms"])):
             stage = value["stage"][len(PREFIX) :]
             stamp = float(value["monotonic_ms"])
@@ -77,6 +80,7 @@ def summarize(paths):
             stages.setdefault(stage, stamp)
             if stage == "sample_started":
                 category = str(details.get("category", "unknown"))
+                sample_details = details
             if stage == "frame_presented":
                 frames.append(stamp)
             if stage in ("gpu_presented", "raster_presented"):
@@ -102,6 +106,7 @@ def summarize(paths):
                 gui_probes += int(bool(details.get("gui")))
             if stage == "visible_content" and details.get("trim_verified") is False:
                 invalid_trim += 1
+                trim_verified = False
             if stage == "resource":
                 for name in ("rss_bytes", "cpu_percent", "threads", "handles"):
                     if isinstance(details.get(name), (int, float)):
@@ -131,7 +136,7 @@ def summarize(paths):
             overlap = max(0, min(stages["trigger"], stages["decoded_frame"]) - stages["source_set"])
             values["pretrigger_media_preparation"].append(overlap)
             decoded_before_trigger += int(stages["decoded_frame"] < stages["trigger"])
-        if "sample_started" in stages:
+        if sample_details is not None:
             closed_before_release = (
                 is_presented and "closed" in stages and "release" in stages
                 and stages["closed"] < stages["release"]
@@ -143,6 +148,22 @@ def summarize(paths):
                     failures += 1
                 else:
                     cancelled += 1
+            if sample_details.get("scenario") != "cancel":
+                group = (
+                    category,
+                    str(sample_details.get("cache_group", "hot")),
+                    str(sample_details.get("platform", "unknown")),
+                )
+                first_presentation = min(
+                    stages.get("gpu_presented", float("inf")),
+                    stages.get("raster_presented", float("inf")),
+                )
+                valid_sample = (
+                    trim_verified and "ended_before_release" not in stages
+                    and all(stage in stages for stage in ("trigger", "release", "closed"))
+                    and stages["trigger"] <= first_presentation <= stages["release"] <= stages["closed"]
+                )
+                presentation_samples[group] += int(valid_sample)
         if len(frames) >= 3 and frames[-1] > frames[0]:
             fps.append((len(frames) - 1) * 1000 / (frames[-1] - frames[0]))
     return dict(
@@ -154,6 +175,10 @@ def summarize(paths):
         categories={
             k: {n: metric(v) for n, v in groups.items()} for k, groups in categories.items()
         },
+        presentation_samples=[
+            dict(category=category, cache_group=cache_group, platform=platform, count=count)
+            for (category, cache_group, platform), count in sorted(presentation_samples.items())
+        ],
         diagnostics=dict(
             gui_io=dict(io),
             ffprobe_calls=probe_count,
@@ -171,8 +196,9 @@ def summarize(paths):
 
 def validate(summary, runtime=None, minimum_samples=30):
     d = summary["diagnostics"]
+    groups = summary.get("presentation_samples", [])
     checks = dict(
-        minimum_samples=summary["samples"] >= minimum_samples,
+        minimum_samples=bool(groups) and all(group["count"] >= minimum_samples for group in groups),
         gui_ffprobe=d["gui_ffprobe_calls"] == 0,
         gui_video_read=d["gui_io"].get("read_bytes", 0) == 0,
         stale_presented=d["stale_presented"] == 0,

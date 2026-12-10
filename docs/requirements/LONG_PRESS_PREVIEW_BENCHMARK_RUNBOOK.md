@@ -58,7 +58,10 @@ libraries remain read-only. Choose a new output directory for each run.
 
 A formal performance result requires a packaged build, a native window system,
 the intended hardware renderer, identical dependency/build configuration, and
-at least 30 samples per media/cache/platform category. Source runs are useful
+at least 30 completed presentations per media/cache/platform category.
+The validator counts presentations in `presentation_samples` and excludes
+intentional cancellation scenarios. Regenerate older summaries from their traces
+to obtain the sample counts. Source runs are useful
 native diagnostics but always report `performance_evidence=false`. Offscreen
 and minimal runs cannot provide GPU evidence. Keep raw profiles under ignored
 `benchmark-output/`; commit only the reviewed technical report.

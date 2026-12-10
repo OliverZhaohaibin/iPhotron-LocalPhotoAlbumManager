@@ -11,7 +11,7 @@ import time
 import weakref
 from pathlib import Path
 
-from PySide6.QtCore import QAbstractEventDispatcher, QEvent, QObject, QPointF, QTimer, Qt, qVersion
+from PySide6.QtCore import QStandardPaths, QAbstractEventDispatcher, QEvent, QObject, QPointF, QTimer, Qt, qVersion
 from PySide6.QtGui import QCursor
 from PySide6.QtTest import QTest
 
@@ -678,6 +678,9 @@ class PreviewBenchmarkHarness(QObject):
             native=native,
             packaged=packaged,
             performance_evidence=native and packaged and not self.plan.get("capture_frames", False),
+            qt_program_cache_test_mode=QStandardPaths.isTestModeEnabled(),
+            qt_program_cache_root=QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericCacheLocation),
+            shader_cache_namespace=os.environ.get("IPHOTO_PREVIEW_SHADER_CACHE_NAMESPACE"),
             variant=os.environ.get("IPHOTO_PREVIEW_BENCHMARK_VARIANT", "final"),
             frame_captures=bool(self.plan.get("capture_frames", False)),
             resource_metrics=getattr(self, "resource_support", False),

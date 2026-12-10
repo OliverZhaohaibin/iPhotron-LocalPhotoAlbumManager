@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import uuid
 from collections import defaultdict
 from pathlib import Path
 
@@ -47,7 +48,7 @@ def summarize(paths):
         }
         aliases = {"preparation_started": "metadata_prepare_start",
                    "preparation_ready": "metadata_ready", "video_source_set": "source_set",
-                   "first_valid_frame_decoded": "decoded_frame"}
+                   "first_valid_frame_decoded": "decoded_frame", "gui_prepare": "controller_trigger"}
         for value in records:
             stage = str(value.get("stage", ""))
             request = value.get("generation")
@@ -252,6 +253,8 @@ def collect(args):
             IPHOTO_PREVIEW_BENCHMARK_PLAN=str(plan_path),
             IPHOTO_PREVIEW_BENCHMARK_METADATA=str(output / "runtime.json"),
             IPHOTO_PREVIEW_BENCHMARK_COMMIT=args.commit,
+            IPHOTO_PREVIEW_BENCHMARK_VARIANT=getattr(args, "variant", "final"),
+            IPHOTO_PREVIEW_SHADER_CACHE_NAMESPACE=getattr(args, "shader_cache_namespace", None) or uuid.uuid4().hex,
             IPHOTO_SETTINGS_PATH=str(scratch / "settings.json"),
         )
         if args.source_tree:
@@ -333,6 +336,8 @@ def main(argv=None):
     run.add_argument("--capture-frames", action="store_true", help="functional visual checks only; invalidates formal performance evidence")
     run.add_argument("--timeout-seconds", type=int, default=1800)
     run.add_argument("--commit", default="unknown")
+    run.add_argument("--variant", choices=("baseline", "a", "b", "c", "final"), default="final")
+    run.add_argument("--shader-cache-namespace", help="reuse only within an isolated miss/hit suite")
     run.add_argument("--baseline-summary", type=Path)
     summary = commands.add_parser("summarize")
     summary.add_argument("events", nargs="+", type=Path)

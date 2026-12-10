@@ -9,6 +9,8 @@ QSB so Metal/OpenGL/HLSL targets share one calculation path.
 
 from __future__ import annotations
 
+from iPhoto.gui.detail_profile import render_stage
+
 import logging
 import math
 import struct
@@ -265,8 +267,9 @@ class RhiImageRenderer:
         self._pipeline.setShaderResourceBindings(self._srb)
         self._pipeline.setRenderPassDescriptor(render_pass_descriptor)
         self._pipeline.setVertexInputLayout(self._main_vertex_layout())
-        if self._pipeline.create() is False:
-            raise RuntimeError("Failed to create QRhi image pipeline")
+        with render_stage(self, "qrhi_pipeline_create"):
+            if self._pipeline.create() is False:
+                raise RuntimeError("Failed to create QRhi image pipeline")
 
         self._overlay_pipeline = rhi.newGraphicsPipeline()
         self._overlay_srb = rhi.newShaderResourceBindings()

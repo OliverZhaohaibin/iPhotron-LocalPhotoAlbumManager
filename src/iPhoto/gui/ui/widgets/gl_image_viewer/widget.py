@@ -1714,6 +1714,8 @@ class GLImageViewer(QRhiWidget):
             return
         if not self._uses_raw_gl:
             renderer = RhiImageRenderer()
+            renderer._profile_scope = self._profile_scope
+            renderer._profile_request_generation = getattr(self, "_profile_request_generation", 0)
             try:
                 renderer.initialize_resources(rhi, self.renderTarget().renderPassDescriptor(), cb)
             except Exception:

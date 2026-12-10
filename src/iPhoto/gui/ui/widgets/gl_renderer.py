@@ -580,9 +580,6 @@ class GLRenderer:
     ) -> None:
         """Render the semi-transparent crop mask and interactive handles."""
 
-        if self._overlay_program is None or self._overlay_vbo == 0:
-            return
-
         try:
             vw = float(view_width)
             vh = float(view_height)
@@ -613,6 +610,7 @@ class GLRenderer:
         if right <= left or bottom <= top:
             return
 
+        self._shader_mgr.ensure_overlay()
         program = self._overlay_program
         vao = self._overlay_vao
         gf = self._gl_funcs

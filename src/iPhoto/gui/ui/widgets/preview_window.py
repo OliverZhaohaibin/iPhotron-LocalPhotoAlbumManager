@@ -999,7 +999,11 @@ class PreviewWindow(QWidget):
         if self._feedback_started:
             if not self._feedback_painted:
                 return
-            if self._feedback_host is popup and (not self._animation_complete or
+            if not self._requires_gpu_reveal_barrier and not self._animation_complete:
+                # Without the Windows opacity barrier, showing the GPU tool
+                # would place its static cover over the running animation.
+                return
+            if (self._feedback_host is popup and
                     popup._video_area._preview_first_valid_generation != popup._video_area._media_generation):
                 return
         if self._gpu_started_generation == self._request_generation:

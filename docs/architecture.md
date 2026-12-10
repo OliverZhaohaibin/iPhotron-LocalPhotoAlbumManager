@@ -964,7 +964,8 @@ requests delayed alignment. Moving the viewport with the scrollbar or wheel
 cancels the preview.
 
 Confirmation starts a 120 ms cached-thumbnail animation independently of media
-readiness. Windows uses a lightweight thumbnail tool and a stable-size GPU tool;
+readiness. Windows uses a lightweight thumbnail tool and a stable-size GPU tool.
+Linux shows its separate GPU tool after the thumbnail animation finishes.
 macOS uses one popup shell with its QRhi children hidden during the thumbnail
 animation. If metadata is late, macOS retires any previously bound hidden shell
 before showing a fresh, unbound shell, so later metadata does not replace a

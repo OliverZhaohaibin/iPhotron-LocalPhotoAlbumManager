@@ -754,6 +754,32 @@ def test_old_animation_completion_cannot_reveal_new_media(qapp, windows_preview)
     assert popup.windowOpacity() == 0 and not window._presented
 
 
+def test_linux_gpu_tool_waits_for_thumbnail_animation(qapp, monkeypatch):
+    from iPhoto.gui.ui.widgets import preview_window as module
+
+    monkeypatch.setattr(module, "sys", SimpleNamespace(platform="linux"))
+    window = PreviewWindow()
+    popup = Mock()
+    window._rhi_popup = popup
+    window._request_generation = 1
+    window._prepared = _prepared_video()
+    window._using_rhi_popup = window._activated = True
+    window._feedback_started = window._feedback_painted = True
+    window._feedback_host = window
+    window._animation_complete = False
+    try:
+        window._maybe_start_gpu()
+        qapp.processEvents()
+        popup.activate_preview.assert_not_called()
+
+        window._finish_animation(1, window._animation_epoch)
+        qapp.processEvents()
+        popup.activate_preview.assert_called_once_with()
+        assert not window._presented
+    finally:
+        window.close()
+
+
 def test_macos_feedback_uses_one_prepared_native_shell_even_when_metadata_is_late(qapp, monkeypatch):
     from iPhoto.gui.ui.widgets import preview_window as module
     monkeypatch.setattr(module, "sys", SimpleNamespace(platform="darwin"))

@@ -19,6 +19,9 @@ from iPhoto.gui.detail_profile import emit_detail_event
 from iPhoto.gui.ui.models.roles import Roles
 
 
+_RASTER_RENDERER = ("raster_qgraphics", "Qt graphics video item", "")
+
+
 def event(stage, generation, **details):
     emit_detail_event(
         "preview_benchmark_" + stage,
@@ -32,6 +35,23 @@ def frame_matches_trim(frame, trim_in_ms: int, trim_out_ms: int) -> bool:
     pts = frame.startTime()
     return ((pts >= trim_in_ms * 1000 or (pts < 0 and trim_in_ms == 0))
             and (pts < 0 or trim_out_ms <= trim_in_ms or pts < trim_out_ms * 1000))
+
+
+def _native_gpu_preview_run(qt_platform, system_platform, renderers) -> bool:
+    if not renderers or qt_platform in ("offscreen", "minimal"):
+        return False
+    expected_backend = "metal" if system_platform == "darwin" else "opengl"
+    software_markers = (
+        "software", "null", "llvmpipe", "softpipe", "swiftshader", "lavapipe",
+        "basic render", "gdi generic",
+    )
+    return all(
+        backend == expected_backend
+        and device.strip().lower() not in ("", "unknown")
+        and device_type != "CpuDevice"
+        and not any(marker in device.lower() for marker in software_markers)
+        for backend, device, device_type in renderers
+    )
 
 
 def _weak(value):
@@ -76,6 +96,7 @@ class PreviewBenchmarkHarness(QObject):
         self.restores = []
         self.backend = "unknown"
         self.device = "unknown"
+        self._observed_renderers = set()
         self._stop = threading.Event()
         self._heartbeat = QTimer(self)
         self._heartbeat.setInterval(16)
@@ -352,10 +373,13 @@ class PreviewBenchmarkHarness(QObject):
             self._first_raster_frame()
 
     def _first_raster_frame(self):
-        if self.active is None or self.presented or self._intermediate or not self._input_started:
+        if self.active is None or self._intermediate or not self._input_started:
+            return
+        self._observed_renderers.add(_RASTER_RENDERER)
+        if self.presented:
             return
         self.presented = True
-        self.backend, self.device = "raster_qgraphics", "Qt graphics video item"
+        self.backend, self.device, _ = _RASTER_RENDERER
         event("raster_presented", self.generation, backend=self.backend)
         QTimer.singleShot(self.hold_ms, self._release)
 
@@ -365,6 +389,7 @@ class PreviewBenchmarkHarness(QObject):
         frame = item.videoSink().videoFrame()
         if not frame.isValid():
             return
+        self._observed_renderers.add(_RASTER_RENDERER)
         stamp = frame.startTime()
         if stamp == self.last_serial:
             return
@@ -553,11 +578,15 @@ class PreviewBenchmarkHarness(QObject):
         self.presented = True
         surface = area._surface_stack.currentWidget()
         self.backend = surface.render_backend_name()
+        self.device = "unknown"
+        device_type = ""
         try:
             driver_info = surface.rhi().driverInfo()
             self.device = bytes(driver_info.deviceName).decode(errors="replace")
+            device_type = driver_info.deviceType.name
         except (AttributeError, TypeError, RuntimeError):
             pass
+        self._observed_renderers.add((self.backend, self.device, device_type))
         popup = getattr(getattr(self.controller, "_preview_window", None), "_rhi_popup", None)
         self._shadow_paints_at_first = getattr(
             getattr(popup, "_shadow_frame", None), "_paint_count", None
@@ -740,23 +769,7 @@ class PreviewBenchmarkHarness(QObject):
             restore()
         self.restores.clear()
         qt_platform = self.app.platformName()
-        software = any(
-            marker in (self.backend + " " + self.device).lower()
-            for marker in (
-                "software",
-                "null",
-                "llvmpipe",
-                "softpipe",
-                "swiftshader",
-                "lavapipe",
-                "basic render",
-            )
-        )
-        native = (
-            qt_platform not in ("offscreen", "minimal")
-            and self.backend != "unknown"
-            and not software
-        )
+        native = _native_gpu_preview_run(qt_platform, sys.platform, self._observed_renderers)
         packaged = "__compiled__" in globals() or bool(getattr(sys, "frozen", False))
         payload = dict(
             schema=1,
@@ -770,10 +783,13 @@ class PreviewBenchmarkHarness(QObject):
             qt=qVersion(),
             graphics_backend=self.backend,
             graphics_device=self.device,
+            observed_backends=sorted({backend for backend, _, _ in self._observed_renderers}),
             qt_platform=qt_platform,
             native=native,
             packaged=packaged,
-            performance_evidence=native and packaged and not self.plan.get("capture_frames", False),
+            performance_evidence=(
+                result == "complete" and native and packaged and not self.plan.get("capture_frames", False)
+            ),
             qt_program_cache_test_mode=QStandardPaths.isTestModeEnabled(),
             qt_program_cache_root=QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericCacheLocation),
             shader_cache_namespace=os.environ.get("IPHOTO_PREVIEW_SHADER_CACHE_NAMESPACE"),

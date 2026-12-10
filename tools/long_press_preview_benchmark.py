@@ -63,6 +63,7 @@ def summarize(paths):
     io = defaultdict(int)
     resources = defaultdict(list)
     probe_count = gui_probes = stale_presented = 0
+    gpu_presentations = raster_presentations = 0
     fps = []
     failures = cancelled = decoded_before_trigger = invalid_trim = 0
     for events in samples.values():
@@ -137,6 +138,8 @@ def summarize(paths):
             values["pretrigger_media_preparation"].append(overlap)
             decoded_before_trigger += int(stages["decoded_frame"] < stages["trigger"])
         if sample_details is not None:
+            gpu_presentations += int("gpu_presented" in stages)
+            raster_presentations += int("raster_presented" in stages)
             closed_before_release = (
                 is_presented and "closed" in stages and "release" in stages
                 and stages["closed"] < stages["release"]
@@ -184,6 +187,8 @@ def summarize(paths):
             ffprobe_calls=probe_count,
             gui_ffprobe_calls=gui_probes,
             stale_presented=stale_presented,
+            gpu_presentations=gpu_presentations,
+            raster_presentations=raster_presentations,
             failed=failures,
             cancelled=cancelled,
             decoded_before_trigger=decoded_before_trigger,
@@ -207,6 +212,9 @@ def validate(summary, runtime=None, minimum_samples=30):
     )
     if runtime is not None:
         checks["native_packaged_evidence"] = bool(runtime.get("performance_evidence"))
+        checks["gpu_presentations"] = (
+            d.get("gpu_presentations", 0) > 0 and d.get("raster_presentations", 0) == 0
+        )
     target = summary["metrics"].get("gui_prepare", {}).get("p95_ms")
     return dict(
         passed=all(checks.values()),

@@ -94,6 +94,18 @@ def test_presentation_minimum_is_per_cache_group_and_platform(tmp_path):
     assert not validate(summary, minimum_samples=2)["checks"]["minimum_samples"]
 
 
+def test_raster_samples_do_not_pass_packaged_gpu_validation(tmp_path):
+    gpu = tmp_path / "gpu.jsonl"
+    raster = tmp_path / "raster.jsonl"
+    _events(gpu)
+    raster.write_text(gpu.read_text().replace("gpu_presented", "raster_presented"))
+
+    runtime = {"performance_evidence": True}
+    assert validate(summarize([gpu]), runtime, minimum_samples=1)["passed"]
+    assert not validate(summarize([raster]), runtime, minimum_samples=1)["passed"]
+    assert not validate(summarize([gpu, raster]), runtime, minimum_samples=1)["passed"]
+
+
 def test_preview_closed_while_held_fails_even_after_the_first_frame(tmp_path):
     path = tmp_path / "events.jsonl"
     _events(path)

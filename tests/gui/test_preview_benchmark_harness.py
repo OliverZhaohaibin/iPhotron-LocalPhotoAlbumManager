@@ -1,9 +1,10 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
 from PySide6.QtCore import QObject, Signal
 
-from iPhoto.gui.preview_benchmark_harness import PreviewBenchmarkHarness
+from iPhoto.gui.preview_benchmark_harness import PreviewBenchmarkHarness, _native_gpu_preview_run
 
 
 class _Area(QObject):
@@ -68,10 +69,29 @@ def test_raster_paint_statistics_do_not_start_hold_before_window_reveal():
         _presented_frames=0,
         generation=1,
         _first_raster_frame=Mock(),
+        _observed_renderers=set(),
     )
     PreviewBenchmarkHarness._raster_painted(harness, item, observe_reveal=False)
     assert harness._presented_frames == 1
     harness._first_raster_frame.assert_not_called()
+    assert not _native_gpu_preview_run("windows", "win32", harness._observed_renderers)
+
+
+@pytest.mark.parametrize(("qt_platform", "system_platform", "renderers", "expected"), [
+    ("windows", "win32", set(), False),
+    ("windows", "win32", {("raster_qgraphics", "Qt graphics video item", "")}, False),
+    ("windows", "win32", {("opengl", "Radeon", "DiscreteDevice")}, True),
+    ("windows", "win32", {("opengl", "Radeon", "DiscreteDevice"),
+                         ("raster_qgraphics", "Qt graphics video item", "")}, False),
+    ("windows", "win32", {("direct3d11", "Radeon", "DiscreteDevice")}, False),
+    ("xcb", "linux", {("opengl", "llvmpipe", "UnknownDevice")}, False),
+    ("xcb", "linux", {("opengl", "Driver reports CPU", "CpuDevice")}, False),
+    ("xcb", "linux", {("opengl", "unknown", "")}, False),
+    ("cocoa", "darwin", {("metal", "Apple M2", "IntegratedDevice")}, True),
+    ("offscreen", "win32", {("opengl", "Radeon", "DiscreteDevice")}, False),
+])
+def test_native_gpu_evidence_requires_the_target_renderer(qt_platform, system_platform, renderers, expected):
+    assert _native_gpu_preview_run(qt_platform, system_platform, renderers) is expected
 
 
 def test_benchmark_rejects_pretrim_and_unknown_trim_frame_times():

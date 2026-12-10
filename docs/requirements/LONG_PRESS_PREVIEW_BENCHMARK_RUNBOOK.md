@@ -62,8 +62,9 @@ at least 30 completed presentations per media/cache/platform category.
 The validator counts presentations in `presentation_samples` and excludes
 intentional cancellation scenarios. Regenerate older summaries from their traces
 to obtain the sample counts. Source runs are useful
-native diagnostics but always report `performance_evidence=false`. Offscreen
-and minimal runs cannot provide GPU evidence. Keep raw profiles under ignored
+native diagnostics but always report `performance_evidence=false`. Every
+observed renderer must match the target GPU backend. Raster fallback, CPU
+renderers, offscreen and minimal runs are diagnostic only. Keep raw profiles under ignored
 `benchmark-output/`; commit only the reviewed technical report.
 
 Baseline and candidate must include the same harness. The harness is deliberately

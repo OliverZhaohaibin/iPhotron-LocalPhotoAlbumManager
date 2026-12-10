@@ -3171,3 +3171,15 @@ def test_queued_native_sink_delivery_is_retired_before_decoder_unload(qapp, mock
     va._retire_video_frame_delivery()
     qapp.processEvents()
     queued.assert_not_called()
+
+
+def test_native_renderer_initialization_failure_notifies_owner(qapp, mocker):
+    from PySide6.QtTest import QSignalSpy
+    from iPhoto.gui.ui.widgets import video_renderer_widget as module
+    renderer = VideoRendererWidget()
+    mocker.patch.object(renderer, "rhi", return_value=object())
+    mocker.patch.object(module, "_load_shader", side_effect=RuntimeError("missing shader"))
+    failed = QSignalSpy(renderer.renderFailed)
+    renderer.initialize(mocker.Mock())
+    assert failed.count() == 1 and not renderer._initialized
+    renderer.close()

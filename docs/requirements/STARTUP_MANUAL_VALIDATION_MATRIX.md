@@ -63,13 +63,19 @@
 
 - First long press after startup does not construct a second Detail player or
   reparent any existing QRhi surface. The independent popup owns final native
-  parents before its own show; multimedia completes only for real playback.
+  parents before its own show. A valid press may complete multimedia and prime
+  a muted frame while the popup remains hidden; it must not initialize a cold
+  GPU renderer, acquire focus or hold a foreground lease on every short click.
 - Alternate raw/edited previews, release then immediately press another asset,
   double-click into Detail, switch libraries and close during preparation.
   Reject all old callbacks and release the preview activity lease/source/sink.
-- Verify macOS shows a single popup per gesture; profile changes create a fresh
-  owned popup shell. No old close timer may hide the next request.
-- On Windows, the popup must remain fully transparent until current content and
+- Verify thumbnail feedback begins at confirmation before media readiness, and
+  hands off only once after animation and current-content presentation. On macOS
+  the same native host carries both phases, including late metadata and raster
+  failure. Verify macOS shows a single popup per gesture; changing an already
+  activated profile creates a fresh owned popup shell. Unexposed speculation may
+  rebind before its first native rendering activation. No old close timer may hide the next request.
+- On Windows, the GPU popup must remain fully transparent until current content and
   an additional active-surface composition have been submitted. Rapid A/B/A,
   close during the pending reveal, and resource recovery must not expose old
   content. The existing alpha/rounded clipping and GPU stacking flags remain.

@@ -656,3 +656,16 @@ def test_windows_gl_first_texture_failure_is_reported_before_no_texture_return(
     )
     assert viewer._still_presentation_pending is False
     viewer._renderer.render.assert_not_called()
+
+
+def test_missing_rhi_initialization_emits_failure_for_safe_fallback(qapp, monkeypatch):
+    from unittest.mock import Mock
+    from PySide6.QtTest import QSignalSpy
+    from iPhoto.gui.ui.widgets.gl_image_viewer import GLImageViewer
+    viewer = GLImageViewer(staged=True)
+    monkeypatch.setattr(viewer, "complete_runtime", Mock())
+    monkeypatch.setattr(viewer, "rhi", lambda: None)
+    failed = QSignalSpy(viewer.renderFailed)
+    viewer.initialize(Mock())
+    assert failed.count() == 1 and not viewer._gl_initialized
+    viewer.close()

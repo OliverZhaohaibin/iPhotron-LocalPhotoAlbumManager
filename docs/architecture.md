@@ -948,28 +948,53 @@ The preview chooses GPU first, with native-video rendering for simple media and
 adjusted rendering where edits require it. macOS retains its single adjusted
 surface and rebuilds an independent popup shell for profile transitions. Each
 popup prepares final QRhi parents before its own native show; MainWindow's
-pre-show contract is unchanged. Gallery remains the stable placeholder while
-preparation is pending so macOS does not see two competing tool windows.
-Windows also retains the Gallery thumbnail while the native preview popup renders
-at zero window opacity. Current-generation content submission arms a reveal only
-in the next event-loop turn; a further active-surface composition must complete
-before window opacity becomes one. Request/popup/surface identities and transition
-epochs retire stale callbacks, including resource-loss recovery. Transparent
-rounded surfaces keep `WA_AlwaysStackOnTop`: removing it allows QWidget covers
-but regresses transparent corners. The window-level reveal gate preserves that
-alpha contract without another decoder, framebuffer readback, or native reparent.
+pre-show contract is unchanged. Mouse press creates the preview transaction and
+starts worker metadata preparation. The prepared snapshot starts one hidden,
+muted Qt Multimedia session without waiting for the 130 ms threshold. LoadedMedia
+is only a load milestone: trim positioning is applied after loading, pre-trim
+frames are rejected by PTS, and the first eligible frame pauses speculative
+playback. Confirmation promotes that same source/sink generation rather than
+loading it again. Speculative cancellation releases it immediately; confirmed
+release retains the existing 150 ms close delay. Cached source-revision changes,
+model resets, library epochs and session replacement retire the request.
+
+Confirmation starts a 120 ms cached-thumbnail animation independently of media
+readiness. Windows uses a lightweight thumbnail tool and a stable-size GPU tool;
+macOS uses one popup shell with its QRhi children hidden during the thumbnail
+animation. If metadata is late, macOS retires any previously bound hidden shell
+before showing a fresh, unbound shell, so later metadata does not replace a
+visible native host. macOS still uses only the adjusted child and isolates raw
+and edited profiles. A speculative shell without an activated GPU surface may
+rebind its prepared profile; once activated its native profile remains isolated.
+Neither animation reparents QRhi widgets or resizes an
+active GPU surface each tick. Video handoff waits for animation completion and
+matching content submission. Thumbnail paint is never a video presentation.
+
+On Windows the GPU tool remains at zero window opacity. Current-generation
+content submission arms a reveal only in the next event-loop turn; a further
+active-surface composition must complete before opacity becomes one. Request,
+popup and surface identities and transition epochs reject stale callbacks,
+including resource-loss recovery. Transparent rounded surfaces retain
+`WA_AlwaysStackOnTop`; ordinary QWidget covers do not replace the reveal gate.
+The thumbnail layer remains available while that gate is pending and shares the
+same final geometry, DPR, rounded shape and static shadow parameters.
 Raster compatibility is lazy, file-URL-only and restricted to presentations it
 can preserve. GPU failure never silently drops edits or changes the global QRhi
 API. Close invalidates delivery, drops frame/sink references, clears the source,
 and releases source-sized preview textures while retaining reusable pipelines.
 
-A library-owned foreground lease pauses admission of new far speculation and
+A library-owned foreground lease is acquired only on confirmation and pauses admission of new far speculation and
 background scan/recognition batches. Visible/guard thumbnail leases and running
 transactions remain independent. Release does not activate recognition or bypass
 its People-view/viewport/quiet gate. Preview shadow blur is rasterized once per size/DPR/style version on both
 GPU and raster routes; video paints only blit the cached shadow. Shader bytes
 are warmed on the preparation worker, while QShader/GPU construction remains
-on the widget thread. Preview tracing uses its own workflow prefix
+on the widget thread. Raw OpenGL main/overlay programs use Qt cacheable shader
+registration with diagnosed source-compilation fallback; crop-only GL resources
+are lazy. Qt program binaries use QStandardPaths (separate from managed driver,
+Qt3D and QSG RHI paths). Benchmark children use Qt test paths and per-suite
+source namespaces; production does not change global standard-path settings.
+No GPU idle/startup warm-up or cross-thread GL context was added. Preview tracing uses its own workflow prefix
 on the existing async writer. Use the [long-press benchmark runbook](requirements/LONG_PRESS_PREVIEW_BENCHMARK_RUNBOOK.md)
 for isolated collection, baseline comparison and native validation gaps.
 

@@ -4,6 +4,51 @@ This protocol measures the production Gallery gesture, not a second media player
 The supported graphics contract remains Metal on macOS and OpenGL QRhi on
 Windows/Linux; D3D11 remains the existing Detail-only experiment.
 
+## V3 stages and ablations
+
+The V3 implementation report is
+[LONG_PRESS_PREVIEW_OPTIMIZATION_V3_REPORT.md](../finished/performance/LONG_PRESS_PREVIEW_OPTIMIZATION_V3_REPORT.md).
+Use the same harness on baseline `a9b8b838` and the candidate. A baseline checkout
+may receive only instrumentation and benchmark isolation; save the exact patch.
+`collect --variant baseline|a|b|c|final` selects private benchmark ablations:
+A enables speculative media, B cacheable GL programs/lazy crop overlay, C immediate
+thumbnail feedback, and Final all three. Outside a benchmark plan these controls
+are ignored and the final implementation is used.
+
+The trace joins production request generations to sample generations at mouse
+press, including events before the threshold. It distinguishes metadata, source
+set, LoadedMedia, eligible decoded frame, speculative pause, source staging,
+upload command recording, actual content submission, platform reveal barrier,
+thumbnail paint, animation start/end, video visibility, resume, cancellation and
+resource/lease release. GL compile/register/link, imports, runtime completion,
+QRhi pipeline creation and draw-recording spans are CPU wall times, not GPU
+execution fences. Cacheable registration does not measure deferred compilation:
+that work belongs to `link()`. Do not add glFinish to normal measurement.
+
+`decoded_frame` must satisfy trim PTS bounds; negative trigger-relative decode
+times represent real pre-trigger preparation and remain negative. The summary
+reports pre-trigger media time and the number decoded before confirmation.
+`visible_content` verifies the retained first-visible frame's trim boundary;
+invalid trim presentations fail correctness validation. `gui_press` and the
+legacy trigger `gui_prepare` are separate measurements; production controller
+spans must not be double-counted as another benchmark sample.
+
+Program binary caches are separate from source bytes, driver caches and QRhi
+pipeline caches. Benchmark children enable QStandardPaths test mode; a generated
+source namespace separates their GL program keys from other test suites.
+For cross-process miss/hit diagnostics use one new `--shader-cache-namespace`
+for the miss and reuse it for the hit. Record Qt disk-cache diagnostics and
+actual extension/binary-format support. A cache-disabled run is not a cache miss.
+Qt-standard cache paths are not redirected in production via HOME/XDG overrides.
+An unsupported platform reports cache miss/hit as unavailable, not zero-cost hits.
+
+Use separate processes for first-preview diagnostics and retain their sample
+counts. Process-cold does not imply OS/driver-cache-cold. Source runs always remain
+`performance_evidence=false`. Use at least 30 valid hot samples per category and
+keep failed/interrupted batches alongside successful reruns. Run a 100-preview
+sequence and 100 pre-threshold cancellations; inspect closed sources, frames,
+source-sized textures and foreground leases as well as RSS/threads/handles.
+
 ## Isolation and evidence
 
 `tools/long_press_preview_benchmark.py collect` copies only manifest media,
@@ -234,3 +279,15 @@ full-media byte reads. It is not a controlled cold/hot or packaged performance
 comparison and does not establish the timing targets above. Packaged Windows,
 macOS/Linux native rendering, real HDR/Dolby Vision, OS display-scale changes and
 mixed-monitor acceptance remain `pending_manual_validation`.
+
+### Input and observer ownership
+
+Benchmark wrappers retain Qt targets through weak methods/weak references; do
+not install an instance closure which captures that same QObject strongly. Such
+cycles kept invalid PySide wrappers alive during rapid native shell disposal.
+The input driver synchronizes cursor-warp/window-system events before the actual
+press and yields one event-loop turn; it never prepares media before that press.
+This benchmark-only synchronization is not a GPU fence, decoder-ready inference,
+or production startup/warm-up policy. Keep the actual press and trigger events,
+and retain cursor/model/scroll cancellation diagnostics. Existing hover import
+preloads, if present, must still be recorded when classifying cold scenarios.

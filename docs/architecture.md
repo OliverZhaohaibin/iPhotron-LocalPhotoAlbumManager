@@ -943,8 +943,10 @@ container facts and the still-associated edit sidecar on workers. Source cache
 keys include file size, mtime/ctime and device/inode identity; edit versions never invalidate neutral source facts.
 Probing prefers the default playable video track and skips attached cover art.
 The first eligible decoder frame confirms the popup's display size.
-Unknown preview orientation remains unavailable rather than a successful zero.
-Detail retains its existing Qt-frame fallback when optional probing is unavailable.
+When ffprobe cannot inspect the source, bundled PyAV can read the track and its
+display matrix from the first decoded frame on the same worker. Preview still
+requires verified orientation. Detail retains its Qt-frame fallback if both
+probes fail.
 
 The preview chooses GPU first, with native-video rendering for simple media and
 adjusted rendering where edits require it. macOS retains its single adjusted

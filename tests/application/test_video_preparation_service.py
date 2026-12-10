@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from struct import pack
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -14,6 +17,7 @@ from iPhoto.application.services.video_preparation_service import (
 from iPhoto.application.services.foreground_activity import ForegroundActivity
 from iPhoto.core.video_metadata import video_metadata_from_probe
 from iPhoto.domain.video_metadata import VideoMetadata
+from iPhoto.errors import ExternalToolError
 from iPhoto.infrastructure.services.video_metadata_service import FileVideoMetadataService
 from iPhoto.bootstrap.library_edit_service import LibraryEditService
 from iPhoto.utils import ffmpeg
@@ -407,3 +411,40 @@ def test_video_metadata_uses_default_motion_track():
     assert facts.display_size == (72, 128)
     assert facts.transfer == "smpte2084"
     assert video_metadata_from_probe({"streams": streams[:2]}).display_size == (128, 72)
+
+
+@pytest.mark.parametrize("has_rotation_property", [True, False])
+def test_missing_ffprobe_uses_versioned_pyav_display_matrix(tmp_path, monkeypatch, has_rotation_property):
+    source = tmp_path / "rotated.mov"
+    source.write_bytes(b"fixture")
+    ffprobe = Mock(side_effect=ExternalToolError("ffprobe executable not found on PATH"))
+    monkeypatch.setattr(ffmpeg, "probe_media", ffprobe)
+
+    class DisplayMatrix(bytes):
+        type = SimpleNamespace(name="DISPLAYMATRIX")
+
+    matrix = DisplayMatrix(pack("=9i", 0, -65536, 0, 65536, 0, 0, 0, 0, 1 << 30))
+    frame = SimpleNamespace(width=128, height=72, side_data=[matrix])
+    if has_rotation_property:
+        frame.rotation = 90
+    cover = SimpleNamespace(disposition=0x401)
+    alternate = SimpleNamespace(disposition=0)
+    motion = SimpleNamespace(
+        disposition=1, metadata={}, codec_context=SimpleNamespace(color_trc=1)
+    )
+    container = SimpleNamespace(
+        streams=SimpleNamespace(video=[cover, alternate, motion]),
+        duration=2_000_000, metadata={},
+        demux=Mock(return_value=[SimpleNamespace(decode=lambda: [frame])]),
+    )
+    open_video = Mock(return_value=nullcontext(container))
+    monkeypatch.setattr(ffmpeg, "av", SimpleNamespace(open=open_video, time_base=1_000_000))
+
+    adapter = FileVideoMetadataService()
+    facts = adapter.prepare(source, {})[3]
+    assert adapter.prepare(source, {})[3] == facts
+
+    assert facts == VideoMetadata(270, 128, 72, False, 2.0, "bt709")
+    container.demux.assert_called_once_with(motion)
+    open_video.assert_called_once()
+    ffprobe.assert_called_once()

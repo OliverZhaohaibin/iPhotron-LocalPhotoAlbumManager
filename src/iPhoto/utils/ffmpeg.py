@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import struct
 import subprocess
 import time
 from functools import lru_cache
@@ -25,6 +27,16 @@ _FFMPEG_LOG_LEVEL = "error"
 _FFPROBE_COMMAND_TIMEOUT_SECONDS = 15.0
 _FFMPEG_FRAME_COMMAND_TIMEOUT_SECONDS = 30.0
 _PYAV_FRAME_TIMEOUT_SECONDS = 30.0
+_AV_DISPOSITION_DEFAULT = 1 << 0
+_AV_DISPOSITION_ATTACHED_PICTURE = 1 << 10
+_AV_COLOR_TRANSFERS = {
+    1: "bt709",
+    5: "bt470bg",
+    6: "smpte170m",
+    13: "iec61966-2-1",
+    16: "smpte2084",
+    18: "arib-std-b67",
+}
 _VideoProbeKey = tuple[str, int, int, int, int, int]
 _LINUX_180_HINT_CACHE: dict[str, tuple[_VideoProbeKey, bool]] = {}
 _PROBE_LOCK = Lock()
@@ -547,13 +559,101 @@ def _video_probe_lease(key: _VideoProbeKey, cancelled=None):
                 _PROBE_INFLIGHT[key] = (lock, users - 1)
 
 
+def _pyav_display_matrix_rotation(frame) -> float | None:
+    for data in frame.side_data:
+        if data.type.name != "DISPLAYMATRIX":
+            continue
+        if hasattr(frame, "rotation"):
+            return frame.rotation
+        # Older PyAV versions expose the libav display matrix as a buffer.
+        a, b, _, c, d, _, _, _, _ = struct.unpack_from("=9i", data)
+        scale_x, scale_y = math.hypot(a, c), math.hypot(b, d)
+        if scale_x == 0 or scale_y == 0:
+            raise ValueError("Invalid PyAV video display matrix")
+        return -math.degrees(math.atan2(b / scale_y, a / scale_x))
+    return None
+
+
+def _probe_video_metadata_pyav(source: Path) -> VideoMetadata:
+    av_module = _load_av()
+    if av_module is None:
+        raise ExternalToolError("PyAV is unavailable")
+
+    cancelled = getattr(_PROBE_CONTEXT, "cancelled", None)
+    if cancelled is not None and cancelled():
+        raise InterruptedError("Media probe subscriber cancelled")
+    timeout = _FFPROBE_COMMAND_TIMEOUT_SECONDS
+    deadline = time.monotonic() + timeout
+    try:
+        with media_access.read(source), av_module.open(str(source), timeout=(timeout, timeout)) as container:
+            candidates = []
+            for stream in container.streams.video:
+                disposition = getattr(stream, "disposition", 0)
+                flags = getattr(disposition, "value", disposition)
+                if not flags & _AV_DISPOSITION_ATTACHED_PICTURE:
+                    candidates.append((bool(flags & _AV_DISPOSITION_DEFAULT), stream))
+            if not candidates:
+                raise ValueError("No playable PyAV video stream")
+            _, stream = max(candidates, key=lambda candidate: candidate[0])
+
+            # PyAV exposes the display matrix on decoded frames. Take one
+            # frame, with the same cancellation and timeout budget as ffprobe.
+            frame = None
+            for packet in container.demux(stream):
+                if cancelled is not None and cancelled():
+                    raise InterruptedError("Media probe subscriber cancelled")
+                if time.monotonic() >= deadline:
+                    raise ExternalToolTimeoutError("PyAV video metadata probe timed out")
+                frame = next(iter(packet.decode()), None)
+                if frame is not None:
+                    break
+            if time.monotonic() >= deadline:
+                raise ExternalToolTimeoutError("PyAV video metadata probe timed out")
+            if frame is None:
+                raise ValueError("No decoded PyAV video frame")
+
+            duration = container.duration / av_module.time_base if container.duration else None
+            if not duration and stream.duration and stream.time_base:
+                duration = float(stream.duration * stream.time_base)
+            rotation = _pyav_display_matrix_rotation(frame)
+            transfer = getattr(stream.codec_context, "color_trc", None)
+            return video_metadata_from_probe({
+                "format": {"duration": duration, "tags": container.metadata},
+                "streams": [{
+                    "codec_type": "video",
+                    "width": frame.width,
+                    "height": frame.height,
+                    "tags": stream.metadata,
+                    "color_transfer": _AV_COLOR_TRANSFERS.get(transfer, "unknown"),
+                    "side_data_list": (
+                        [{"side_data_type": "Display Matrix", "rotation": rotation}]
+                        if rotation is not None else []
+                    ),
+                }],
+            })
+    except av_module.FFmpegError as exc:
+        raise ExternalToolError("PyAV could not inspect video metadata") from exc
+
+
+def _probe_video_metadata_uncached(source: Path) -> VideoMetadata:
+    try:
+        return video_metadata_from_probe(probe_media(source))
+    except (ExternalToolError, ValueError, TypeError) as probe_error:
+        try:
+            return _probe_video_metadata_pyav(source)
+        except InterruptedError:
+            raise
+        except (ExternalToolError, OSError, ValueError, TypeError, struct.error) as fallback_error:
+            raise probe_error from fallback_error
+
+
 @lru_cache(maxsize=512)
 def _probe_video_rotation_info_cached(
     resolved_path: str, mtime_ns: int, size: int, ctime_ns: int = 0, device: int = 0, inode: int = 0,
 ) -> VideoMetadata:
     del mtime_ns, size, ctime_ns, device, inode
     # Failures are exceptions and therefore are never retained by lru_cache.
-    return video_metadata_from_probe(probe_media(Path(resolved_path)))
+    return _probe_video_metadata_uncached(Path(resolved_path))
 
 
 def probe_video_metadata(source: Path, *, cancelled: Callable[[], bool] | None = None) -> VideoMetadata:
@@ -567,7 +667,7 @@ def probe_video_metadata(source: Path, *, cancelled: Callable[[], bool] | None =
     try:
         if key is None:
             _PROBE_CONTEXT.cancelled = cancelled
-            result = video_metadata_from_probe(probe_media(source))
+            result = _probe_video_metadata_uncached(source)
             if cancelled is not None and cancelled():
                 raise InterruptedError("Media probe subscriber cancelled")
             return result
@@ -603,7 +703,7 @@ def probe_video_rotation_info(source: Path) -> tuple[int, int, int, bool]:
 
 def _probe_video_rotation_info_uncached(source: Path) -> tuple[int, int, int, bool]:
     try:
-        result = video_metadata_from_probe(probe_media(source))
+        result = _probe_video_metadata_uncached(source)
         return result.rotation_cw, result.raw_width, result.raw_height, result.linux_180_hint
     except (ExternalToolError, ValueError, TypeError, OverflowError):
         return (0, 0, 0, False)

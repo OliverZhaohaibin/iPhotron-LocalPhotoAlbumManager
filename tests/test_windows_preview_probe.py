@@ -38,3 +38,4 @@ def test_preview_handoffs_keep_current_content_and_transparent_corners(tmp_path)
     assert result["passed"] and not result["errors"]
     assert {sample["profile"] for sample in result["samples"]} == {"raw", "edited", "live_motion"}
     assert all(sample["matching_captures"] > 0 for sample in result["samples"])
+    assert all(sample["opening_checked"] for sample in result["samples"][1:])

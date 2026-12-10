@@ -14,6 +14,7 @@ from ....config import LONG_PRESS_THRESHOLD_MS
 from .gallery_scroll_controller import AssetScrollController, GalleryScrollController
 
 _IS_DARWIN = sys.platform == "darwin"
+_IS_WINDOWS = sys.platform == "win32"
 
 
 class AssetGrid(QListView):
@@ -305,10 +306,10 @@ class AssetGrid(QListView):
             self.requestPreview.emit(QModelIndex(self._pressed_index))
 
     def _should_suppress_preview_leave(self) -> bool:
-        if not _IS_DARWIN or not self._suppress_next_preview_leave:
-            return False
-        buttons = QApplication.mouseButtons()
-        return bool(buttons & Qt.MouseButton.LeftButton)
+        # Windows preview tools can change the hover target while the grid
+        # still receives the held press's mouse moves and eventual release.
+        suppress_leave = self._suppress_next_preview_leave if _IS_DARWIN else _IS_WINDOWS
+        return suppress_leave and bool(QApplication.mouseButtons() & Qt.MouseButton.LeftButton)
 
     def _schedule_visible_rows_update(self) -> None:
         if self.isVisible() and not self._update_timer.isActive():

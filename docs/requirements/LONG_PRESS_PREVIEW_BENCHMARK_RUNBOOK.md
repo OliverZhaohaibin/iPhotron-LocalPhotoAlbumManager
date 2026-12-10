@@ -136,10 +136,12 @@ the output to packaged evidence. Regenerate summaries and comparisons with:
   dispatch; it is not an isolated codec execution duration. `gpu_presented` uses
   `PreviewWindow.mediaPresented` after the actual reveal, not the earlier
   `mediaFirstFrameReady` content submission. The hold interval also starts at
-  reveal. Windows first waits for current content and an additional active-surface
-  composition with its native popup at zero opacity, preserving Gallery and
-  transparent corners. Older baselines without `mediaPresented` retain their
-  first-frame observation. Submission is not an OS compositor scanout fence.
+  reveal. A preview that ends during the hold fails the sample even if it
+  already presented a first frame. Windows first waits for current content and
+  an additional active-surface composition with its native popup at zero
+  opacity, preserving Gallery and transparent corners. Older baselines without
+  `mediaPresented` retain their first-frame observation. Submission is not an
+  OS compositor scanout fence.
 - Per-sample FPS uses distinct submitted content serials. Paused/retained-frame
   redraws do not count as new frames. Very short clips and VFR require separate
   interpretation; never discard slow samples to improve the percentiles.
@@ -199,10 +201,12 @@ validation; record every unavailable platform as `pending_manual_validation`.
 Run the production popup against three synthetic solid-color motion sources on
 light, dark and colored backdrops. This exercises raw, edited and Live Motion
 presentation transactions; use the Gallery manifest for actual Live Photo pairing
-and gestures. The probe samples desktop pixels during the hidden/reveal/playback
-phases, compares all four cutouts against the cached shadow composited over the
-known backdrop, and checks closed source/sink/frame/texture ownership. Fixed 1x1
-placeholder textures are excluded from source-sized texture accounting.
+and gestures. The probe alternates thumbnail colors, positions and video aspect
+ratios to catch retained window pixels before the first repaint. It also samples
+desktop pixels during handoff and playback, compares all four cutouts against the
+cached shadow composited over the known backdrop, and checks closed
+source/sink/frame/texture ownership. Fixed 1x1 placeholder textures are excluded
+from source-sized texture accounting.
 
 ```powershell
 ..\.venv\Scripts\python.exe tools/windows_preview_probe.py `

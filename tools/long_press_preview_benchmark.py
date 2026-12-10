@@ -131,11 +131,18 @@ def summarize(paths):
             overlap = max(0, min(stages["trigger"], stages["decoded_frame"]) - stages["source_set"])
             values["pretrigger_media_preparation"].append(overlap)
             decoded_before_trigger += int(stages["decoded_frame"] < stages["trigger"])
-        if "sample_started" in stages and not is_presented:
-            if "trigger" in stages:
+        if "sample_started" in stages:
+            closed_before_release = (
+                is_presented and "closed" in stages and "release" in stages
+                and stages["closed"] < stages["release"]
+            )
+            if closed_before_release or "ended_before_release" in stages:
                 failures += 1
-            else:
-                cancelled += 1
+            elif not is_presented:
+                if "trigger" in stages:
+                    failures += 1
+                else:
+                    cancelled += 1
         if len(frames) >= 3 and frames[-1] > frames[0]:
             fps.append((len(frames) - 1) * 1000 / (frames[-1] - frames[0]))
     return dict(

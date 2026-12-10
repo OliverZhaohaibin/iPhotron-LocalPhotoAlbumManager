@@ -582,6 +582,9 @@ class PreviewBenchmarkHarness(QObject):
     def _release(self):
         if self.active is None:
             return
+        if self.presented and (not self.grid._long_press_active or not self.controller._active):
+            self.failures += 1
+            event("ended_before_release", self.generation)
         if self.presented and self.plan.get("capture_frames"):
             window = getattr(self.controller, "_preview_window", None)
             popup = getattr(window, "_rhi_popup", None)

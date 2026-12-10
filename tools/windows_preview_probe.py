@@ -132,6 +132,13 @@ def run(output: Path, repetitions: int, hold_ms: int) -> int:
             painter = QPainter(self)
             painter.fillRect(self.rect(), self.color)
 
+    class ObservedPreview(PreviewWindow):
+        def _show_feedback_host(self):
+            opening = self._feedback_host is self and not self.isVisible()
+            super()._show_feedback_host()
+            if opening:
+                capture_opening()
+
     app = QApplication([])
     if app.platformName() != "windows":
         raise RuntimeError("Offscreen/minimal platforms cannot validate desktop composition")
@@ -151,13 +158,45 @@ def run(output: Path, repetitions: int, hold_ms: int) -> int:
         )
     )
     host.show()
-    window = PreviewWindow(host)
+    window = ObservedPreview(host)
     samples, errors, snapshots = [], [], []
     state = {"generation": 0, "revealed": False, "finished": False}
     backgrounds = ("#f5f0d0", "#262b38", "#bfa36b")
+    thumbnails = ((255, 0, 255), (0, 255, 255), (255, 255, 0))
 
     def fail(reason, **details):
         errors.append(dict(generation=state["generation"], reason=reason, **details))
+
+    def capture_opening():
+        generation = state["generation"]
+        if generation < 2 or state["opening_checked"]:
+            return
+        state["opening_checked"] = True
+
+        # Give the compositor time to display a retained window image while
+        # the GUI thread is still inside show and has not serviced its repaint.
+        time.sleep(0.05)
+        rect = host.geometry()
+        record, image = capture_visible_regions(rect, [host.screen()])[0]
+        if (
+            image is None or record["status"] != "captured"
+            or record["capture_rect_global"] != list(rect.getRect())
+        ):
+            fail("incomplete_opening_capture", capture=record)
+            return
+
+        previous = (generation - 2) % len(thumbnails)
+        stride = max(1, round(12 * record["dpr"]))
+        for y in range(stride, image.height(), stride):
+            for x in range(stride, image.width(), stride):
+                rgb = image.pixelColor(x, y).getRgb()[:3]
+                if (
+                    pixel_error(rgb, thumbnails[previous]) <= 8
+                    or dominant_channel(rgb) == previous
+                ):
+                    fail("previous_preview_visible_at_open", observed=rgb)
+                    image.save(str(output / f"opening-{generation:03d}.png"))
+                    return
 
     def snapshot():
         popup = window._rhi_popup
@@ -211,7 +250,9 @@ def run(output: Path, repetitions: int, hold_ms: int) -> int:
         channel = dominant_channel(center)
         opacity = popup.windowOpacity()
         if opacity == 0.0:
-            expected = (255, 0, 255) if window._feedback_painted else host.color.getRgb()[:3]
+            expected = (
+                thumbnails[state["channel"]] if window._feedback_painted else host.color.getRgb()[:3]
+            )
             if pixel_error(center, expected) > 8:
                 fail("visible_media_before_reveal", observed=center)
         elif channel is not None and channel != state["channel"]:
@@ -301,6 +342,7 @@ def run(output: Path, repetitions: int, hold_ms: int) -> int:
                 background=host.color.name(),
                 reveal_ms=state["reveal_ms"],
                 matching_captures=state["matching_captures"],
+                opening_checked=state["opening_checked"],
             )
         )
         if len(samples) % 10 == 0:
@@ -354,10 +396,11 @@ def run(output: Path, repetitions: int, hold_ms: int) -> int:
             matching_captures=0,
             errors_at_start=len(errors),
             failure_saved=False,
+            opening_checked=False,
         )
         placeholder = QPixmap(320, 240)
-        placeholder.fill(QColor("magenta"))
-        center = host.mapToGlobal(host.rect().center())
+        placeholder.fill(QColor(*thumbnails[index]))
+        center = host.mapToGlobal(host.rect().center() + QPoint(80 * (index - 1), 0))
         window.show_placeholder(
             placeholder,
             QRect(center.x() - 40, center.y() - 40, 80, 80),

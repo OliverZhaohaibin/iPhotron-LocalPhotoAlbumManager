@@ -12,7 +12,7 @@ pytest.importorskip(
 )
 
 from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QRect, QSize, Qt, Signal
-from PySide6.QtGui import QWheelEvent
+from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QWheelEvent
 from PySide6.QtWidgets import QApplication, QWidget
 
 from iPhoto.gui.ui.widgets.preview_window import (
@@ -651,6 +651,77 @@ def test_windows_queued_render_failure_cannot_fail_next_request(qapp, windows_pr
     popup._video_area.renderer.renderFailed.emit()
     qapp.processEvents()
     failure.assert_called_once_with()
+
+
+def test_windows_feedback_starts_at_anchor_with_stale_hidden_native_position(qapp, monkeypatch):
+    from iPhoto.gui.ui.widgets import preview_window as module
+
+    monkeypatch.setattr(module, "sys", SimpleNamespace(platform="win32"))
+    window = PreviewWindow()
+    anchor = QRect(180, 160, 80, 60)
+    window.show_placeholder(None, anchor, request_generation=1, defer_show=True)
+    old_origin = window.geometry().topLeft() + QPoint(80, 140)
+
+    def map_from_global(point):
+        origin = old_origin if window.isHidden() else window.geometry().topLeft()
+        return point - origin
+
+    monkeypatch.setattr(window, "mapFromGlobal", map_from_global)
+    window.activate_preview(1)
+
+    assert window._placeholder.geometry().translated(window.geometry().topLeft()) == anchor
+    assert window._placeholder.geometry() == window._feedback_rect(window).toAlignedRect()
+
+
+def test_windows_feedback_reveal_rejects_an_earlier_request_paint(qapp, monkeypatch):
+    from iPhoto.gui.ui.widgets import preview_window as module
+
+    monkeypatch.setattr(module, "sys", SimpleNamespace(platform="win32"))
+    window = PreviewWindow()
+    window._placeholder.painted.disconnect(window._placeholder_painted)
+    window.show_placeholder(None, request_generation=1, defer_show=True)
+    window.activate_preview(1)
+    window._placeholder_painted()
+    assert window.windowOpacity() == 0.0 and not window._feedback_painted
+
+    window.close_preview(False)
+    window.show_placeholder(None, request_generation=2, defer_show=True)
+    window.activate_preview(2)
+    qapp.processEvents()
+    assert window.windowOpacity() == 0.0 and not window._feedback_painted
+
+    window._placeholder_painted()
+    assert window.windowOpacity() == 0.0 and not window._feedback_painted
+    qapp.processEvents()
+    assert window.windowOpacity() == 1.0 and window._feedback_painted
+
+
+@pytest.mark.parametrize("thumbnail_size", [QSize(240, 80), QSize(80, 240)])
+def test_windows_feedback_paints_centered_thumbnail_crop_at_high_dpi(
+    qapp, monkeypatch, thumbnail_size
+):
+    from iPhoto.gui.ui.widgets import preview_window as module
+
+    monkeypatch.setattr(module, "sys", SimpleNamespace(platform="win32"))
+    thumbnail = QPixmap(thumbnail_size)
+    thumbnail.fill(QColor("red"))
+    center_crop = QRect(0, 0, 80, 80)
+    center_crop.moveCenter(thumbnail.rect().center())
+    painter = QPainter(thumbnail)
+    painter.fillRect(center_crop, QColor("lime"))
+    painter.end()
+    thumbnail.setDevicePixelRatio(2.0)
+    placeholder = module._PreviewPlaceholder()
+    placeholder.resize(100, 100)
+    placeholder.pixmap = thumbnail
+
+    image = QImage(250, 250, QImage.Format.Format_ARGB32_Premultiplied)
+    image.setDevicePixelRatio(2.5)
+    image.fill(Qt.GlobalColor.transparent)
+    placeholder.render(image)
+
+    assert image.pixelColor(50, 50) == QColor("lime")
+    assert image.pixelColor(200, 200) == QColor("lime")
 
 
 def test_windows_feedback_is_visible_while_gpu_waits_and_handoff_waits_for_animation(qapp, windows_preview):

@@ -588,20 +588,33 @@ class _PreviewPlaceholder(QWidget):
         )
         painter.setClipPath(path)
         painter.fillRect(self.rect(), QColor(18, 18, 22))
-        if self.pixmap is not None and not self.pixmap.isNull():
-            pixmap = self.pixmap.scaled(
-                self.size() * self.devicePixelRatioF(),
-                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-            pixmap.setDevicePixelRatio(self.devicePixelRatioF())
-            size = pixmap.deviceIndependentSize()
-            painter.drawPixmap(
-                QPoint(
-                    int((self.width() - size.width()) / 2), int((self.height() - size.height()) / 2)
-                ),
-                pixmap,
-            )
+        pixmap = self.pixmap
+        if pixmap is not None and not pixmap.isNull():
+            if sys.platform == "win32":
+                # Scale a centered crop directly into the backing store. A
+                # full-size temporary pixmap is costly on every high-DPI paint.
+                target = QRectF(self.rect())
+                source = QRectF(pixmap.rect())
+                crop_size = target.size().scaled(source.size(), Qt.AspectRatioMode.KeepAspectRatio)
+                crop = QRectF(source.topLeft(), crop_size)
+                crop.moveCenter(source.center())
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+                painter.drawPixmap(target, pixmap, crop)
+            else:
+                scaled = pixmap.scaled(
+                    self.size() * self.devicePixelRatioF(),
+                    Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                scaled.setDevicePixelRatio(self.devicePixelRatioF())
+                size = scaled.deviceIndependentSize()
+                painter.drawPixmap(
+                    QPoint(
+                        int((self.width() - size.width()) / 2),
+                        int((self.height() - size.height()) / 2),
+                    ),
+                    scaled,
+                )
 
         painter.end()
         self.painted.emit()
@@ -892,6 +905,10 @@ class PreviewWindow(QWidget):
             placeholder.show()
             placeholder.raise_()
             if not host.isVisible():
+                if host is self and sys.platform == "win32" and not self._feedback_painted:
+                    # Windows can composite this tool's retained bitmap as soon
+                    # as it is shown, before Qt paints the new thumbnail.
+                    self.setWindowOpacity(0.0)
                 host.show()
                 host.raise_()
 
@@ -905,7 +922,14 @@ class PreviewWindow(QWidget):
         anchor = self._anchor_rect
         if anchor is None:
             return target
-        start = QRectF(host.mapFromGlobal(anchor.topLeft()), anchor.size())
+        if sys.platform == "win32":
+            # A hidden Windows popup's native position can still belong to the
+            # previous preview after move(). Use the new logical window origin
+            # for both the thumbnail and its shadow from the first paint.
+            start_pos = anchor.topLeft() - host.geometry().topLeft()
+        else:
+            start_pos = host.mapFromGlobal(anchor.topLeft())
+        start = QRectF(start_pos, anchor.size())
         t = self._animation_progress
         return QRectF(start.x() + (target.x() - start.x()) * t,
                       start.y() + (target.y() - start.y()) * t,
@@ -935,9 +959,23 @@ class PreviewWindow(QWidget):
         if (not self._feedback_started or self._feedback_painted or not self._activated
                 or self._closing_generation is not None):
             return
-        self._feedback_painted = True
-        preview_event("placeholder_visible", self._request_generation)
-        self._maybe_start_gpu()
+        generation, epoch = self._request_generation, self._animation_epoch
+        needs_reveal = self._feedback_host is self and self.windowOpacity() == 0.0
+
+        def publish() -> None:
+            if self._feedback_painted or not self._animation_is_current(generation, epoch):
+                return
+            if needs_reveal:
+                self.setWindowOpacity(1.0)
+            self._feedback_painted = True
+            preview_event("placeholder_visible", generation)
+            self._maybe_start_gpu(after_feedback_flush=needs_reveal)
+
+        if needs_reveal:
+            # The child's paint signal precedes Qt's flush to the native window.
+            QTimer.singleShot(0, self, publish)
+        else:
+            publish()
 
     def _finish_animation(self, generation: int, epoch: int) -> None:
         if not self._animation_is_current(generation, epoch):
@@ -953,7 +991,7 @@ class PreviewWindow(QWidget):
         if self._gpu_ready_generation == generation:
             self._gpu_presented(generation)
 
-    def _maybe_start_gpu(self) -> None:
+    def _maybe_start_gpu(self, *, after_feedback_flush: bool = False) -> None:
         popup = self._rhi_popup
         if (not self._activated or self._closing_generation is not None
                 or self._prepared is None or popup is None or not self._using_rhi_popup):
@@ -974,7 +1012,7 @@ class PreviewWindow(QWidget):
             if self._feedback_host is popup:
                 popup._video_area.show()
             popup.activate_preview()
-        if self._feedback_started:
+        if self._feedback_started and not after_feedback_flush:
             QTimer.singleShot(0, start)
         else:
             start()
@@ -1429,6 +1467,8 @@ class PreviewWindow(QWidget):
             self._feedback_host.hide()
         self._stop_animation()
         self.hide()
+        if sys.platform == "win32" and self.windowOpacity() == 0.0:
+            self.setWindowOpacity(1.0)
         generation = self._request_generation
         self._prepared = self._transaction = None
         self._activated = False

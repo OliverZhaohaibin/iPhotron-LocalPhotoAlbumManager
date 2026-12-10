@@ -62,6 +62,22 @@ def test_comparison_retains_category_and_percentiles(tmp_path):
     )
 
 
+def test_preview_closed_while_held_fails_even_after_the_first_frame(tmp_path):
+    path = tmp_path / "events.jsonl"
+    _events(path)
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    records.extend([
+        dict(stage="preview_benchmark_request_bound", generation=1, monotonic_ms=1,
+             details={"request_generation": 7}),
+        dict(stage="preview_closed", generation=7, monotonic_ms=250, details={}),
+    ])
+    path.write_text("\n".join(json.dumps(record) for record in records))
+
+    summary = summarize([path])
+    assert summary["diagnostics"]["failed"] == 1
+    assert not validate(summary, minimum_samples=1)["passed"]
+
+
 def test_manifest_rejects_source_escape(tmp_path):
     path = tmp_path / "manifest.json"
     path.write_text(json.dumps({"samples": [{"path": "../production.mov"}]}))

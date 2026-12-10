@@ -79,6 +79,15 @@
   an additional active-surface composition have been submitted. Rapid A/B/A,
   close during the pending reveal, and resource recovery must not expose old
   content. The existing alpha/rounded clipping and GPU stacking flags remain.
+- On Windows, hold the left button over the same tile through the thumbnail
+  animation and video playback. Release to verify the close delay, then repeat
+  and drag to another tile to verify cancellation.
+- Hold partially visible media tiles at both vertical edges of the Gallery.
+  The viewport stays in place during the hold. Scrolling the Gallery with the
+  wheel or scrollbar cancels the preview.
+- Alternate distinct landscape and portrait videos at different Gallery positions
+  on Windows. The thumbnail animation starts at the pressed tile. Reject any
+  opening frame that shows the previous thumbnail or its position and size.
 - Check all four corners on light, dark and colored backgrounds at 100%, 125%,
   150% and 200% scale, for raw/edited video and Live Photo. Include pending,
   first reveal, playback, resize and raster fallback. Reject opaque corner

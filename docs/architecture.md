@@ -957,6 +957,11 @@ playback. Confirmation promotes that same source/sink generation rather than
 loading it again. Speculative cancellation releases it immediately; confirmed
 release retains the existing 150 ms close delay. Cached source-revision changes,
 model resets, library epochs and session replacement retire the request.
+While the left button is held, Windows hover changes from the preview tools
+keep the confirmed gesture active. Dragging off the tile still cancels it.
+During a video or Live Photo press, Gallery keeps the tile in place when Qt
+requests delayed alignment. Moving the viewport with the scrollbar or wheel
+cancels the preview.
 
 Confirmation starts a 120 ms cached-thumbnail animation independently of media
 readiness. Windows uses a lightweight thumbnail tool and a stable-size GPU tool;
@@ -970,7 +975,11 @@ Neither animation reparents QRhi widgets or resizes an
 active GPU surface each tick. Video handoff waits for animation completion and
 matching content submission. Thumbnail paint is never a video presentation.
 
-On Windows the GPU tool remains at zero window opacity. Current-generation
+On Windows the thumbnail starts at the pressed tile using the tool's logical
+geometry. The native tool opens at zero opacity. The current thumbnail paint
+queues the reveal for the next event-loop turn so Qt can flush its backing store.
+
+The Windows GPU tool also opens at zero window opacity. Current-generation
 content submission arms a reveal only in the next event-loop turn; a further
 active-surface composition must complete before opacity becomes one. Request,
 popup and surface identities and transition epochs reject stale callbacks,

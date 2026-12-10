@@ -723,3 +723,35 @@ def test_raster_late_paint_and_error_cannot_revive_released_preview(qapp):
         failed.assert_not_called()
     finally:
         window.close()
+
+
+def test_gpu_failure_before_multimedia_completion_keeps_thumbnail_host(qapp):
+    window = PreviewWindow()
+    popup = QWidget()
+    area = SimpleNamespace(_runtime_ready=False, has_video=Mock(return_value=False),
+                           stop=Mock(), hide=Mock())
+    popup._video_area = area
+    window._rhi_popup = window._feedback_host = popup
+    window._prepared = _prepared_video()
+    window._fallback = Mock()
+    try:
+        window._gpu_failure()
+        area.stop.assert_not_called()
+        window._fallback.assert_called_once()
+        assert window._rhi_popup is popup
+    finally:
+        window.close()
+        popup.close()
+
+
+def test_macos_unexposed_speculation_can_rebind_before_native_profile_activation():
+    popup = _make_rhi_popup_for_show()
+    with patch("iPhoto.gui.ui.widgets.preview_window.sys.platform", "darwin"):
+        assert not popup._prepare_video_area_for_profile("raw")
+        assert popup._active_render_profile is None
+        assert not popup._prepare_video_area_for_profile("edited")
+        assert popup._active_render_profile is None
+        _RhiPreviewPopup.activate_preview(popup)
+        assert popup._active_render_profile == "edited"
+        with pytest.raises(RuntimeError, match="fresh native popup shell"):
+            popup._prepare_video_area_for_profile("raw")

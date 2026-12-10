@@ -14,6 +14,7 @@ from typing import Mapping, Optional
 
 from PySide6.QtCore import (
     QEasingCurve,
+    QCoreApplication,
     QEvent,
     QObject,
     QPointF,
@@ -23,7 +24,9 @@ from PySide6.QtCore import (
     QTimer,
     QUrl,
     Signal,
+    Slot,
 )
+from shiboken6 import isValid
 from PySide6.QtGui import (
     QColor,
     QCursor,
@@ -145,6 +148,21 @@ def get_linux_180_prerotate_hint(*args, **kwargs):
     return _get_linux_180_prerotate_hint(*args, **kwargs)
 
 
+class _VideoFrameDelivery(QObject):
+    """Give queued frames a GUI QObject context that can be retired before unload."""
+
+    def __init__(self, owner, generation: int):
+        super().__init__(owner)
+        self.owner_ref = weakref.ref(owner)
+        self.generation = generation
+
+    @Slot("QVideoFrame")
+    def deliver(self, frame):
+        owner = self.owner_ref() if self.owner_ref is not None else None
+        if owner is not None and isValid(owner):
+            owner._queue_video_frame(frame, generation=self.generation)
+
+
 class VideoArea(QWidget):
     """Present a video surface with auto-hiding playback controls.
 
@@ -204,6 +222,7 @@ class VideoArea(QWidget):
         self._preview_decoder_started = False
         self._preview_first_valid_generation = None
         self._preview_notified_generation = None
+        self._preview_timestamp_error_generation = None
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         # Prevent the WA_TranslucentBackground cascade from the main window
         # from making the video surface transparent.
@@ -280,6 +299,7 @@ class VideoArea(QWidget):
         self._accept_video_frames = False
         self._video_output_attached = False
         self._video_frame_handler = None
+        self._video_frame_delivery = None
         self._error_occurred_handler = None
         self._diag_queued_frame_count = 0
         self._diag_presented_frame_count = 0
@@ -905,6 +925,9 @@ class VideoArea(QWidget):
         self._profile_request_generation = int(request_generation)
         for surface in (self._renderer, self._edit_viewer):
             surface._profile_request_generation = int(request_generation)
+            render_backend = getattr(surface, "_renderer", None)
+            if render_backend is not None:
+                render_backend._profile_request_generation = int(request_generation)
         load_started = time.perf_counter()
         prev_source = self._current_source
         previous_duration_ms = self._current_duration_ms
@@ -1168,6 +1191,8 @@ class VideoArea(QWidget):
         """Invalidate queued frames and release every downstream frame owner."""
 
         self._media_generation += 1
+        self._preview_timestamp_error_generation = None
+        self._retire_video_frame_delivery()
         self._preview_notified_generation = None
         self._preview_decoder_started = False
         self._preview_priming_generation = None
@@ -1213,15 +1238,21 @@ class VideoArea(QWidget):
             except (RuntimeError, TypeError):
                 pass
 
+        owner_ref = weakref.ref(self)
+
         def _handle_position(position: int, *, bound_generation: int = generation) -> None:
-            self._on_position_changed(position, media_generation=bound_generation)
+            owner = owner_ref()
+            if owner is not None and isValid(owner):
+                owner._on_position_changed(position, media_generation=bound_generation)
 
         def _handle_status(
             status: QMediaPlayer.MediaStatus,
             *,
             bound_generation: int = generation,
         ) -> None:
-            self._on_media_status_changed(status, media_generation=bound_generation)
+            owner = owner_ref()
+            if owner is not None and isValid(owner):
+                owner._on_media_status_changed(status, media_generation=bound_generation)
 
         self._position_changed_handler = _handle_position
         self._media_status_changed_handler = _handle_status
@@ -1282,21 +1313,26 @@ class VideoArea(QWidget):
     def _bind_video_sink_generation(self, generation: int) -> None:
         """Bind sink delivery to one media generation so old queued calls expire."""
 
+        self._retire_video_frame_delivery()
+        delivery = _VideoFrameDelivery(self, generation)
+        self._video_frame_delivery = delivery
+        self._video_frame_handler = delivery.deliver
+        self._video_sink.videoFrameChanged.connect(
+            self._video_frame_handler, Qt.ConnectionType.QueuedConnection)
+
+    def _retire_video_frame_delivery(self) -> None:
         previous = self._video_frame_handler
         if previous is not None:
             try:
                 self._video_sink.videoFrameChanged.disconnect(previous)
             except (RuntimeError, TypeError):
                 pass
-
-        def _handle_frame(frame, *, bound_generation: int = generation) -> None:
-            self._queue_video_frame(frame, generation=bound_generation)
-
-        self._video_frame_handler = _handle_frame
-        self._video_sink.videoFrameChanged.connect(
-            _handle_frame,
-            Qt.ConnectionType.QueuedConnection,
-        )
+        self._video_frame_handler = None
+        delivery, self._video_frame_delivery = self._video_frame_delivery, None
+        if delivery is not None:
+            delivery.owner_ref = None
+            QCoreApplication.removePostedEvents(delivery, QEvent.Type.MetaCall)
+            delivery.deleteLater()
 
     def _attach_video_output(self) -> None:
         if self._video_output_attached:
@@ -1342,7 +1378,16 @@ class VideoArea(QWidget):
             pts = frame.startTime()
             if self._trim_in_ms > 0 and pts < 0:
                 self._player.pause()
-                self._on_error_occurred(None, "Cannot verify the trimmed preview frame timestamp.")
+                if self._preview_timestamp_error_generation != frame_generation:
+                    self._preview_timestamp_error_generation = frame_generation
+                    owner_ref = weakref.ref(self)
+                    def report():
+                        owner = owner_ref()
+                        if owner is not None and isValid(owner) and owner._media_generation == frame_generation:
+                            owner._on_error_occurred(None, "Cannot verify the trimmed preview frame timestamp.")
+                    # Let the sink callback release its QVideoFrame argument before
+                    # an error consumer unloads the decoder (especially on Windows).
+                    QTimer.singleShot(0, report)
                 return
             if pts >= 0 and (pts < self._trim_in_ms * 1000 or (
                 self._trim_out_ms > self._trim_in_ms and pts >= self._trim_out_ms * 1000
@@ -1707,9 +1752,11 @@ class VideoArea(QWidget):
             except (RuntimeError, TypeError):
                 pass
 
+        owner_ref = weakref.ref(self)
         def handle(error, message, *, bound_generation=generation):
-            if bound_generation == self._media_generation:
-                self._on_error_occurred(error, message)
+            owner = owner_ref()
+            if owner is not None and isValid(owner) and bound_generation == owner._media_generation:
+                owner._on_error_occurred(error, message)
 
         self._error_occurred_handler = handle
         self._player.errorOccurred.connect(handle)

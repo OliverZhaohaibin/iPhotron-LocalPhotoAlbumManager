@@ -234,3 +234,15 @@ def test_active_source_revision_change_releases_only_its_current_lease(qapp, tmp
     w.close_preview.assert_called_with(False)
     c.shutdown()
     qapp.processEvents()
+
+
+def test_preview_can_use_the_visible_cached_micro_thumbnail(qapp):
+    from PySide6.QtGui import QImage
+    model = QStandardItemModel()
+    model.appendRow(QStandardItem("video"))
+    image = QImage(16, 12, QImage.Format.Format_RGB32)
+    image.fill(0)
+    model.full_thumbnail = lambda *_: None
+    model.tile_snapshot = lambda *_: SimpleNamespace(full_pixmap=None, micro_image=image)
+    thumbnail = PreviewController._cached_thumbnail(model.index(0, 0))
+    assert thumbnail.size() == image.size()

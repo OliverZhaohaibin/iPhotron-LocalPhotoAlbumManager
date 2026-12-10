@@ -7,11 +7,13 @@ from dataclasses import replace
 import os
 import logging
 import sys
+import weakref
 from typing import Callable, Mapping, Optional
 
 from PySide6.QtCore import QEasingCurve, QVariantAnimation, QEvent, QObject, QPoint, QRect, QRectF, QSize, QSizeF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
+    QGuiApplication,
     QPainter,
     QPainterPath,
     QPen,
@@ -351,6 +353,8 @@ class _RhiPreviewPopup(QWidget):
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
+        self._profile_scope = "long_press_preview"
+        self._profile_request_generation = 0
         self._corner_radius = PREVIEW_WINDOW_CORNER_RADIUS
         self._shadow_padding = _RHI_PREVIEW_SHADOW_PADDING
         default_height = max(1, int(PREVIEW_WINDOW_DEFAULT_WIDTH * 9 / 16))
@@ -378,6 +382,7 @@ class _RhiPreviewPopup(QWidget):
         for target in (self, self._shadow_frame, self._content_frame):
             target.installEventFilter(self._wheel_guard)
         self._active_render_profile: str | None = None
+        self._prepared_render_profile: str | None = None
         self._video_area = self._create_video_area()
         self._set_rounding_mode()
         self.resize_preview(self._content_size)
@@ -415,6 +420,8 @@ class _RhiPreviewPopup(QWidget):
         self, source: Path, *, adjustments, trim_range_ms, adjusted_preview,
         presentation_state: VideoPresentationState | None = None, speculative: bool = True,
     ) -> None:
+        if presentation_state is not None:
+            self._profile_request_generation = presentation_state.generation
         self._video_area.complete_runtime()
         self._video_area.set_muted(PREVIEW_WINDOW_MUTED)
         self._video_area.set_viewport_fill_enabled(True)
@@ -449,7 +456,9 @@ class _RhiPreviewPopup(QWidget):
         # Loading/seek is asynchronous even for an already confirmed request.
         self._video_area.prepare_preview_frame()
 
+    @profiled_render_stage("native_popup_show")
     def activate_preview(self) -> None:
+        self._active_render_profile = self._prepared_render_profile
         self.show()
         self.raise_()
         self._video_area.activate_preview_playback()
@@ -502,7 +511,10 @@ class _RhiPreviewPopup(QWidget):
         )
         if should_rebuild:
             raise RuntimeError("Preview profile transition requires a fresh native popup shell")
-        self._active_render_profile = profile
+        # A speculative source has no native rendering profile until its surface
+        # is activated. Rebinding an unexposed shell does not switch Metal
+        # surfaces and avoids constructing/deleting QRhi trees on ordinary clicks.
+        self._prepared_render_profile = profile
         return should_rebuild
 
     def _create_video_area(self) -> VideoArea:
@@ -724,6 +736,15 @@ class PreviewWindow(QWidget):
         self._first_frame_timer.start()
         self.prepare_preview(prepared, transaction, speculative=False)
 
+    def update_thumbnail(self, pixmap: QPixmap, generation: int) -> None:
+        if generation != self._request_generation or self._closing_generation is not None:
+            return
+        self._placeholder.pixmap = pixmap
+        self._placeholder.update()
+        if self._rhi_popup is not None:
+            self._rhi_popup._cover.pixmap = pixmap
+            self._rhi_popup._cover.update()
+
     def activate_preview(self, generation: int) -> None:
         if generation != self._request_generation or self._closing_generation is not None:
             return
@@ -823,10 +844,12 @@ class PreviewWindow(QWidget):
         self._feedback_started = True
         self._animation_complete = False
         self._animation_progress = 0.0
-        if sys.platform == "darwin":
+        if (sys.platform == "darwin" and not self._gpu_failed
+                and os.environ.get("IPHOTO_PREVIEW_BACKEND", "auto").lower() != "raster"):
             # This is the only native tool shown for the gesture. All QRhi
             # children already have their final parents, but remain hidden.
-            if self._prepared is None and self._rhi_popup is not None:
+            if (self._prepared is None and self._rhi_popup is not None
+                    and self._rhi_popup._active_render_profile is not None):
                 # Unknown metadata cannot choose a previously bound profile.
                 # Retire its hidden shell before showing the unbound replacement.
                 previous = self._rhi_popup
@@ -868,8 +891,9 @@ class PreviewWindow(QWidget):
             placeholder = host._cover if host is self._rhi_popup else self._placeholder
             placeholder.show()
             placeholder.raise_()
-            host.show()
-            host.raise_()
+            if not host.isVisible():
+                host.show()
+                host.raise_()
 
     def _advance_animation(self, value) -> None:
         self._animation_progress = float(value)
@@ -980,43 +1004,29 @@ class PreviewWindow(QWidget):
         if self._rhi_popup is None:
             popup = _RhiPreviewPopup(self.parentWidget())
             self._rhi_popup = popup
+            popup.installEventFilter(self)
             if self._feedback_enabled:
                 popup._shadow_cache = self._shadow_cache
             popup._cover = _PreviewPlaceholder(popup._content_frame)
-            popup._cover.painted.connect(lambda: self._placeholder_painted()
-                                        if popup is self._rhi_popup else None)
+            popup._cover.painted.connect(self._popup_callback(popup, "_placeholder_painted", False))
             prepared_signal = getattr(popup._video_area, "mediaFramePrepared", None)
             if prepared_signal is not None:
-                prepared_signal.connect(lambda generation: self._maybe_start_gpu()
-                    if popup is self._rhi_popup and generation == self._request_generation else None)
+                prepared_signal.connect(self._popup_callback(popup, "_frame_prepared"))
             if self._requires_gpu_reveal_barrier:
                 popup._video_area.surfaceFrameSubmitted.connect(
-                    lambda generation, serial: self._on_gpu_content_submitted(
-                        popup, generation, serial
-                    )
-                )
+                    self._popup_callback(popup, "_on_gpu_content_submitted"))
                 popup._video_area.surfaceCompositionSubmitted.connect(
-                    lambda: self._on_gpu_composition_submitted(popup)
-                )
+                    self._popup_callback(popup, "_on_gpu_composition_submitted"))
                 popup._video_area.surfaceInvalidated.connect(
-                    lambda generation, serial: self._on_gpu_surface_invalidated(
-                        popup, generation, serial
-                    )
-                )
+                    self._popup_callback(popup, "_on_gpu_surface_invalidated"))
             else:
                 popup._video_area.mediaFirstFrameReady.connect(
-                    lambda generation: self._gpu_presented(generation)
-                    if popup is self._rhi_popup else None
-                )
+                    self._popup_callback(popup, "_gpu_presented", False))
             popup._video_area.mediaLoadFailed.connect(
-                lambda path, message: self._media_failed(path, message)
-                if popup is self._rhi_popup else None
-            )
-            popup.displaySizeChanged.connect(self._on_native_size_changed)
+                self._popup_callback(popup, "_media_failed", False))
+            popup.displaySizeChanged.connect(self._popup_callback(popup, "_on_native_size_changed", False))
             for surface in (popup._video_area.renderer, popup._video_area.edit_viewer):
-                surface.renderFailed.connect(
-                    lambda: self._queue_gpu_failure(popup),
-                )
+                surface.renderFailed.connect(self._popup_callback(popup, "_queue_gpu_failure"))
         if self._requires_gpu_reveal_barrier:
             self._begin_gpu_reveal(self._rhi_popup)
         self._rhi_popup._cover.pixmap = self._placeholder.pixmap
@@ -1029,6 +1039,27 @@ class PreviewWindow(QWidget):
         else:
             self._rhi_popup._cover.show()
             self._rhi_popup._cover.raise_()
+
+    def _popup_callback(self, popup, method_name: str, include_popup: bool = True):
+        owner_ref, popup_ref = weakref.ref(self), weakref.ref(popup)
+        def invoke(*args):
+            owner, shell = owner_ref(), popup_ref()
+            if owner is None or shell is None or shell is not owner._rhi_popup:
+                return
+            method = getattr(owner, method_name)
+            return method(shell, *args) if include_popup else method(*args)
+        return invoke
+
+    def _frame_prepared(self, popup, generation: int) -> None:
+        if popup is self._rhi_popup and generation == self._request_generation:
+            self._maybe_start_gpu()
+
+    def eventFilter(self, watched, event):
+        if watched is self._rhi_popup and event.type() == QEvent.Type.PlatformSurface:
+            kind = event.surfaceEventType()
+            preview_event("native_surface", self._request_generation,
+                          event=getattr(kind, "name", str(kind)))
+        return super().eventFilter(watched, event)
 
     def _invalidate_gpu_reveal(self) -> None:
         self._gpu_ready_generation = None
@@ -1171,7 +1202,8 @@ class PreviewWindow(QWidget):
             if self._requires_gpu_reveal_barrier:
                 popup.setWindowOpacity(0.0)
             if keep_host:
-                popup._video_area.stop()
+                if getattr(popup._video_area, "_runtime_ready", False) and popup._video_area.has_video():
+                    popup._video_area.stop()
                 popup._video_area.hide()
             else:
                 popup.close_preview()
@@ -1223,8 +1255,9 @@ class PreviewWindow(QWidget):
             self._media.errorOccurred.connect(self._raster_error_handler)
             self._frame.video_item().framePainted.connect(self._raster_frame_handler)
             host = self._feedback_host
-            if host is not None and host is self._rhi_popup:
-                self._frame.setParent(host._content_frame)
+            raster_parent = host._content_frame if host is not None and host is self._rhi_popup else self
+            if self._frame.parentWidget() is not raster_parent:
+                self._frame.setParent(raster_parent)
             self._media.set_video_output(self._frame.video_item())
             self._apply_layout_for_anchor()
             if not self._feedback_started or self._animation_complete:
@@ -1426,7 +1459,8 @@ class PreviewWindow(QWidget):
         return self._size_for_aspect(max_dimension, aspect_ratio)
 
     def _clamp_to_screen(self, origin: QPoint, *, size=None) -> QPoint:
-        screen = self.screen()
+        anchor = self._anchor_rect.center() if self._anchor_rect is not None else self._anchor_point
+        screen = (QGuiApplication.screenAt(anchor) if anchor is not None else None) or self.screen()
         if screen is None:
             return origin
         area, size = screen.availableGeometry(), size or self.size()

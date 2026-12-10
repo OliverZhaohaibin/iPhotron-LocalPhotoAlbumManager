@@ -8,7 +8,7 @@ Metal without ``beginExternal()`` raw GL interop.
 
 from __future__ import annotations
 
-from iPhoto.gui.detail_profile import profiled_render_stage, render_stage
+from iPhoto.gui.detail_profile import profiled_render_stage, render_stage, record_first_render_event
 
 import logging
 import sys
@@ -1062,7 +1062,7 @@ class GLImageViewer(QRhiWidget):
         height = int(fmt.frameHeight())
         return width > 0 and height > 0 and image.width() == height and image.height() == width
 
-    @profiled_render_stage("video_gpu_upload")
+    @profiled_render_stage("video_frame_staging")
     def _stage_pending_video_source(self) -> _PendingVideoUploadState | None:
         """Upload/stage a video source while retaining retryable input state."""
 
@@ -1083,6 +1083,9 @@ class GLImageViewer(QRhiWidget):
         else:
             return None
 
+        if self._uses_raw_gl:
+            record_first_render_event(self, "first_gpu_upload")
+        record_first_render_event(self, "first_video_frame_staged")
         final_rotation = 0 if pre_rotated else pending_rotation
         self._apply_video_source_rotation_steps(
             final_rotation,
@@ -1703,6 +1706,7 @@ class GLImageViewer(QRhiWidget):
         rhi = self.rhi()
         if rhi is None:
             _LOGGER.warning("QRhi not available - image rendering disabled")
+            self.renderFailed.emit()
             self._emit_profile_event(
                 "qrhi_initialize_finished",
                 generation=0,
@@ -1719,6 +1723,7 @@ class GLImageViewer(QRhiWidget):
                 renderer.initialize_resources(rhi, self.renderTarget().renderPassDescriptor(), cb)
             except Exception:
                 _LOGGER.exception("Failed to initialise QRhi image renderer")
+                self.renderFailed.emit()
                 self._emit_profile_event(
                     "qrhi_initialize_finished",
                     generation=0,
@@ -1747,6 +1752,7 @@ class GLImageViewer(QRhiWidget):
         current_context = QOpenGLContext.currentContext()
         if current_context is None:
             _LOGGER.warning("Current OpenGL context unavailable - image rendering disabled")
+            self.renderFailed.emit()
             self._emit_profile_event(
                 "qrhi_initialize_finished",
                 generation=0,
@@ -1764,11 +1770,18 @@ class GLImageViewer(QRhiWidget):
 
         with render_stage(self, "python_opengl_imports"):
             renderer_cls = _load_gl_renderer_class()
-        self._renderer = renderer_cls(gf, parent=self)
-        self._renderer.initialize_resources()
-        self._adjustment_applicator.invalidate_cache()
-        self._adjustment_applicator.update_curve_lut_if_needed(self._adjustments)
-        self._adjustment_applicator.update_levels_lut_if_needed(self._adjustments)
+        try:
+            self._renderer = renderer_cls(gf, parent=self)
+            self._renderer.initialize_resources()
+            self._adjustment_applicator.invalidate_cache()
+            self._adjustment_applicator.update_curve_lut_if_needed(self._adjustments)
+            self._adjustment_applicator.update_levels_lut_if_needed(self._adjustments)
+        except Exception:
+            _LOGGER.exception("Failed to initialize OpenGL image renderer")
+            self.renderFailed.emit()
+            self._emit_profile_event("qrhi_initialize_finished", generation=0, backend=backend,
+                                     success=False, duration_ms=(time.perf_counter() - initialize_started) * 1000)
+            return
 
         dpr = self.devicePixelRatioF()
         gf.glViewport(0, 0, int(self.width() * dpr), int(self.height() * dpr))

@@ -3145,5 +3145,29 @@ def test_speculative_trim_does_not_accept_unknown_timestamps(qapp, mocker):
     va.mediaLoadFailed.connect(failure)
     frame = QVideoFrame(QVideoFrameFormat(QSize(64, 64), QVideoFrameFormat.PixelFormat.Format_RGBA8888))
     va._queue_video_frame(frame)
+    qapp.processEvents()
     failure.assert_called_once()
     assert va._pending_video_frame is None
+
+
+def test_queued_native_sink_delivery_is_retired_before_decoder_unload(qapp, mocker):
+    from PySide6.QtCore import Qt
+    from PySide6.QtMultimedia import QVideoSink as NativeSink
+    from iPhoto.gui.ui.widgets.video_area import _VideoFrameDelivery
+    va = VideoArea(profile_scope="long_press_preview")
+    va._retire_video_frame_delivery()
+    delivery = _VideoFrameDelivery(va, va._media_generation)
+    va._video_frame_delivery = delivery
+    sender = NativeSink()
+    sender.videoFrameChanged.connect(delivery.deliver, Qt.ConnectionType.QueuedConnection)
+    queued = mocker.patch.object(va, "_queue_video_frame")
+    fmt = QVideoFrameFormat(QSize(64, 64), QVideoFrameFormat.PixelFormat.Format_RGBA8888)
+    sender.setVideoFrame(QVideoFrame(fmt))
+    queued.assert_not_called()
+    qapp.processEvents()
+    queued.assert_called_once()
+    queued.reset_mock()
+    sender.setVideoFrame(QVideoFrame(fmt))
+    va._retire_video_frame_delivery()
+    qapp.processEvents()
+    queued.assert_not_called()

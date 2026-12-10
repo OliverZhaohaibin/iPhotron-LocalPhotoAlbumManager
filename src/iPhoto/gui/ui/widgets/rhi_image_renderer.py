@@ -9,7 +9,7 @@ QSB so Metal/OpenGL/HLSL targets share one calculation path.
 
 from __future__ import annotations
 
-from iPhoto.gui.detail_profile import render_stage, profiled_render_stage
+from iPhoto.gui.detail_profile import render_stage, profiled_render_stage, record_first_render_event
 
 import logging
 import math
@@ -204,10 +204,11 @@ class RhiImageRenderer:
         self.destroy_resources()
         self._rhi = rhi
 
-        vert_shader = _load_shader(_IMAGE_VERT_QSB)
-        frag_shader = _load_shader(_IMAGE_FRAG_QSB)
-        overlay_vert_shader = _load_shader(_OVERLAY_VERT_QSB)
-        overlay_frag_shader = _load_shader(_OVERLAY_FRAG_QSB)
+        with render_stage(self, "shader_source_deserialize"):
+            vert_shader = _load_shader(_IMAGE_VERT_QSB)
+            frag_shader = _load_shader(_IMAGE_FRAG_QSB)
+            overlay_vert_shader = _load_shader(_OVERLAY_VERT_QSB)
+            overlay_frag_shader = _load_shader(_OVERLAY_FRAG_QSB)
 
         vertices = [
             -1.0, -1.0, 0.0, 1.0,
@@ -634,7 +635,9 @@ class RhiImageRenderer:
             return
 
         ru = self._rhi.nextResourceUpdateBatch()
-        self._flush_pending_texture_uploads(ru)
+        had_upload = self._pending_video_planes is not None or self._pending_rgba_image is not None
+        with render_stage(self, "texture_upload_commands"):
+            self._flush_pending_texture_uploads(ru)
         self._update_uniforms(
             ru,
             view_width=view_width,
@@ -668,6 +671,8 @@ class RhiImageRenderer:
                 else:
                     overlay_vertex_count = 0
         cb.resourceUpdate(ru)
+        if had_upload:
+            record_first_render_event(self, "first_gpu_upload")
 
         cb.beginPass(render_target, clear_color, QRhiDepthStencilClearValue())
         try:

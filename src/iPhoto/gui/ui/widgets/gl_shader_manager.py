@@ -201,15 +201,17 @@ class ShaderManager:
         self.program = program
         gf = self._gl_funcs
 
-        vao = _RawVertexArrayObject(gf)
-        vao.create()
-        self.dummy_vao = vao if vao.isCreated() else None
+        with render_stage(self._parent, "vao_resources"):
+            vao = _RawVertexArrayObject(gf)
+            vao.create()
+            self.dummy_vao = vao if vao.isCreated() else None
 
-        gf.glDisable(gl.GL_DEPTH_TEST)
-        gf.glDisable(gl.GL_CULL_FACE)
-        gf.glDisable(gl.GL_BLEND)
+            gf.glDisable(gl.GL_DEPTH_TEST)
+            gf.glDisable(gl.GL_CULL_FACE)
+            gf.glDisable(gl.GL_BLEND)
 
-        program.bind()
+        with render_stage(self._parent, "main_program_first_bind"):
+            program.bind()
         try:
             with render_stage(self._parent, "uniform_locations"):
                 for name in _UNIFORM_NAMES:

@@ -34,6 +34,25 @@ def frame_matches_trim(frame, trim_in_ms: int, trim_out_ms: int) -> bool:
             and (pts < 0 or trim_out_ms <= trim_in_ms or pts < trim_out_ms * 1000))
 
 
+def _weak(value):
+    try:
+        return weakref.ref(value)
+    except TypeError:
+        return lambda: value  # Lightweight non-QObject test seams.
+
+
+def _weak_method(method):
+    owner = getattr(method, "__self__", None)
+    if isinstance(owner, QObject):
+        owner_ref = weakref.ref(owner)
+        function = getattr(method, "__func__", None) or getattr(type(owner), method.__name__)
+        def resolve():
+            target = owner_ref()
+            return function.__get__(target, type(target)) if target is not None else None
+        return resolve
+    return lambda: method
+
+
 class PreviewBenchmarkHarness(QObject):
     def __init__(self, app, runtime, plan_path, metadata_path):
         super().__init__(runtime)
@@ -72,6 +91,7 @@ class PreviewBenchmarkHarness(QObject):
         self._scan_settled = False
         self._press_attempts = 0
         self._input_started = False
+        self._cursor_ready_target = None
         self.app.aboutToQuit.connect(self._unexpected_quit)
 
     def start(self):
@@ -106,6 +126,12 @@ class PreviewBenchmarkHarness(QObject):
             self._finish("invalid_plan:" + type(exc).__name__, 2)
 
     def _instrument(self):
+        self.grid.previewPreparationCancelled.connect(self._gesture_cancelled)
+        self.grid.verticalScrollBar().valueChanged.connect(
+            lambda value: event("gesture_scroll", self.generation, value=value)
+            if self.active is not None and self._input_started else None)
+        self.grid.model().modelAboutToBeReset.connect(
+            lambda: event("gesture_model_reset", self.generation) if self.active is not None else None)
         self.grid._press_timer.timeout.disconnect(self.grid._on_long_press_timeout)
         self.grid._press_timer.timeout.connect(self._trigger)
         for name in ("stat", "resolve", "read_bytes", "open"):
@@ -147,47 +173,71 @@ class PreviewBenchmarkHarness(QObject):
 
         ffmpeg.probe_media = probe
         self.restores.append(lambda: setattr(ffmpeg, "probe_media", original_probe))
-        resolver = self.controller._resolve_preview_window
+        resolver_ref = _weak_method(self.controller._resolve_preview_window)
+        owner_ref = weakref.ref(self)
 
         def resolve():
+            resolver = resolver_ref()
+            owner = owner_ref()
+            if resolver is None or owner is None:
+                return None
             window = resolver()
-            if window not in self.connected_windows:
-                self.connected_windows.add(window)
+            window_ref = weakref.ref(window)
+            if window not in owner.connected_windows:
+                owner.connected_windows.add(window)
                 presented = getattr(window, "mediaPresented", None)
                 if presented is not None:
-                    presented.connect(
-                        lambda generation, bound_window=window: self._window_presented(
-                            bound_window, generation
-                        )
-                    )
+                    presented.connect(lambda generation: owner_ref()._window_presented(window_ref(), generation)
+                        if owner_ref() is not None and window_ref() is not None else None)
                 ensure = getattr(window, "_ensure_rhi_popup", None)
                 if ensure is not None:
-
+                    ensure_ref = _weak_method(ensure)
                     def ensure_popup(*args, **kwargs):
-                        result = ensure(*args, **kwargs)
-                        self._observe_area(window)
+                        callback = ensure_ref()
+                        if callback is None:
+                            return
+                        result = callback(*args, **kwargs)
+                        live, target = owner_ref(), window_ref()
+                        if live is not None and target is not None:
+                            live._observe_area(target)
                         return result
-
                     window._ensure_rhi_popup = ensure_popup
                 for name in ("show_preview", "show_prepared"):
                     original = getattr(window, name, None)
                     if original is None:
                         continue
-
-                    def show(*args, _original=original, **kwargs):
-                        result = _original(*args, **kwargs)
-                        self._observe_area(window)
+                    original_ref = _weak_method(original)
+                    def show(*args, _ref=original_ref, **kwargs):
+                        callback = _ref()
+                        if callback is None:
+                            return
+                        result = callback(*args, **kwargs)
+                        live, target = owner_ref(), window_ref()
+                        if live is not None and target is not None:
+                            live._observe_area(target)
                         return result
-
                     setattr(window, name, show)
-            self._observe_area(window)
+            owner._observe_area(window)
             return window
 
         self.controller._resolve_preview_window = resolve
-        self.restores.append(lambda: setattr(self.controller, "_resolve_preview_window", resolver))
+        self.restores.append(lambda: setattr(self.controller, "_resolve_preview_window", resolver_ref()))
         dispatcher = QAbstractEventDispatcher.instance()
         dispatcher.awake.connect(self._awake)
         dispatcher.aboutToBlock.connect(self._blocked)
+
+    def _gesture_cancelled(self):
+        if self.active is None or not self._input_started:
+            return
+        point = self.grid.viewport().mapFromGlobal(QCursor.pos())
+        from PySide6.QtWidgets import QApplication
+        event("gesture_cancelled", self.generation,
+              cursor_inside=self.grid.viewport().rect().contains(point),
+              same_index=self.grid._pressed_index is not None and self.grid.indexAt(point) == self.grid._pressed_index,
+              distance=(point - self.grid._press_pos).manhattanLength() if self.grid._press_pos is not None else None,
+              mouse_buttons=QApplication.mouseButtons().value,
+              timer_active=self.grid._press_timer.isActive(),
+              long_press_active=self.grid._long_press_active)
 
     def _observe_area(self, window):
         self._observe_raster(window)
@@ -196,37 +246,41 @@ class PreviewBenchmarkHarness(QObject):
         if area is None or area in self.connected_areas:
             return
         self.connected_areas.add(area)
-        begin = area.begin_load
+        owner_ref, area_ref = _weak(self), _weak(area)
+        begin_ref = _weak_method(area.begin_load)
 
         def load(*args, **kwargs):
-            result = begin(*args, **kwargs)
-            event("source_set", self.generation)
+            callback = begin_ref()
+            if callback is None:
+                return
+            result = callback(*args, **kwargs)
+            owner = owner_ref()
+            if owner is not None and owner.active is not None and not owner._intermediate:
+                event("source_set", owner.generation)
             return result
 
         area.begin_load = load
-        # All queued frames and GPU acknowledgements retain production guards.
-        queue = area._queue_video_frame
+        queue_ref = _weak_method(area._queue_video_frame)
 
         def queued(frame, *args, **kwargs):
-            current = kwargs.get("generation", area._media_generation) == area._media_generation
-            if (
-                self.active is not None
-                and not self._intermediate
-                and current
-                and area._accept_video_frames
-                and frame is not None
-                and frame.isValid()
-                and frame_matches_trim(frame, getattr(area, "_trim_in_ms", 0), getattr(area, "_trim_out_ms", 0))
-                and not (getattr(area, "_preview_primed", False) and not getattr(area, "_preview_activated", False))
-            ):
-                self._record_decoded(frame)
-            return queue(frame, *args, **kwargs)
+            owner, child, callback = owner_ref(), area_ref(), queue_ref()
+            if child is None or callback is None:
+                return
+            current = kwargs.get("generation", child._media_generation) == child._media_generation
+            if (owner is not None and owner.active is not None and not owner._intermediate
+                    and current and child._accept_video_frames
+                    and frame is not None and frame.isValid()
+                    and frame_matches_trim(frame, getattr(child, "_trim_in_ms", 0), getattr(child, "_trim_out_ms", 0))
+                    and not (getattr(child, "_preview_primed", False) and not getattr(child, "_preview_activated", False))):
+                owner._record_decoded(frame)
+            return callback(frame, *args, **kwargs)
 
         area._queue_video_frame = queued
         if getattr(window, "mediaPresented", None) is None:
-            # Compatibility for the player used by older benchmark baselines.
-            area.mediaFirstFrameReady.connect(lambda _g: self._first_frame(area))
-        area.surfaceFrameSubmitted.connect(lambda _g, serial: self._frame(area, serial))
+            area.mediaFirstFrameReady.connect(lambda _g: owner_ref()._first_frame(area_ref())
+                if owner_ref() is not None and area_ref() is not None else None)
+        area.surfaceFrameSubmitted.connect(lambda _g, serial: owner_ref()._frame(area_ref(), serial)
+            if owner_ref() is not None and area_ref() is not None else None)
 
     def _record_decoded(self, frame):
         if self.active is None or self._intermediate or frame is None or not frame.isValid():
@@ -258,11 +312,10 @@ class PreviewBenchmarkHarness(QObject):
         item.videoSink().videoFrameChanged.connect(self._record_decoded)
         painted = getattr(item, "framePainted", None)
         if painted is not None:
-            painted.connect(
-                lambda: self._raster_painted(
-                    item, observe_reveal=getattr(window, "mediaPresented", None) is None
-                )
-            )
+            owner_ref, item_ref = _weak(self), _weak(item)
+            observe = getattr(window, "mediaPresented", None) is None
+            painted.connect(lambda: owner_ref()._raster_painted(item_ref(), observe_reveal=observe)
+                if owner_ref() is not None and item_ref() is not None else None)
         else:
             # The baseline graphics item predates the paint acknowledgement.
             cls = type(item)
@@ -392,6 +445,7 @@ class PreviewBenchmarkHarness(QObject):
         self._press_attempts = 0
         self._input_started = False
         self._current_path = path
+        self._cursor_ready_target = None
         self.index = self.grid.model().index(int(row), 0)
         self.grid.scrollTo(self.index)
         if item.get("cache_group") == "cold":
@@ -419,7 +473,17 @@ class PreviewBenchmarkHarness(QObject):
             QTimer.singleShot(100, self._press)
             return
         self.position = QPointF(rect.center())
-        QCursor.setPos(self.grid.viewport().mapToGlobal(self.position.toPoint()))
+        cursor_target = self.grid.viewport().mapToGlobal(self.position.toPoint())
+        if self._cursor_ready_target != cursor_target:
+            self._cursor_ready_target = cursor_target
+            QCursor.setPos(cursor_target)
+            # Benchmark input only: drain the platform's cursor-warp events
+            # before holding a button. Otherwise a delayed move from the prior
+            # tile becomes an artificial drag cancellation during the next press.
+            # No preview/decoder request exists yet; timing still starts at press.
+            self.app.sync()
+            QTimer.singleShot(0, self._press)
+            return
         if not self._intermediate:
             event(
                 "sample_started",
@@ -459,6 +523,7 @@ class PreviewBenchmarkHarness(QObject):
         self._mouse(QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton)
         relative = self._switch_queue.pop(0)
         self._current_path = self.root / relative
+        self._cursor_ready_target = None
         row = self.runtime._gallery_store.row_for_path(self._current_path)
         if row is None:
             self._finish("switch_asset_not_indexed", 2)
@@ -668,6 +733,7 @@ class PreviewBenchmarkHarness(QObject):
         self.controller.close_preview(False)
         for restore in reversed(self.restores):
             restore()
+        self.restores.clear()
         qt_platform = self.app.platformName()
         software = any(
             marker in (self.backend + " " + self.device).lower()

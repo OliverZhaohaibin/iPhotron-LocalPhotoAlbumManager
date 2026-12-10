@@ -82,3 +82,30 @@ def test_benchmark_rejects_pretrim_and_unknown_trim_frame_times():
         assert frame_matches_trim(frame, 1000, 2500) is expected
     frame.startTime.return_value = -1
     assert frame_matches_trim(frame, 0, 2500)
+
+
+def test_bound_method_instrumentation_does_not_keep_qobjects_alive():
+    import weakref
+    from iPhoto.gui.preview_benchmark_harness import _weak_method
+    class Target(QObject):
+        def operation(self):
+            return 7
+    target = Target()
+    reference = weakref.ref(target)
+    original = _weak_method(target.operation)
+    assert original()() == 7
+    del target
+    assert reference() is None and original() is None
+
+
+def test_area_wrappers_and_submission_signals_do_not_form_a_self_cycle():
+    import weakref
+    area = _Area()
+    reference = weakref.ref(area)
+    window = SimpleNamespace(mediaPresented=Mock(), _rhi_popup=SimpleNamespace(_video_area=area))
+    harness = SimpleNamespace(_observe_raster=Mock(), connected_areas=weakref.WeakSet(),
+                              _first_frame=Mock(), _frame=Mock())
+    PreviewBenchmarkHarness._observe_area(harness, window)
+    window._rhi_popup = None
+    del area
+    assert reference() is None

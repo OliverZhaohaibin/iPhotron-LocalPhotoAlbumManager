@@ -7,8 +7,8 @@ from pathlib import Path
 import time
 from typing import TYPE_CHECKING, Callable
 
-from PySide6.QtCore import QModelIndex, QPersistentModelIndex, QObject, QRect, Signal
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import QModelIndex, QPersistentModelIndex, QObject, QRect, Signal, Slot
+from PySide6.QtGui import QImage, QPixmap
 
 from ....application.ports import EditServicePort
 from ....application.services.video_preparation_service import (
@@ -126,13 +126,8 @@ class PreviewController(QObject):
         self._window_generation = self._media_prepared_generation = None
         rect = view.visualRect(index)
         self._anchor = QRect(view.viewport().mapToGlobal(rect.topLeft()), rect.size())
-        self._thumbnail = None
-        source = map_to_root_source(index)
-        peek = getattr(source.model(), "full_thumbnail", None)
-        if callable(peek):
-            candidate = peek(source.row(), "gallery")
-            if isinstance(candidate, QPixmap):
-                self._thumbnail = candidate
+        self._thumbnail = self._cached_thumbnail(index)
+
         self.transactions.begin(DetailRenderTransaction(
             generation=self._generation, asset_id=request.asset_id,
             media_kind="live_motion" if request.is_live else "video",
@@ -146,7 +141,28 @@ class PreviewController(QObject):
         if self._session is not None:
             self._scheduler.request(self._token, request, self._session.media_preparation, foreground=False)
 
+    @staticmethod
+    def _cached_thumbnail(index: QModelIndex) -> QPixmap | None:
+        source = map_to_root_source(index)
+        peek = getattr(source.model(), "full_thumbnail", None)
+        if callable(peek):
+            candidate = peek(source.row(), "gallery")
+            if isinstance(candidate, QPixmap):
+                return candidate
+        snapshot = getattr(source.model(), "tile_snapshot", None)
+        if callable(snapshot):
+            tile = snapshot(source.row(), "gallery")
+            pixmap = getattr(tile, "full_pixmap", None)
+            if isinstance(pixmap, QPixmap):
+                return pixmap
+            image = getattr(tile, "micro_image", None)
+            if isinstance(image, QImage) and not image.isNull():
+                return QPixmap.fromImage(image)
+        return None
+
     def _cancel_preparation(self) -> None:
+        if self._token is not None and not self._triggered:
+            preview_event("cancellation", self._generation, reason="speculative_gesture")
         self._scheduler.cancel()
         self._released = True
         if not self._triggered:
@@ -166,6 +182,7 @@ class PreviewController(QObject):
             and self._descriptor(QModelIndex(self._pressed_index)) == self._request
         )
 
+    @Slot(QModelIndex, QModelIndex, "QList<int>")
     def _source_changed(self, first, last, _roles=None) -> None:
         index = self._pressed_index
         if (index is not None and index.isValid() and first.row() <= index.row() <= last.row()
@@ -186,6 +203,10 @@ class PreviewController(QObject):
         self._scheduler.promote(token)
         preview_event("trigger", token.request_generation)
         window = self._begin_window_request()
+        if self._thumbnail is None:
+            self._thumbnail = self._cached_thumbnail(index)
+            if self._thumbnail is not None:
+                window.update_thumbnail(self._thumbnail, token.request_generation)
         if self._session is not None:
             self._lease = self._session.foreground_activity.acquire()
         self._set_active(True)
@@ -302,9 +323,12 @@ class PreviewController(QObject):
             self._window_closed(self._generation)
 
     def close_preview_after_release(self) -> None:
+        preview_event("release", self._generation)
         self.close_preview(True)
 
     def cancel_preview(self) -> None:
+        if self._token is not None:
+            preview_event("cancellation", self._generation, reason="view_or_session")
         self.close_preview(False)
 
     def _window_closed(self, generation: int) -> None:

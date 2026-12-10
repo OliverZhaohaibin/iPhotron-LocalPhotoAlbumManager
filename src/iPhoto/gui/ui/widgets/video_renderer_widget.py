@@ -17,7 +17,7 @@ parent-widget background colour.
 
 from __future__ import annotations
 
-from iPhoto.gui.detail_profile import profiled_render_stage, render_stage
+from iPhoto.gui.detail_profile import profiled_render_stage, render_stage, record_first_render_event
 
 import logging
 import os
@@ -710,6 +710,7 @@ class VideoRendererWidget(QRhiWidget):
         rhi = self.rhi()
         if rhi is None:
             _log.warning("QRhi not available — video rendering disabled")
+            self.renderFailed.emit()
             return
 
         # --- Load shaders ---
@@ -718,6 +719,7 @@ class VideoRendererWidget(QRhiWidget):
             frag_shader = _load_shader(_FRAG_QSB)
         except Exception:
             _log.exception("Failed to load video renderer shaders")
+            self.renderFailed.emit()
             return
 
         # --- Vertex buffer (full-screen quad) ---
@@ -825,7 +827,9 @@ class VideoRendererWidget(QRhiWidget):
         self._pipeline.setVertexInputLayout(input_layout_desc)
 
         with render_stage(self, "qrhi_pipeline_create"):
-            self._pipeline.create()
+            if self._pipeline.create() is False:
+                self.renderFailed.emit()
+                return
 
         # Upload vertex data
         ru = rhi.nextResourceUpdateBatch()
@@ -898,6 +902,7 @@ class VideoRendererWidget(QRhiWidget):
 
         ru = rhi.nextResourceUpdateBatch()
         staged_suppressed_frame = False
+        uploaded_new_frame = False
 
         # Upload frame data if dirty.
         # Only clear the dirty flag *after* the upload succeeds so that a
@@ -911,6 +916,7 @@ class VideoRendererWidget(QRhiWidget):
                     raise
                 upload_succeeded = False
             if upload_succeeded:
+                uploaded_new_frame = True
                 staged_suppressed_frame = suppressed_generation is not None
                 if not staged_suppressed_frame:
                     self._frame_dirty = False
@@ -940,6 +946,8 @@ class VideoRendererWidget(QRhiWidget):
         self._update_uniforms(ru, output_size)
 
         cb.resourceUpdate(ru)
+        if uploaded_new_frame:
+            record_first_render_event(self, "first_gpu_upload")
 
         # Draw
         cb.beginPass(

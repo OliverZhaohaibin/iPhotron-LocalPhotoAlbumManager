@@ -22,7 +22,7 @@ _WRITER: _AsyncDetailEventWriter | None = None
 
 
 @contextmanager
-def render_stage(owner, stage: str):
+def render_stage(owner, stage: str, *, success_check=None):
     """Measure CPU work without synchronizing the driver or creating a context."""
     if not detail_profile_enabled():
         yield
@@ -39,7 +39,8 @@ def render_stage(owner, stage: str):
     finally:
         emit_detail_event(
             prefix + stage + "_end", generation=generation, workflow=workflow,
-            success=success, duration_ms=(time.perf_counter() - started) * 1000,
+            success=success and (success_check() if success_check is not None else True),
+            duration_ms=(time.perf_counter() - started) * 1000,
         )
 
 
@@ -51,18 +52,29 @@ def profiled_render_stage(stage: str):
                                                or getattr(self, "_initialized", False)):
                 return method(self, *args, **kwargs)
             owner = getattr(self, "_parent", None) or self
-            with render_stage(owner, stage):
+            check = (lambda: bool(getattr(self, "_gl_initialized", getattr(self, "_initialized", False)))) if stage == "gpu_initialize" else None
+            with render_stage(owner, stage, success_check=check):
                 result = method(self, *args, **kwargs)
-            if stage == "video_gpu_upload" and result is not False and result is not None and detail_profile_enabled():
-                generation = getattr(owner, "_profile_request_generation", 0)
-                if getattr(owner, "_profile_uploaded_generation", None) != generation:
-                    owner._profile_uploaded_generation = generation
-                    workflow = getattr(owner, "_profile_scope", "detail")
-                    prefix = "preview_" if workflow == "long_press_preview" else ""
-                    emit_detail_event(prefix + "first_gpu_upload", generation=generation, workflow=workflow)
             return result
         return measured
     return decorate
+
+
+def record_first_render_event(owner, stage: str) -> None:
+    """Record command issuance, never claim GPU completion or physical scanout."""
+    if not detail_profile_enabled():
+        return
+    generation = getattr(owner, "_profile_request_generation", 0)
+    stages = getattr(owner, "_profile_first_render_events", None)
+    if stages is None:
+        stages = owner._profile_first_render_events = {}
+    if stages.get(stage) == generation:
+        return
+    stages[stage] = generation
+    workflow = getattr(owner, "_profile_scope", "detail")
+    prefix = "preview_" if workflow == "long_press_preview" else ""
+    emit_detail_event(prefix + stage, generation=generation, workflow=workflow,
+                      completion="commands_recorded")
 
 
 def detail_profile_enabled() -> bool:

@@ -347,7 +347,6 @@ class _StaticPreviewShadow:
 class _RhiPreviewPopup(QWidget):
     """Transparent popup wrapper hosting an RHI video area and shadow backplate."""
 
-    displaySizeChanged = Signal(QSizeF)
     _PROFILE_RAW = "raw"
     _PROFILE_EDITED = "edited"
 
@@ -522,7 +521,6 @@ class _RhiPreviewPopup(QWidget):
         video_area.set_controls_enabled(False)
         video_area.hide_controls(animate=False)
         video_area.set_surface_color("#121216")
-        video_area.displaySizeChanged.connect(self.displaySizeChanged.emit)
         for target in (
             video_area,
             video_area._surface_stack,
@@ -1065,7 +1063,6 @@ class PreviewWindow(QWidget):
                     self._popup_callback(popup, "_gpu_presented", False))
             popup._video_area.mediaLoadFailed.connect(
                 self._popup_callback(popup, "_media_failed", False))
-            popup.displaySizeChanged.connect(self._popup_callback(popup, "_on_native_size_changed", False))
             for surface in (popup._video_area.renderer, popup._video_area.edit_viewer):
                 surface.renderFailed.connect(self._popup_callback(popup, "_queue_gpu_failure"))
         if self._requires_gpu_reveal_barrier:
@@ -1092,8 +1089,17 @@ class PreviewWindow(QWidget):
         return invoke
 
     def _frame_prepared(self, popup, generation: int) -> None:
-        if popup is self._rhi_popup and generation == self._request_generation:
-            self._maybe_start_gpu()
+        if (
+            popup is not self._rhi_popup or generation != self._request_generation
+            or self._closing_generation is not None or not self._using_rhi_popup
+        ):
+            return
+        # A platform decoder may select a different track from the probe.
+        size = popup._video_area.prepared_frame_display_size()
+        if not size.isEmpty() and size != self._current_native_size:
+            self._current_native_size = size
+            self._apply_layout_for_anchor()
+        self._maybe_start_gpu()
 
     def eventFilter(self, watched, event):
         if watched is self._rhi_popup and event.type() == QEvent.Type.PlatformSurface:
@@ -1555,13 +1561,6 @@ class PreviewWindow(QWidget):
                 self._frame.setGeometry(QRect(0, 0, width, height))
             else:
                 self._frame.setGeometry(geometry)
-
-    def _on_native_size_changed(self, size: QSizeF) -> None:
-        # Prepared dimensions are authoritative; transient decoder sizes must
-        # not rotate/resize a correctly oriented popup after its first frame.
-        if self._prepared is None and size.width() > 0 and size.height() > 0:
-            self._current_native_size = QSizeF(size)
-            self._apply_layout_for_anchor()
 
     def _sync_shadow(self) -> None:
         before = self._shadow_cache.generations

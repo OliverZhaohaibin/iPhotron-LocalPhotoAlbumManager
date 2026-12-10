@@ -11,7 +11,7 @@ pytest.importorskip(
     "PySide6", reason="PySide6 is required for preview window tests", exc_type=ImportError
 )
 
-from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QRect, QSize, Qt, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QRect, QSize, QSizeF, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QWheelEvent
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -529,6 +529,17 @@ def _submit_and_compose(qapp, area, generation, serial):
     area.surfaceCompositionSubmitted.emit()
     qapp.processEvents()
     area.surfaceCompositionSubmitted.emit()
+
+
+def test_preview_layout_uses_current_decoder_frame_size(windows_preview):
+    window, popup, _prepared = windows_preview
+    popup._video_area.prepared_frame_display_size = Mock(return_value=QSizeF(72, 128))
+
+    window._frame_prepared(popup, 0)
+    assert window._content_size.width() > window._content_size.height()
+
+    window._frame_prepared(popup, 1)
+    assert window._content_size.width() < window._content_size.height()
 
 
 def test_windows_reveal_waits_for_current_content_and_later_composition(qapp, windows_preview):

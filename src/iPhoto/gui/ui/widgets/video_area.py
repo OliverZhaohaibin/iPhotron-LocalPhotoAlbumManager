@@ -877,6 +877,25 @@ class VideoArea(QWidget):
         """Return the currently loaded video source, if any."""
         return self._current_source
 
+    def prepared_frame_display_size(self) -> QSizeF:
+        """Return the retained frame's size in preview display orientation."""
+        frame = self._last_presented_video_frame
+        if frame is None:
+            return QSizeF()
+        fmt = frame.surfaceFormat()
+        size = QSizeF(fmt.frameSize())
+        rotation = _resolve_frame_rotation_cw(
+            fmt,
+            container_rotation_cw=self._container_rotation_cw,
+            container_raw_w=self._container_raw_w,
+            container_raw_h=self._container_raw_h,
+            linux_180_hint=self._container_linux_180_hint,
+        )
+        user_steps = int(float(self._current_adjustments.get("Crop_Rotate90", 0)))
+        if (rotation // 90 + user_steps) % 2:
+            size.transpose()
+        return size
+
     def present_video(
         self,
         path: Path,

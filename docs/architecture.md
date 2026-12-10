@@ -941,6 +941,8 @@ same video presentation transaction values as Detail. Gallery snapshots only
 cached row data; session `media_preparation` resolves motion pairing, versioned
 container facts and the still-associated edit sidecar on workers. Source cache
 keys include file size, mtime/ctime and device/inode identity; edit versions never invalidate neutral source facts.
+Probing prefers the default playable video track and skips attached cover art.
+The first eligible decoder frame confirms the popup's display size.
 Unknown preview orientation remains unavailable rather than a successful zero.
 Detail retains its existing Qt-frame fallback when optional probing is unavailable.
 

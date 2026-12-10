@@ -12,6 +12,7 @@ from iPhoto.application.services.video_preparation_service import (
     VideoPreparationService,
 )
 from iPhoto.application.services.foreground_activity import ForegroundActivity
+from iPhoto.core.video_metadata import video_metadata_from_probe
 from iPhoto.domain.video_metadata import VideoMetadata
 from iPhoto.infrastructure.services.video_metadata_service import FileVideoMetadataService
 from iPhoto.bootstrap.library_edit_service import LibraryEditService
@@ -381,8 +382,6 @@ def test_same_size_replacement_with_preserved_mtime_invalidates_source_facts(tmp
 
 
 def test_live_motion_duration_uses_container_timeline_not_short_video_track():
-    from iPhoto.core.video_metadata import video_metadata_from_probe
-
     facts = video_metadata_from_probe(
         {
             "format": {"duration": "3.0"},
@@ -392,3 +391,19 @@ def test_live_motion_duration_uses_container_timeline_not_short_video_track():
         }
     )
     assert facts.duration_sec == 3.0
+
+
+def test_video_metadata_uses_default_motion_track():
+    streams = [
+        {"codec_type": "video", "width": 500, "height": 500,
+         "disposition": {"attached_pic": 1, "default": 1}},
+        {"codec_type": "video", "width": 128, "height": 72, "color_transfer": "bt709"},
+        {"codec_type": "video", "width": 72, "height": 128, "color_transfer": "smpte2084",
+         "disposition": {"default": 1}},
+    ]
+
+    facts = video_metadata_from_probe({"streams": streams})
+
+    assert facts.display_size == (72, 128)
+    assert facts.transfer == "smpte2084"
+    assert video_metadata_from_probe({"streams": streams[:2]}).display_size == (128, 72)

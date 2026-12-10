@@ -651,3 +651,59 @@ def test_windows_queued_render_failure_cannot_fail_next_request(qapp, windows_pr
     popup._video_area.renderer.renderFailed.emit()
     qapp.processEvents()
     failure.assert_called_once_with()
+
+
+def test_windows_feedback_is_visible_while_gpu_waits_and_handoff_waits_for_animation(qapp, windows_preview):
+    window, popup, prepared = windows_preview
+    popup._video_area.activate_preview_playback = Mock()
+    presented = Mock()
+    window.mediaPresented.connect(presented)
+    window.activate_preview(1)
+    assert window.isVisible() and popup.windowOpacity() == 0
+    assert not window._animation_complete
+    _submit_and_compose(qapp, popup._video_area, 1, 1)
+    assert popup.windowOpacity() == 0 and not window._presented
+    presented.assert_not_called()
+    window._finish_animation(1, window._animation_epoch)
+    assert popup.windowOpacity() == 1 and not window.isVisible()
+    presented.assert_called_once_with(1)
+
+
+def test_old_animation_completion_cannot_reveal_new_media(qapp, windows_preview):
+    window, popup, prepared = windows_preview
+    popup._video_area.activate_preview_playback = Mock()
+    window.activate_preview(1)
+    epoch = window._animation_epoch
+    window.close_preview(False)
+    window.show_placeholder(None, request_generation=2, defer_show=True)
+    window.prepare_preview(prepared, _transaction(prepared, generation=2))
+    window.activate_preview(2)
+    window._finish_animation(1, epoch)
+    assert not window._animation_complete
+    assert popup.windowOpacity() == 0 and not window._presented
+
+
+def test_macos_feedback_uses_one_prepared_native_shell_even_when_metadata_is_late(qapp, monkeypatch):
+    from iPhoto.gui.ui.widgets import preview_window as module
+    monkeypatch.setattr(module, "sys", SimpleNamespace(platform="darwin"))
+    window = PreviewWindow()
+    try:
+        window._ensure_rhi_popup(_prepared_video())
+        previous = window._rhi_popup
+        previous._active_render_profile = "raw"
+        window.show_placeholder(None, QRect(100, 100, 120, 80), request_generation=1, defer_show=True)
+        window.activate_preview(1)
+        popup = window._rhi_popup
+        assert popup is not previous and previous.isHidden()
+        assert popup is window._feedback_host and popup.isVisible()
+        assert not window.isVisible() and popup._video_area.isHidden()
+        popup.prepare_media = Mock()
+        popup._video_area.activate_preview_playback = Mock()
+        prepared = _prepared_video(adjustments={"Exposure": 0.5})
+        window.prepare_preview(prepared, _transaction(prepared))
+        assert window._rhi_popup is popup
+        assert popup._video_area.isHidden()
+        assert window._frame is None
+    finally:
+        window.close()
+        qapp.processEvents()

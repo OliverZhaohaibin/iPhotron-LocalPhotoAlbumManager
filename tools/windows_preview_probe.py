@@ -211,7 +211,8 @@ def run(output: Path, repetitions: int, hold_ms: int) -> int:
         channel = dominant_channel(center)
         opacity = popup.windowOpacity()
         if opacity == 0.0:
-            if pixel_error(center, host.color.getRgb()[:3]) > 8:
+            expected = (255, 0, 255) if window._feedback_painted else host.color.getRgb()[:3]
+            if pixel_error(center, expected) > 8:
                 fail("visible_media_before_reveal", observed=center)
         elif channel is not None and channel != state["channel"]:
             fail("stale_media_visible", observed=center)
@@ -363,7 +364,8 @@ def run(output: Path, repetitions: int, hold_ms: int) -> int:
             request_generation=generation,
             defer_show=True,
         )
-        window.show_prepared(prepared, transaction)
+        window.prepare_preview(prepared, transaction)
+        window.activate_preview(generation)
         popup = window._rhi_popup
         for surface in (popup._video_area.renderer, popup._video_area.edit_viewer):
             if not surface.testAttribute(Qt.WidgetAttribute.WA_AlwaysStackOnTop):

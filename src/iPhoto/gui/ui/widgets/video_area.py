@@ -175,6 +175,7 @@ class VideoArea(QWidget):
     colorPicked = Signal(float, float, float)
     firstFrameReady = Signal()
     mediaFirstFrameReady = Signal(int)
+    mediaFramePrepared = Signal(int)
     surfaceFrameSubmitted = Signal(int, int)
     surfaceInvalidated = Signal(int, int)
     surfaceCompositionSubmitted = Signal()
@@ -202,6 +203,7 @@ class VideoArea(QWidget):
         self._preview_activated = False
         self._preview_decoder_started = False
         self._preview_first_valid_generation = None
+        self._preview_notified_generation = None
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         # Prevent the WA_TranslucentBackground cascade from the main window
         # from making the video surface transparent.
@@ -1166,6 +1168,7 @@ class VideoArea(QWidget):
         """Invalidate queued frames and release every downstream frame owner."""
 
         self._media_generation += 1
+        self._preview_notified_generation = None
         self._preview_decoder_started = False
         self._preview_priming_generation = None
         self._preview_primed = False
@@ -1476,6 +1479,9 @@ class VideoArea(QWidget):
             active_surface,
             content_serial=self._retained_video_content_serial,
         )
+        if self._preview_notified_generation != self._media_generation:
+            self._preview_notified_generation = self._media_generation
+            self.mediaFramePrepared.emit(self._detail_request_generation)
 
     def _submit_video_frame_to_surface(
         self,

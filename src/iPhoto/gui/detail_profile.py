@@ -47,6 +47,9 @@ def profiled_render_stage(stage: str):
     def decorate(method):
         @wraps(method)
         def measured(self, *args, **kwargs):
+            if stage == "gpu_initialize" and (getattr(self, "_gl_initialized", False)
+                                               or getattr(self, "_initialized", False)):
+                return method(self, *args, **kwargs)
             owner = getattr(self, "_parent", None) or self
             with render_stage(owner, stage):
                 return method(self, *args, **kwargs)

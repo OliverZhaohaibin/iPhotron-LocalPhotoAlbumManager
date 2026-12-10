@@ -101,6 +101,8 @@ def _make_rhi_popup_for_show() -> _RhiPreviewPopup:
     popup._video_area = Mock()
     popup._active_render_profile = None
     popup._set_rounding_mode = Mock()
+    popup.prepare_media = lambda *a, **k: _RhiPreviewPopup.prepare_media(popup, *a, **k)
+    popup.activate_preview = lambda: _RhiPreviewPopup.activate_preview(popup)
     popup.show = Mock()
     popup.raise_ = Mock()
     return popup
@@ -126,7 +128,7 @@ def test_rhi_popup_forces_single_adjusted_surface_on_macos() -> None:
         trim_range_ms=None,
         adjusted_preview=True,
     )
-    popup._video_area.play.assert_called_once_with()
+    popup._video_area.activate_preview_playback.assert_called_once_with()
 
 
 @pytest.mark.parametrize("previous,next_adjusted", [("raw", True), ("edited", False)])
@@ -279,7 +281,8 @@ def test_prepared_video_defaults_gpu_with_complete_presentation(qapp, monkeypatc
     popup._video_area = Mock()
     popup._video_area.geometry.return_value = QRect(0, 0, 320, 180)
     popup._cover = QWidget(popup)
-    popup.show_preview = Mock()
+    popup.prepare_media = Mock()
+    popup.activate_preview = Mock()
     popup.close_preview = Mock()
     def ensure(_prepared):
         window._rhi_popup = popup
@@ -291,7 +294,7 @@ def test_prepared_video_defaults_gpu_with_complete_presentation(qapp, monkeypatc
         prepared = _prepared_video(rotation=180, adjustments={"Exposure": 0.5}, trim=(100, 900))
         window.show_placeholder(None, QRect(20, 20, 100, 80), request_generation=1)
         window.show_prepared(prepared, _transaction(prepared))
-        state = popup.show_preview.call_args.kwargs["presentation_state"]
+        state = popup.prepare_media.call_args.kwargs["presentation_state"]
         assert (state.rotation_cw, state.raw_width, state.raw_height) == (180, 1920, 1080)
         assert state.trim_range_ms == (100, 900)
         assert state.adjustments == {"Exposure": 0.5}
@@ -478,8 +481,10 @@ def windows_preview(qapp, monkeypatch):
         def resize_preview(self, size):
             self.resize(size)
 
-        def show_preview(self, *args, **kwargs):
+        def prepare_media(self, *args, **kwargs):
             self.opacity_at_load = self.windowOpacity()
+
+        def activate_preview(self):
             self.show()
 
         def close_preview(self):

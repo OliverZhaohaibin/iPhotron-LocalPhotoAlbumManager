@@ -7,7 +7,7 @@ from pathlib import Path
 import time
 from typing import TYPE_CHECKING, Callable
 
-from PySide6.QtCore import QModelIndex, QObject, QRect, Signal
+from PySide6.QtCore import QModelIndex, QPersistentModelIndex, QObject, QRect, Signal
 from PySide6.QtGui import QPixmap
 
 from ....application.ports import EditServicePort
@@ -17,6 +17,7 @@ from ....application.services.video_preparation_service import (
 )
 from ...detail_pipeline import AssetSourceIdentity, DetailRenderTransaction
 from ...detail_render_coordinator import DetailRenderCoordinator
+from ...preview_policy import speculative_media_enabled
 from ...preview_preparation import PreviewPreparationScheduler, PreviewToken, preview_event
 from ..models.proxy_mapping import map_to_root_source
 from ..models.roles import Roles
@@ -63,6 +64,11 @@ class PreviewController(QObject):
         self._window_bound = False
         self._closed = False
         self._active = False
+        self._window_generation = None
+        self._media_prepared_generation = None
+        self._anchor = None
+        self._thumbnail = None
+        self._pressed_index = None
 
     def bind_view(self, view: AssetGrid) -> None:
         view.previewProbeRequested.connect(partial(self._prepare_press, view))
@@ -102,18 +108,37 @@ class PreviewController(QObject):
         )
 
     def _prepare_press(self, view: AssetGrid, index: QModelIndex) -> None:
-        del view
         request = self._descriptor(index)
         if request is None or self._closed:
             return
         self.close_preview(False)
         self._generation += 1
         self._request = request
+        self._pressed_index = QPersistentModelIndex(index)
         self._token = PreviewToken(self._library_epoch_getter(), self._generation, request.asset_id)
         self._session = self._session_getter() if self._session_getter else None
         self._prepared = None
         self._preparation_error = None
         self._triggered = self._released = False
+        self._window_generation = self._media_prepared_generation = None
+        rect = view.visualRect(index)
+        self._anchor = QRect(view.viewport().mapToGlobal(rect.topLeft()), rect.size())
+        self._thumbnail = None
+        source = map_to_root_source(index)
+        peek = getattr(source.model(), "full_thumbnail", None)
+        if callable(peek):
+            candidate = peek(source.row(), "gallery")
+            if isinstance(candidate, QPixmap):
+                self._thumbnail = candidate
+        self.transactions.begin(DetailRenderTransaction(
+            generation=self._generation, asset_id=request.asset_id,
+            media_kind="live_motion" if request.is_live else "video",
+            source_identity=AssetSourceIdentity.from_info(
+                request.media_path or request.adjustment_path, request.info),
+            workflow="long_press_preview",
+        ))
+        self.transactions.mark_routed(self._generation, row=index.row())
+        self.transactions.mark_preparing(self._generation)
         preview_event("press", self._generation)
         if self._session is not None:
             self._scheduler.request(self._token, request, self._session.media_preparation, foreground=False)
@@ -122,8 +147,10 @@ class PreviewController(QObject):
         self._scheduler.cancel()
         self._released = True
         if not self._triggered:
-            self._token = None
-            self._prepared = None
+            generation = self._generation
+            if self._preview_window is not None and self._window_generation == generation:
+                self._preview_window.close_preview(False)
+            self._window_closed(generation)
 
     def _is_current(self, token: PreviewToken) -> bool:
         return bool(
@@ -132,6 +159,8 @@ class PreviewController(QObject):
             and token == self._token
             and token.library_epoch == self._library_epoch_getter()
             and (self._session_getter is None or self._session_getter() is self._session)
+            and self._pressed_index is not None and self._pressed_index.isValid()
+            and self._descriptor(QModelIndex(self._pressed_index)) == self._request
         )
 
     def _handle_request_preview(self, view: AssetGrid, index: QModelIndex) -> None:
@@ -142,45 +171,16 @@ class PreviewController(QObject):
         if self._request != descriptor or self._token is None:
             self._prepare_press(view, index)
         token = self._token
-        if token is None or not self._is_current(token):
+        if token is None or not self._is_current(token) or self._triggered:
             return
         self._triggered = True
         self._scheduler.promote(token)
         preview_event("trigger", token.request_generation)
-        rect = view.visualRect(index)
-        anchor = QRect(view.viewport().mapToGlobal(rect.topLeft()), rect.size())
-        window = self._resolve_preview_window()
-        thumbnail = None
-        source = map_to_root_source(index)
-        peek = getattr(source.model(), "full_thumbnail", None)
-        if callable(peek):
-            candidate = peek(source.row(), "gallery")
-            if isinstance(candidate, QPixmap):
-                thumbnail = candidate
-        identity = AssetSourceIdentity.from_info(
-            descriptor.media_path or descriptor.adjustment_path,
-            descriptor.info,
-        )
-        self.transactions.begin(
-            DetailRenderTransaction(
-                generation=token.request_generation,
-                asset_id=descriptor.asset_id,
-                media_kind="live_motion" if descriptor.is_live else "video",
-                source_identity=identity,
-                workflow="long_press_preview",
-            )
-        )
-        self.transactions.mark_routed(token.request_generation, row=index.row())
-        self.transactions.mark_preparing(token.request_generation)
+        window = self._begin_window_request()
         if self._session is not None:
             self._lease = self._session.foreground_activity.acquire()
         self._set_active(True)
-        # Keep the Gallery thumbnail stable until metadata selects the popup.
-        # Showing a separate placeholder tool first causes a second native leave
-        # on macOS and cancels the existing single-popup long-press gesture.
-        window.show_placeholder(
-            thumbnail, anchor, request_generation=token.request_generation, defer_show=True
-        )
+        window.activate_preview(token.request_generation)
         if self._prepared is not None:
             self._present(self._prepared)
         elif self._preparation_error is not None:
@@ -197,12 +197,13 @@ class PreviewController(QObject):
         if not self._is_current(token):
             return
         self._prepared = prepared
-        if self._triggered:
+        if self._triggered or speculative_media_enabled():
             self._present(prepared)
 
     def _present(self, prepared: PreparedVideo) -> None:
         token = self._token
-        if token is None or not self._is_current(token):
+        if (token is None or not self._is_current(token)
+                or self._media_prepared_generation == token.request_generation):
             return
         # Replace the provisional identity with the actual MOV/file revision.
         transaction = DetailRenderTransaction(
@@ -220,7 +221,22 @@ class PreviewController(QObject):
         )
         if not self.transactions.refine_prepared_transaction(transaction):
             return
-        self._resolve_preview_window().show_prepared(prepared, transaction)
+        window = self._begin_window_request()
+        self._media_prepared_generation = token.request_generation
+        if speculative_media_enabled():
+            window.prepare_preview(prepared, transaction)
+        else:
+            window.show_prepared(prepared, transaction)
+
+    def _begin_window_request(self):
+        window = self._resolve_preview_window()
+        if self._window_generation != self._generation:
+            self._window_generation = self._generation
+            window.show_placeholder(
+                self._thumbnail, self._anchor,
+                request_generation=self._generation, defer_show=True,
+            )
+        return window
 
     def _preparation_failed(self, token, error) -> None:
         if not self._is_current(token):
@@ -268,7 +284,9 @@ class PreviewController(QObject):
             self._release_activity()
 
     def close_preview(self, delayed: bool = True) -> None:
-        self._cancel_preparation()
+        self._scheduler.cancel()
+        self._released = True
+        delayed = bool(delayed and self._triggered)
         if self._preview_window is not None:
             self._preview_window.close_preview(delayed)
         if not delayed:
@@ -286,6 +304,7 @@ class PreviewController(QObject):
         self.transactions.cancel_current()
         self._token = None
         self._prepared = None
+        self._pressed_index = None
         self._triggered = False
         self._release_activity()
 

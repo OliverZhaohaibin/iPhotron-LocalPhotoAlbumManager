@@ -400,6 +400,17 @@ class _RhiPreviewPopup(QWidget):
         adjusted_preview: bool,
         presentation_state: VideoPresentationState | None = None,
     ) -> None:
+        self.prepare_media(
+            source, adjustments=adjustments, trim_range_ms=trim_range_ms,
+            adjusted_preview=adjusted_preview, presentation_state=presentation_state,
+            speculative=False,
+        )
+        self.activate_preview()
+
+    def prepare_media(
+        self, source: Path, *, adjustments, trim_range_ms, adjusted_preview,
+        presentation_state: VideoPresentationState | None = None, speculative: bool = True,
+    ) -> None:
         self._video_area.complete_runtime()
         self._video_area.set_muted(PREVIEW_WINDOW_MUTED)
         self._video_area.set_viewport_fill_enabled(True)
@@ -431,9 +442,13 @@ class _RhiPreviewPopup(QWidget):
             adjusted_preview=internal_adjusted_preview,
             **prepared_options,
         )
+        if speculative:
+            self._video_area.prepare_preview_frame()
+
+    def activate_preview(self) -> None:
         self.show()
         self.raise_()
-        self._video_area.play()
+        self._video_area.activate_preview_playback()
 
     def close_preview(self) -> None:
         if getattr(self._video_area, "_runtime_ready", True) and self._video_area.has_video():
@@ -615,6 +630,8 @@ class PreviewWindow(QWidget):
         self._gpu_failed = False
         self._fallback_attempted = False
         self._presented = False
+        self._activated = False
+        self._preparation_unavailable = False
         self._requires_gpu_reveal_barrier = sys.platform == "win32"
         self._gpu_reveal_epoch = 0
         self._gpu_reveal_pending = False
@@ -646,6 +663,8 @@ class PreviewWindow(QWidget):
         self._request_generation = int(request_generation)
         self._prepared = self._transaction = None
         self._fallback_attempted = self._presented = self._unavailable_reported = False
+        self._activated = not defer_show
+        self._preparation_unavailable = False
         self._current_native_size = QSizeF()
         self._anchor_rect = at if isinstance(at, QRect) else None
         self._anchor_point = at if isinstance(at, QPoint) else None
@@ -661,11 +680,34 @@ class PreviewWindow(QWidget):
             self.show()
             self.raise_()
         self._placeholder.update()
-        self._first_frame_timer.start()
+        if self._activated:
+            self._first_frame_timer.start()
         if not defer_show:
             preview_event("popup_visible", self._request_generation)
 
     def show_prepared(self, prepared: PreparedVideo, transaction: DetailRenderTransaction) -> None:
+        if transaction.generation != self._request_generation or self._closing_generation is not None:
+            return
+        self._activated = True
+        self._first_frame_timer.start()
+        self.prepare_preview(prepared, transaction, speculative=False)
+
+    def activate_preview(self, generation: int) -> None:
+        if generation != self._request_generation or self._closing_generation is not None:
+            return
+        self._activated = True
+        self._first_frame_timer.start()
+        if self._preparation_unavailable:
+            self.show_unavailable()
+        elif self._using_rhi_popup and self._rhi_popup is not None:
+            self._rhi_popup.activate_preview()
+        elif self._prepared is not None:
+            self._fallback()
+
+    def prepare_preview(
+        self, prepared: PreparedVideo, transaction: DetailRenderTransaction,
+        *, speculative: bool = True,
+    ) -> None:
         if (
             transaction.generation != self._request_generation
             or self._closing_generation is not None
@@ -686,7 +728,8 @@ class PreviewWindow(QWidget):
         self._current_native_size = QSizeF(width, height)
         self._apply_layout_for_anchor()
         if os.environ.get("IPHOTO_PREVIEW_BACKEND", "auto").lower() == "raster" or self._gpu_failed:
-            self._fallback()
+            if self._activated:
+                self._fallback()
             return
         try:
             self._ensure_rhi_popup(prepared)
@@ -707,14 +750,18 @@ class PreviewWindow(QWidget):
             self._rhi_popup._video_area._profile_request_generation = transaction.generation
             for surface in (self._rhi_popup._video_area.renderer, self._rhi_popup._video_area.edit_viewer):
                 surface._profile_request_generation = transaction.generation
-            self._rhi_popup.show_preview(
+            preview_event("media_prepare_start", transaction.generation)
+            self._rhi_popup.prepare_media(
                 prepared.media_path,
                 adjustments=prepared.adjustments,
                 trim_range_ms=prepared.trim_range_ms,
                 adjusted_preview=prepared.adjusted_preview,
                 presentation_state=state,
+                speculative=speculative,
             )
-            if not self._requires_gpu_reveal_barrier:
+            if self._activated:
+                self._rhi_popup.activate_preview()
+            if self._activated and not self._requires_gpu_reveal_barrier:
                 preview_event("popup_visible", transaction.generation)
             preview_event("source_set", transaction.generation, backend="gpu")
         except Exception:  # noqa: BLE001 - optional GPU initialization boundary
@@ -807,6 +854,7 @@ class PreviewWindow(QWidget):
             and self._using_rhi_popup
             and self._prepared is not None
             and self._closing_generation is None
+            and self._activated
         )
 
     def _on_gpu_content_submitted(
@@ -869,6 +917,7 @@ class PreviewWindow(QWidget):
             or not self._using_rhi_popup
             or self._prepared is None
             or self._closing_generation is not None
+            or not self._activated
         ):
             return
         if self._requires_gpu_reveal_barrier:
@@ -888,6 +937,7 @@ class PreviewWindow(QWidget):
             if self._requires_gpu_reveal_barrier:
                 preview_event("popup_visible", generation)
             preview_event("gpu_presented", generation)
+            preview_event("video_visible", generation)
             self.mediaPresented.emit(generation)
 
     def _queue_gpu_failure(self, popup: _RhiPreviewPopup) -> None:
@@ -926,6 +976,8 @@ class PreviewWindow(QWidget):
             if self._requires_gpu_reveal_barrier:
                 self._rhi_popup.setWindowOpacity(0.0)
             self._rhi_popup.close_preview()
+        if not self._activated:
+            return
         if self._fallback_attempted or prepared is None or not prepared.raster_safe:
             preview_event("raster_unavailable", self._request_generation,
                           reason="already_attempted" if self._fallback_attempted else "presentation_not_supported")
@@ -968,6 +1020,9 @@ class PreviewWindow(QWidget):
         self._first_frame_timer.stop()
         self._stop_media()
         self._using_rhi_popup = False
+        self._preparation_unavailable = True
+        if not self._activated:
+            return
         if self._frame is not None:
             self._frame.hide()
         self._placeholder.show()
@@ -1085,6 +1140,7 @@ class PreviewWindow(QWidget):
         self._prepared = self._transaction = None
         self._using_rhi_popup = False
         preview_event("closed", generation)
+        preview_event("resources_released", generation)
         self.previewClosed.emit(generation)
 
     def closeEvent(self, event) -> None:

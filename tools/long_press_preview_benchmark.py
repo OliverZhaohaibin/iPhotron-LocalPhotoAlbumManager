@@ -46,7 +46,8 @@ def summarize(paths):
             for v in records if v.get("stage") == PREFIX + "request_bound"
         }
         aliases = {"preparation_started": "metadata_prepare_start",
-                   "preparation_ready": "metadata_ready", "video_source_set": "source_set"}
+                   "preparation_ready": "metadata_ready", "video_source_set": "source_set",
+                   "first_valid_frame_decoded": "decoded_frame"}
         for value in records:
             stage = str(value.get("stage", ""))
             request = value.get("generation")
@@ -89,6 +90,8 @@ def summarize(paths):
                     io[name] += int(count)
             if stage == "gui_task":
                 values["gui_event_loop_task"].append(float(details["duration_ms"]))
+            if stage == "gui_press":
+                values["gui_press"].append(float(details["duration_ms"]))
             if stage == "gui_delay":
                 values["gui_event_loop_delay"].append(float(details["duration_ms"]))
             if stage.endswith("_end") and isinstance(details.get("duration_ms"), (int, float)):

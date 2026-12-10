@@ -3100,3 +3100,50 @@ def test_video_sink_frame_and_old_errors_retire_before_next_source(qapp, mocker)
     old_error(object(), 'retired decoder error')
     assert not failures
     area.stop()
+
+
+@pytest.mark.parametrize("activate_before_frame", [False, True])
+def test_speculative_first_frame_filters_trim_and_promotes_without_source_reload(qapp, mocker, activate_before_frame):
+    va = VideoArea(profile_scope="long_press_preview")
+    source = Path("/fake/trimmed.mov")
+    set_source = mocker.patch.object(va._player, "setSource", wraps=va._player.setSource)
+    va.begin_load(source, 41)
+    va.commit_presentation(VideoPresentationState(41, {}, (1000, 2500), False, 0, 64, 64, False))
+    va.prepare_preview_frame()
+    va._player._media_status = QMediaPlayer.MediaStatus.LoadedMedia
+    va._on_media_status_changed(QMediaPlayer.MediaStatus.LoadedMedia)
+    if activate_before_frame:
+        va.activate_preview_playback()
+    fmt = QVideoFrameFormat(QSize(64, 64), QVideoFrameFormat.PixelFormat.Format_RGBA8888)
+    before = QVideoFrame(fmt); before.setStartTime(985000)
+    current = QVideoFrame(fmt); current.setStartTime(1001667)
+    va._queue_video_frame(before, generation=va._media_generation)
+    assert va._pending_video_frame is None
+    va._queue_video_frame(current, generation=va._media_generation)
+    assert va._pending_video_frame.startTime() == 1001667
+    assert va._player.playbackState() == (
+        QMediaPlayer.PlaybackState.PlayingState if activate_before_frame
+        else QMediaPlayer.PlaybackState.PausedState
+    )
+    va.activate_preview_playback()
+    assert va.is_playing()
+    assert set_source.call_count == 1
+    old_handler = va._video_frame_handler
+    va.stop()
+    old_handler(current)
+    assert va._pending_video_frame is None and va._last_presented_video_frame is None
+    assert not va._video_output_attached and va.current_source() is None
+    qapp.processEvents()
+
+
+def test_speculative_trim_does_not_accept_unknown_timestamps(qapp, mocker):
+    va = VideoArea(profile_scope="long_press_preview")
+    va.begin_load(Path("/fake/unknown.mov"), 42)
+    va.commit_presentation(VideoPresentationState(42, {}, (1000, 2500), False, 0, 64, 64, False))
+    va.prepare_preview_frame()
+    failure = mocker.Mock()
+    va.mediaLoadFailed.connect(failure)
+    frame = QVideoFrame(QVideoFrameFormat(QSize(64, 64), QVideoFrameFormat.PixelFormat.Format_RGBA8888))
+    va._queue_video_frame(frame)
+    failure.assert_called_once()
+    assert va._pending_video_frame is None

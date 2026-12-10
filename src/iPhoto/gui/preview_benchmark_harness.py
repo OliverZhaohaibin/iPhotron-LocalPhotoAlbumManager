@@ -409,7 +409,13 @@ class PreviewBenchmarkHarness(QObject):
         else:
             event("rapid_press", self.generation)
         self._input_started = True
-        self._mouse(QEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton)
+        started = time.perf_counter()
+        self.in_trigger = True
+        try:
+            self._mouse(QEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton)
+        finally:
+            self.in_trigger = False
+        event("gui_press", self.generation, duration_ms=(time.perf_counter() - started) * 1000)
         if not self._intermediate:
             event("request_bound", self.generation, request_generation=self.controller._generation)
         if self._intermediate:
@@ -672,6 +678,7 @@ class PreviewBenchmarkHarness(QObject):
             native=native,
             packaged=packaged,
             performance_evidence=native and packaged and not self.plan.get("capture_frames", False),
+            variant=os.environ.get("IPHOTO_PREVIEW_BENCHMARK_VARIANT", "final"),
             frame_captures=bool(self.plan.get("capture_frames", False)),
             resource_metrics=getattr(self, "resource_support", False),
             gpu_utilization="not_collected",

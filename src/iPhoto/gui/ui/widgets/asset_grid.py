@@ -187,6 +187,9 @@ class AssetGrid(QListView):
         self._schedule_visible_rows_update()
 
     def scrollContentsBy(self, dx: int, dy: int) -> None:  # type: ignore[override]
+        if dx or dy:
+            self.previewCancelled.emit()
+            self._cancel_pending_long_press()
         super().scrollContentsBy(dx, dy)
         self._schedule_visible_rows_update()
 

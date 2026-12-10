@@ -49,6 +49,8 @@ class Window(QObject):
         super().__init__()
         self.show_placeholder = Mock()
         self.show_prepared = Mock()
+        self.prepare_preview = Mock()
+        self.activate_preview = Mock()
         self.close_preview = Mock()
         self.show_unavailable = Mock()
 
@@ -91,13 +93,14 @@ def test_press_prepares_but_never_constructs_window_or_player(qapp, tmp_path):
     c._prepare_press(v, m.index(0, 0))
     assert len(s.requests) == 1
     w.show_placeholder.assert_not_called()
-    w.show_prepared.assert_not_called()
+    w.prepare_preview.assert_not_called()
     assert not session.foreground_activity.active
     s.ready.emit(c._token, p)
-    w.show_prepared.assert_not_called()
+    w.prepare_preview.assert_called_once()
+    w.activate_preview.assert_not_called()
     c._handle_request_preview(v, m.index(0, 0))
-    w.show_prepared.assert_called_once()
-    value, tx = w.show_prepared.call_args.args
+    w.prepare_preview.assert_called_once()
+    value, tx = w.prepare_preview.call_args.args
     assert value is p
     assert tx.source_identity.source_mtime_ns == 99
     assert tx.source_identity.path == p.media_path
@@ -111,9 +114,9 @@ def test_trigger_before_preparation_keeps_placeholder_and_commits_only_current(q
     token = c._token
     c._handle_request_preview(v, m.index(0, 0))
     w.show_placeholder.assert_called_once()
-    w.show_prepared.assert_not_called()
+    w.prepare_preview.assert_not_called()
     s.ready.emit(token, p)
-    w.show_prepared.assert_called_once()
+    w.prepare_preview.assert_called_once()
     w.mediaPresented.emit(token.request_generation)
     assert c.transactions.snapshot.state is DetailRenderState.PRESENTED
 
@@ -125,7 +128,7 @@ def test_release_cancels_pending_delivery_but_retains_activity_until_delayed_clo
     c._handle_request_preview(v, m.index(0, 0))
     c.close_preview_after_release()
     s.ready.emit(token, p)
-    w.show_prepared.assert_not_called()
+    w.prepare_preview.assert_not_called()
     assert session.foreground_activity.active
     w.previewClosed.emit(token.request_generation)
     assert not session.foreground_activity.active
@@ -143,9 +146,9 @@ def test_old_library_result_and_old_close_cannot_affect_next_request(qapp, tmp_p
     s.ready.emit(old, p)
     w.previewClosed.emit(old.request_generation)
     assert session.foreground_activity.active
-    w.show_prepared.assert_not_called()
+    w.prepare_preview.assert_not_called()
     s.ready.emit(new, p)
-    w.show_prepared.assert_called_once()
+    w.prepare_preview.assert_called_once()
 
 
 def test_preparation_error_keeps_thumbnail_releases_activity_and_is_terminal(qapp, tmp_path):
@@ -176,3 +179,42 @@ def test_descriptor_does_not_read_live_motion_role_or_filesystem(qapp, tmp_path,
     )
     result = PreviewController._descriptor(model.index(0, 0))
     assert result.is_live and result.media_path is None
+
+
+def test_speculative_media_cancel_is_immediate_and_has_no_foreground_lease(qapp, tmp_path):
+    c, s, w, session, m, v, p, b = setup_preview(qapp, tmp_path)
+    c._prepare_press(v, m.index(0, 0))
+    token = c._token
+    s.ready.emit(token, p)
+    w.prepare_preview.assert_called_once()
+    assert not session.foreground_activity.active
+    c._cancel_preparation()
+    w.close_preview.assert_called_with(False)
+    s.ready.emit(token, p)
+    assert w.prepare_preview.call_count == 1
+    assert c._token is None
+    assert c.transactions.snapshot.state is DetailRenderState.CANCELLED
+
+
+def test_metadata_ready_and_trigger_promote_one_media_request(qapp, tmp_path):
+    c, s, w, session, m, v, p, b = setup_preview(qapp, tmp_path)
+    c._prepare_press(v, m.index(0, 0))
+    s.ready.emit(c._token, p)
+    c._handle_request_preview(v, m.index(0, 0))
+    c._handle_request_preview(v, m.index(0, 0))
+    w.prepare_preview.assert_called_once()
+    w.activate_preview.assert_called_once_with(c._generation)
+    assert session.foreground_activity.active
+    c.shutdown()
+    assert not session.foreground_activity.active
+
+
+def test_changed_cached_source_revision_rejects_prepared_media(qapp, tmp_path):
+    from dataclasses import replace
+    c, s, w, session, m, v, p, b = setup_preview(qapp, tmp_path)
+    c._prepare_press(v, m.index(0, 0))
+    token = c._token
+    m.preview_descriptor = lambda _: replace(c._request, info={"index_revision": 2})
+    s.ready.emit(token, p)
+    w.prepare_preview.assert_not_called()
+    c.shutdown()

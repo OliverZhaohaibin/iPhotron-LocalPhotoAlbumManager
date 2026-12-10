@@ -197,6 +197,11 @@ class VideoArea(QWidget):
     ) -> None:
         super().__init__(parent)
         self._profile_scope = profile_scope
+        self._preview_priming_generation = None
+        self._preview_primed = False
+        self._preview_activated = False
+        self._preview_decoder_started = False
+        self._preview_first_valid_generation = None
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         # Prevent the WA_TranslucentBackground cascade from the main window
         # from making the video surface transparent.
@@ -1041,6 +1046,45 @@ class VideoArea(QWidget):
         """Pause playback."""
         self._player.pause()
 
+    def prepare_preview_frame(self) -> None:
+        """Prime this committed session without showing a surface or playing sound."""
+        if not self._presentation_committed or self._current_source is None:
+            return
+        self._preview_priming_generation = self._media_generation
+        self._preview_primed = False
+        self._preview_activated = False
+        self.set_muted(True)
+        self._start_preview_decoder()
+
+    def _start_preview_decoder(self) -> None:
+        if (
+            self._preview_priming_generation != self._media_generation
+            or self._current_source is None or self._preview_primed or self._preview_decoder_started
+        ):
+            return
+        if self._player.mediaStatus() in {
+            QMediaPlayer.MediaStatus.LoadedMedia,
+            QMediaPlayer.MediaStatus.BufferingMedia,
+            QMediaPlayer.MediaStatus.BufferedMedia,
+        }:
+            self._preview_decoder_started = True
+            self._player.setPosition(self._trim_in_ms)
+            self._player.play()
+
+    def activate_preview_playback(self) -> None:
+        """Promote the same decoder; never reset its source or retained frame."""
+        if self._preview_activated:
+            return
+        self._preview_activated = True
+        if self._preview_priming_generation == self._media_generation:
+            if self._preview_primed:
+                self._preview_primed = False
+                self._player.play()
+                self._emit_profile_event("playback_resumed", generation=self._detail_request_generation)
+            # A decoder which is already priming must keep its exact position.
+            return
+        self.play()
+
     def seek(self, position: int) -> None:
         """Seek to a specific position in milliseconds."""
         self._restart_from_trim_in_on_play = False
@@ -1122,6 +1166,11 @@ class VideoArea(QWidget):
         """Invalidate queued frames and release every downstream frame owner."""
 
         self._media_generation += 1
+        self._preview_decoder_started = False
+        self._preview_priming_generation = None
+        self._preview_primed = False
+        self._preview_activated = False
+        self._preview_first_valid_generation = None
         self._bind_error_generation(self._media_generation)
         self._end_detection_armed_media_generation = None
         self._bind_end_detection_generation(self._media_generation)
@@ -1284,6 +1333,28 @@ class VideoArea(QWidget):
             return
         if frame is None or not frame.isValid():
             return
+        if self._profile_scope == "long_press_preview":
+            if self._preview_primed and not self._preview_activated:
+                return
+            pts = frame.startTime()
+            if self._trim_in_ms > 0 and pts < 0:
+                self._player.pause()
+                self._on_error_occurred(None, "Cannot verify the trimmed preview frame timestamp.")
+                return
+            if pts >= 0 and (pts < self._trim_in_ms * 1000 or (
+                self._trim_out_ms > self._trim_in_ms and pts >= self._trim_out_ms * 1000
+            )):
+                return
+            if self._preview_first_valid_generation != frame_generation:
+                self._preview_first_valid_generation = frame_generation
+                self._emit_profile_event(
+                    "first_valid_frame_decoded", generation=self._detail_request_generation,
+                    pts_us=pts, media_generation=frame_generation,
+                )
+                if self._preview_priming_generation == frame_generation and not self._preview_activated:
+                    self._preview_primed = True
+                    self._player.pause()
+                    self._emit_profile_event("speculative_frame_paused", generation=self._detail_request_generation)
         queued_frame = frame
         if QVideoFrame is not None:
             try:
@@ -1596,6 +1667,7 @@ class VideoArea(QWidget):
             return
         if status == QMediaPlayer.MediaStatus.LoadedMedia:
             self._emit_profile_event("media_loaded", generation=self._detail_request_generation)
+            self._start_preview_decoder()
         if status == QMediaPlayer.MediaStatus.EndOfMedia:
             if not self._end_detection_is_armed(event_generation):
                 return

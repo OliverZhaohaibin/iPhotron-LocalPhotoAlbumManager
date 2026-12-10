@@ -103,3 +103,18 @@ def test_shader_byte_warmup_keeps_first_shader_load_off_gui_disk_path(qapp, monk
     )
     assert _load_shader(_SHADER_DIR / "video_renderer.vert.qsb").isValid()
     shader_bytes.cache_clear()
+
+
+def test_opengl_shader_warmup_and_gui_use_identical_path_keys(qapp, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from iPhoto.gui.shader_data import shader_bytes, warm_preview_shaders
+    from iPhoto.gui.ui.widgets.gl_shader_manager import _load_shader_source
+    shader_bytes.cache_clear()
+    with ThreadPoolExecutor(1) as pool:
+        pool.submit(warm_preview_shaders, adjusted=True, backend="opengl").result()
+    def forbidden(*args, **kwargs):
+        raise AssertionError("GUI shader source read/resolve")
+    monkeypatch.setattr(Path, "read_bytes", forbidden)
+    monkeypatch.setattr(Path, "resolve", forbidden)
+    assert "main" in _load_shader_source("gl_image_viewer.vert")
+    assert "main" in _load_shader_source("gl_image_viewer.frag")

@@ -264,6 +264,7 @@ class GLRenderer:
                            gl.GL_CULL_FACE, gl.GL_SCISSOR_TEST):
             gf.glDisable(capability)
 
+    @profiled_render_stage("gpu_draw")
     def render(
         self,
         *,

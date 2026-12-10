@@ -38,6 +38,7 @@ from ....config import (
     PREVIEW_WINDOW_MUTED,
 )
 from ....application.services.video_preparation_service import PreparedVideo
+from ...detail_profile import profiled_render_stage
 from ...detail_pipeline import DetailRenderTransaction, VideoPresentationState
 from ...preview_preparation import preview_event
 from ...preview_policy import immediate_feedback_enabled
@@ -641,6 +642,8 @@ class PreviewWindow(QWidget):
         self._using_rhi_popup = False
         self._rhi_popup = None
         self._media = None
+        self._raster_frame_handler = None
+        self._raster_error_handler = None
         self._frame = None
         self._placeholder = _PreviewPlaceholder(self)
         self._placeholder.painted.connect(self._placeholder_painted)
@@ -919,6 +922,9 @@ class PreviewWindow(QWidget):
         self._animation_complete = True
         self._update_feedback_geometry()
         preview_event("animation_end", generation)
+        if self._media is not None and not self._using_rhi_popup and self._frame is not None:
+            self._frame.show()
+            self._show_feedback_host()
         self._maybe_start_gpu()
         if self._gpu_ready_generation == generation:
             self._gpu_presented(generation)
@@ -949,6 +955,7 @@ class PreviewWindow(QWidget):
         else:
             start()
 
+    @profiled_render_stage("popup_prepare")
     def _ensure_rhi_popup(self, prepared: PreparedVideo | None) -> None:
         profile = None if prepared is None else _RhiPreviewPopup._render_profile(
             adjustments=prepared.adjustments,
@@ -1172,7 +1179,9 @@ class PreviewWindow(QWidget):
         self._fallback()
 
     def _media_failed(self, _path, _message) -> None:
-        self.show_unavailable()
+        if (self._prepared is not None and _path == self._prepared.media_path
+                and self._closing_generation is None):
+            self.show_unavailable()
 
     def _first_frame_timeout(self) -> None:
         if not self._presented or self._gpu_reveal_pending:
@@ -1205,14 +1214,23 @@ class PreviewWindow(QWidget):
                 self._frame = _PreviewFrame(self._corner_radius, self)
                 self._media = MediaController(self)
                 self._media.set_muted(PREVIEW_WINDOW_MUTED)
-                self._media.errorOccurred.connect(self._raster_failed)
-                self._frame.video_item().framePainted.connect(self._raster_presented)
+            if self._raster_error_handler is not None:
+                self._media.errorOccurred.disconnect(self._raster_error_handler)
+                self._frame.video_item().framePainted.disconnect(self._raster_frame_handler)
+            generation = self._request_generation
+            self._raster_error_handler = lambda message: self._raster_failed(message, generation)
+            self._raster_frame_handler = lambda: self._raster_presented(generation)
+            self._media.errorOccurred.connect(self._raster_error_handler)
+            self._frame.video_item().framePainted.connect(self._raster_frame_handler)
             host = self._feedback_host
             if host is not None and host is self._rhi_popup:
                 self._frame.setParent(host._content_frame)
             self._media.set_video_output(self._frame.video_item())
             self._apply_layout_for_anchor()
-            self._frame.show()
+            if not self._feedback_started or self._animation_complete:
+                self._frame.show()
+            else:
+                self._frame.hide()
             if host is not None:
                 self._show_feedback_host()
             else:
@@ -1226,11 +1244,14 @@ class PreviewWindow(QWidget):
             logging.getLogger(__name__).exception("Raster long-press preview initialization failed")
             self.show_unavailable()
 
-    def _raster_failed(self, _message) -> None:
-        self.show_unavailable()
+    def _raster_failed(self, _message, generation=None) -> None:
+        if (generation is None or generation == self._request_generation) and self._closing_generation is None:
+            self.show_unavailable()
 
-    def _raster_presented(self) -> None:
-        if self._presented or self._using_rhi_popup or self._prepared is None:
+    def _raster_presented(self, generation=None) -> None:
+        if (self._presented or self._using_rhi_popup or self._prepared is None
+                or self._closing_generation is not None
+                or (generation is not None and generation != self._request_generation)):
             return
         self._presented = True
         self._first_frame_timer.stop()
@@ -1242,6 +1263,8 @@ class PreviewWindow(QWidget):
         self.mediaPresented.emit(self._request_generation)
 
     def show_unavailable(self) -> None:
+        if self._closing_generation is not None:
+            return
         self._first_frame_timer.stop()
         self._stop_media()
         self._using_rhi_popup = False
@@ -1375,9 +1398,10 @@ class PreviewWindow(QWidget):
         self.hide()
         generation = self._request_generation
         self._prepared = self._transaction = None
+        self._activated = False
         self._using_rhi_popup = False
         preview_event("closed", generation)
-        preview_event("resources_released", generation)
+        preview_event("media_resources_released", generation)
         self.previewClosed.emit(generation)
 
     def closeEvent(self, event) -> None:

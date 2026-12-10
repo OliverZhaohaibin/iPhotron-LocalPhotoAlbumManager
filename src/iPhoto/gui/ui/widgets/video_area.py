@@ -1579,6 +1579,8 @@ class VideoArea(QWidget):
             return
         self._awaiting_first_gpu_frame_generation = None
         self._end_detection_armed_media_generation = event_generation
+        self._emit_profile_event("first_gpu_submission", generation=generation,
+                                 content_serial=int(content_serial))
         self.mediaFirstFrameReady.emit(generation)
 
         if not self._end_detection_is_armed(event_generation):

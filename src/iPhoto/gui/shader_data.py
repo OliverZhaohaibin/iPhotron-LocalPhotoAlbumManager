@@ -10,6 +10,12 @@ import os
 _SHADER_DIR = Path(__file__).parent / "ui" / "widgets"
 
 
+def shader_resource_path(filename: str) -> Path:
+    # Keep one spelling even when the checkout is reached through a symlink.
+    # Resolving it again on a GUI shader load both performs I/O and misses LRU keys.
+    return _SHADER_DIR / filename
+
+
 def program_shader_source(source: str) -> str:
     """Namespace test binaries without altering production shaders or driver settings."""
     if not os.environ.get("IPHOTO_PREVIEW_BENCHMARK_PLAN"):
@@ -40,4 +46,4 @@ def warm_preview_shaders(*, adjusted: bool, backend: str) -> None:
             "image_viewer_overlay.frag.qsb",
         )
     for name in names:
-        shader_bytes(_SHADER_DIR / name)
+        shader_bytes(shader_resource_path(name))

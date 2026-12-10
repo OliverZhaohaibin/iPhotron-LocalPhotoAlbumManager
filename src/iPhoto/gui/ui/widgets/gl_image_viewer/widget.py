@@ -1112,7 +1112,6 @@ class GLImageViewer(QRhiWidget):
         self._video_frame_presentation_pending = True
         self._pending_video_reset_view = False
 
-    @profiled_render_stage("video_gpu_upload")
     def _upload_pending_video_source(self) -> bool:
         """Upload and consume a video source outside a suppressed transition."""
 

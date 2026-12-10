@@ -214,7 +214,23 @@ def test_changed_cached_source_revision_rejects_prepared_media(qapp, tmp_path):
     c, s, w, session, m, v, p, b = setup_preview(qapp, tmp_path)
     c._prepare_press(v, m.index(0, 0))
     token = c._token
-    m.preview_descriptor = lambda _: replace(c._request, info={"index_revision": 2})
+    request = c._request
+    m.preview_descriptor = lambda _: replace(request, info={"index_revision": 2})
     s.ready.emit(token, p)
     w.prepare_preview.assert_not_called()
     c.shutdown()
+
+
+def test_active_source_revision_change_releases_only_its_current_lease(qapp, tmp_path):
+    from dataclasses import replace
+    c, s, w, session, m, v, p, b = setup_preview(qapp, tmp_path)
+    c._prepare_press(v, m.index(0, 0))
+    s.ready.emit(c._token, p)
+    c._handle_request_preview(v, m.index(0, 0))
+    request = c._request
+    m.preview_descriptor = lambda _: replace(request, info={"index_revision": 2})
+    m.dataChanged.emit(m.index(0, 0), m.index(0, 0), [])
+    assert c._token is None and not session.foreground_activity.active
+    w.close_preview.assert_called_with(False)
+    c.shutdown()
+    qapp.processEvents()

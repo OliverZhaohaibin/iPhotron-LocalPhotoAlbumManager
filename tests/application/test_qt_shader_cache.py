@@ -100,3 +100,19 @@ def test_preview_benchmark_isolates_shader_cache_from_saved_library(tmp_path):
     assert result==isolated/'.iPhoto'/'cache'/'shaders'
     assert not (production/'.iPhoto').exists()
     assert env['__GL_SHADER_DISK_CACHE_PATH']==str(result/'driver')
+
+
+def test_program_cache_isolation_is_only_enabled_in_the_benchmark_process(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from PySide6.QtCore import QStandardPaths
+    from iPhoto.bootstrap import qt_shader_cache as module
+    isolated_env = {"IPHOTO_PREVIEW_BENCHMARK_PLAN": str(tmp_path / "plan.json"),
+                    "IPHOTO_SETTINGS_PATH": str(tmp_path / "settings.json")}
+    enable = Mock()
+    monkeypatch.setattr(QStandardPaths, "setTestModeEnabled", enable)
+    configure_shader_cache_environment(environ=isolated_env)
+    enable.assert_not_called()
+    # Model the actual child-process environment without changing the host's Qt paths.
+    monkeypatch.setattr(module.os, "environ", isolated_env)
+    configure_shader_cache_environment()
+    enable.assert_called_once_with(True)

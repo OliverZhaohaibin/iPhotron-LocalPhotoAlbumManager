@@ -72,3 +72,13 @@ def test_raster_paint_statistics_do_not_start_hold_before_window_reveal():
     PreviewBenchmarkHarness._raster_painted(harness, item, observe_reveal=False)
     assert harness._presented_frames == 1
     harness._first_raster_frame.assert_not_called()
+
+
+def test_benchmark_rejects_pretrim_and_unknown_trim_frame_times():
+    from iPhoto.gui.preview_benchmark_harness import frame_matches_trim
+    frame = Mock()
+    for pts, expected in [(985000, False), (1001667, True), (-1, False), (2500000, False)]:
+        frame.startTime.return_value = pts
+        assert frame_matches_trim(frame, 1000, 2500) is expected
+    frame.startTime.return_value = -1
+    assert frame_matches_trim(frame, 0, 2500)

@@ -707,3 +707,19 @@ def test_macos_feedback_uses_one_prepared_native_shell_even_when_metadata_is_lat
     finally:
         window.close()
         qapp.processEvents()
+
+
+def test_raster_late_paint_and_error_cannot_revive_released_preview(qapp):
+    window = PreviewWindow()
+    try:
+        window.show_placeholder(None, request_generation=1)
+        window._prepared = _prepared_video()
+        failed = Mock()
+        window.previewUnavailable.connect(failed)
+        window.close_preview(True)
+        window._raster_presented(1)
+        window._raster_failed("late error", 1)
+        assert not window._presented
+        failed.assert_not_called()
+    finally:
+        window.close()

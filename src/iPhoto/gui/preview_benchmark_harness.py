@@ -28,6 +28,12 @@ def event(stage, generation, **details):
     )
 
 
+def frame_matches_trim(frame, trim_in_ms: int, trim_out_ms: int) -> bool:
+    pts = frame.startTime()
+    return ((pts >= trim_in_ms * 1000 or (pts < 0 and trim_in_ms == 0))
+            and (pts < 0 or trim_out_ms <= trim_in_ms or pts < trim_out_ms * 1000))
+
+
 class PreviewBenchmarkHarness(QObject):
     def __init__(self, app, runtime, plan_path, metadata_path):
         super().__init__(runtime)
@@ -210,6 +216,8 @@ class PreviewBenchmarkHarness(QObject):
                 and area._accept_video_frames
                 and frame is not None
                 and frame.isValid()
+                and frame_matches_trim(frame, getattr(area, "_trim_in_ms", 0), getattr(area, "_trim_out_ms", 0))
+                and not (getattr(area, "_preview_primed", False) and not getattr(area, "_preview_activated", False))
             ):
                 self._record_decoded(frame)
             return queue(frame, *args, **kwargs)
@@ -227,7 +235,7 @@ class PreviewBenchmarkHarness(QObject):
         if timestamp != self._last_decoded_timestamp:
             self._decoded_frames += 1
             self._last_decoded_timestamp = timestamp
-        event("decoded_frame", self.generation)
+        event("decoded_frame", self.generation, pts_us=timestamp)
         if not self.format_recorded:
             self.format_recorded = True
             fmt = frame.surfaceFormat()
@@ -272,7 +280,21 @@ class PreviewBenchmarkHarness(QObject):
         if generation != window._request_generation:
             return
         if getattr(window, "_using_rhi_popup", False):
-            self._first_frame(window._rhi_popup._video_area)
+            area = window._rhi_popup._video_area
+            frame = getattr(area, "_last_presented_video_frame", None)
+            if frame is not None and frame.isValid():
+                pts = frame.startTime()
+                trim = getattr(area, "_trim_in_ms", 0)
+                event("visible_content", self.generation, pts_us=pts, trim_in_ms=trim,
+                      trim_verified=not trim or pts >= trim * 1000)
+            self._first_frame(area)
+            if getattr(self, "plan", {}).get("capture_frames"):
+                sample = self.generation
+                def capture_first():
+                    if self.active is not None and self.generation == sample and self.presented:
+                        surface = area._surface_stack.currentWidget()
+                        surface.grabFramebuffer().save(str(self.metadata_path.parent / f"first-{sample:04d}.png"))
+                QTimer.singleShot(0, capture_first)
         else:
             self._first_raster_frame()
 
@@ -505,6 +527,8 @@ class PreviewBenchmarkHarness(QObject):
                 image = window._frame.grab().toImage()
             if image is not None and not image.isNull():
                 image.save(str(self.metadata_path.parent / f"frame-{self.generation:04d}.png"))
+        if not self.presented:
+            event("cancellation", self.generation)
         event("release", self.generation)
         self._mouse(QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton)
         QTimer.singleShot(200, self._after_close)
@@ -556,6 +580,7 @@ class PreviewBenchmarkHarness(QObject):
             media_sources=sources,
             sink_frames=sink_frames,
             media_texture_bytes=texture_bytes,
+            foreground_lease_held=getattr(self.controller, "_lease", None) is not None,
             probe_cache_hits=cache.hits,
             probe_cache_misses=cache.misses,
             shadow_paints_during_playback=(

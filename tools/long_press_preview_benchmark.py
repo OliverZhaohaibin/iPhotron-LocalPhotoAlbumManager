@@ -63,7 +63,7 @@ def summarize(paths):
     resources = defaultdict(list)
     probe_count = gui_probes = stale_presented = 0
     fps = []
-    failures = cancelled = decoded_before_trigger = 0
+    failures = cancelled = decoded_before_trigger = invalid_trim = 0
     for events in samples.values():
         stages = {}
         frames = []
@@ -100,6 +100,8 @@ def summarize(paths):
             if stage == "probe":
                 probe_count += 1
                 gui_probes += int(bool(details.get("gui")))
+            if stage == "visible_content" and details.get("trim_verified") is False:
+                invalid_trim += 1
             if stage == "resource":
                 for name in ("rss_bytes", "cpu_percent", "threads", "handles"):
                     if isinstance(details.get(name), (int, float)):
@@ -153,6 +155,7 @@ def summarize(paths):
             failed=failures,
             cancelled=cancelled,
             decoded_before_trigger=decoded_before_trigger,
+            invalid_trim_presentations=invalid_trim,
             fps=dict(count=len(fps), p50=_percentile(fps, 0.5), p95=_percentile(fps, 0.95)),
             resource_peaks={k: max(v) for k, v in resources.items()},
         ),
@@ -167,6 +170,7 @@ def validate(summary, runtime=None, minimum_samples=30):
         gui_video_read=d["gui_io"].get("read_bytes", 0) == 0,
         stale_presented=d["stale_presented"] == 0,
         failed=d["failed"] == 0,
+        trim_verified=d.get("invalid_trim_presentations", 0) == 0,
     )
     if runtime is not None:
         checks["native_packaged_evidence"] = bool(runtime.get("performance_evidence"))

@@ -69,6 +69,7 @@ class PreviewController(QObject):
         self._anchor = None
         self._thumbnail = None
         self._pressed_index = None
+        self._watched_model = None
 
     def bind_view(self, view: AssetGrid) -> None:
         view.previewProbeRequested.connect(partial(self._prepare_press, view))
@@ -115,6 +116,8 @@ class PreviewController(QObject):
         self._generation += 1
         self._request = request
         self._pressed_index = QPersistentModelIndex(index)
+        self._watched_model = index.model()
+        self._watched_model.dataChanged.connect(self._source_changed)
         self._token = PreviewToken(self._library_epoch_getter(), self._generation, request.asset_id)
         self._session = self._session_getter() if self._session_getter else None
         self._prepared = None
@@ -162,6 +165,12 @@ class PreviewController(QObject):
             and self._pressed_index is not None and self._pressed_index.isValid()
             and self._descriptor(QModelIndex(self._pressed_index)) == self._request
         )
+
+    def _source_changed(self, first, last, _roles=None) -> None:
+        index = self._pressed_index
+        if (index is not None and index.isValid() and first.row() <= index.row() <= last.row()
+                and self._descriptor(QModelIndex(index)) != self._request):
+            self.cancel_preview()
 
     def _handle_request_preview(self, view: AssetGrid, index: QModelIndex) -> None:
         started = time.perf_counter()
@@ -299,14 +308,22 @@ class PreviewController(QObject):
         self.close_preview(False)
 
     def _window_closed(self, generation: int) -> None:
-        if generation != self._generation:
+        if (generation != self._generation or
+                (self._token is None and self._lease is None and not self._active)):
             return
         self.transactions.cancel_current()
+        if self._watched_model is not None:
+            try:
+                self._watched_model.dataChanged.disconnect(self._source_changed)
+            except (RuntimeError, TypeError):
+                pass
+            self._watched_model = None
         self._token = None
         self._prepared = None
         self._pressed_index = None
         self._triggered = False
         self._release_activity()
+        preview_event("resources_released", generation)
 
     def _release_activity(self) -> None:
         if self._lease is not None:

@@ -7,11 +7,10 @@ from iPhoto.gui.detail_profile import profiled_render_stage, render_stage
 
 import logging
 from ctypes import c_uint
-from pathlib import Path
 from typing import Optional
 
 from OpenGL import GL as gl
-from iPhoto.gui.shader_data import shader_bytes, program_shader_source
+from iPhoto.gui.shader_data import shader_bytes, program_shader_source, shader_resource_path
 from iPhoto.gui.preview_policy import cached_programs_enabled
 
 from PySide6.QtCore import QObject
@@ -163,7 +162,7 @@ _UNIFORM_NAMES = (
 def _load_shader_source(filename: str) -> str:
     """Return the GLSL source stored alongside this module."""
 
-    shader_path = Path(__file__).resolve().with_name(filename)
+    shader_path = shader_resource_path(filename)
     try:
         return shader_bytes(shader_path).decode("utf-8")
     except OSError as exc:
@@ -274,6 +273,7 @@ class ShaderManager:
             self.dummy_vao = None
         if self.program is not None:
             self.program.removeAllShaders()
+            self.program.deleteLater()
             self.program = None
         self.uniform_locations.clear()
         if self.overlay_vao is not None:
@@ -281,6 +281,7 @@ class ShaderManager:
             self.overlay_vao = None
         if self.overlay_program is not None:
             self.overlay_program.removeAllShaders()
+            self.overlay_program.deleteLater()
             self.overlay_program = None
         if self.overlay_vbo:
             gl.glDeleteBuffers(1, (c_uint * 1)(int(self.overlay_vbo)))

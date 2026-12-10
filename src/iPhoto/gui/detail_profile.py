@@ -52,7 +52,15 @@ def profiled_render_stage(stage: str):
                 return method(self, *args, **kwargs)
             owner = getattr(self, "_parent", None) or self
             with render_stage(owner, stage):
-                return method(self, *args, **kwargs)
+                result = method(self, *args, **kwargs)
+            if stage == "video_gpu_upload" and result is not False and result is not None and detail_profile_enabled():
+                generation = getattr(owner, "_profile_request_generation", 0)
+                if getattr(owner, "_profile_uploaded_generation", None) != generation:
+                    owner._profile_uploaded_generation = generation
+                    workflow = getattr(owner, "_profile_scope", "detail")
+                    prefix = "preview_" if workflow == "long_press_preview" else ""
+                    emit_detail_event(prefix + "first_gpu_upload", generation=generation, workflow=workflow)
+            return result
         return measured
     return decorate
 

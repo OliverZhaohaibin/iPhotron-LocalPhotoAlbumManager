@@ -9,7 +9,7 @@ QSB so Metal/OpenGL/HLSL targets share one calculation path.
 
 from __future__ import annotations
 
-from iPhoto.gui.detail_profile import render_stage
+from iPhoto.gui.detail_profile import render_stage, profiled_render_stage
 
 import logging
 import math
@@ -604,6 +604,7 @@ class RhiImageRenderer:
     # ------------------------------------------------------------------
     # Rendering
     # ------------------------------------------------------------------
+    @profiled_render_stage("gpu_draw")
     def render(
         self,
         *,

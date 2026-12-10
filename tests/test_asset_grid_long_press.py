@@ -81,3 +81,18 @@ def test_asset_grid_suppresses_first_macos_preview_leave(qtbot) -> None:
         grid.mouseReleaseEvent(_release_event())
 
     assert release_spy.count() == 1
+
+
+def test_scroll_cancels_the_speculative_gesture_before_the_threshold(qtbot):
+    grid = AssetGrid()
+    qtbot.addWidget(grid)
+    model = QStandardItemModel()
+    model.appendRow(QStandardItem("video"))
+    grid.setModel(model)
+    grid._pressed_index = model.index(0, 0)
+    grid._press_pos = QPoint(1, 1)
+    cancelled = QSignalSpy(grid.previewPreparationCancelled)
+    preview = QSignalSpy(grid.requestPreview)
+    grid.scrollContentsBy(0, 10)
+    grid._on_long_press_timeout()
+    assert cancelled.count() == 1 and preview.count() == 0

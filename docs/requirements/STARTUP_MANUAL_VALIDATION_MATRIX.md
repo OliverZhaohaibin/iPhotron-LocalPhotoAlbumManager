@@ -67,7 +67,8 @@
   a muted frame while the popup remains hidden; it must not initialize a cold
   GPU renderer, acquire focus or hold a foreground lease on every short click.
 - Alternate raw/edited previews, release then immediately press another asset,
-  double-click into Detail, switch libraries and close during preparation.
+  double-click into Detail, remove the pressed asset, switch libraries and close
+  during preparation.
   Reject all old callbacks and release the preview activity lease/source/sink.
 - Verify thumbnail feedback begins at confirmation before media readiness, and
   hands off only once after animation and current-content presentation. On macOS

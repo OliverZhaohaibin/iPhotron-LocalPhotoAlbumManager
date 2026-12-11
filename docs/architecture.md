@@ -963,7 +963,8 @@ and resumes when the GPU handoff reveals it. Raster compatibility waits until
 the animation ends to start its playback. Speculative cancellation releases
 the session immediately. Confirmed
 release retains the existing 150 ms close delay. Cached source-revision changes,
-model resets, library epochs and session replacement retire the request.
+invalidation of the pressed row, model resets, library epochs and session
+replacement retire the request.
 While the left button is held, Windows hover changes from the preview tools
 keep the confirmed gesture active. Dragging off the tile still cancels it.
 During a video or Live Photo press, Gallery keeps the tile in place when Qt

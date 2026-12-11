@@ -4,7 +4,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from PySide6.QtCore import QObject, QPoint, QRect, Signal
+import pytest
+from PySide6.QtCore import QModelIndex, QObject, QPoint, QRect, Signal
 from PySide6.QtGui import QStandardItemModel, QStandardItem
 
 from iPhoto.application.services.foreground_activity import ForegroundActivity
@@ -234,6 +235,48 @@ def test_active_source_revision_change_releases_only_its_current_lease(qapp, tmp
     w.close_preview.assert_called_with(False)
     c.shutdown()
     qapp.processEvents()
+
+
+@pytest.mark.parametrize("via_layout", [False, True])
+def test_invalidated_pressed_row_retires_confirmed_preview(qapp, tmp_path, via_layout):
+    c, s, w, session, m, v, p, _binding = setup_preview(qapp, tmp_path)
+    index = m.index(0, 0)
+    c._prepare_press(v, index)
+    token = c._token
+    s.ready.emit(token, p)
+    c._handle_request_preview(v, index)
+    assert session.foreground_activity.active
+    w.close_preview.reset_mock()
+
+    if via_layout:
+        m.layoutAboutToBeChanged.emit()
+        m.changePersistentIndex(index, QModelIndex())
+        m.layoutChanged.emit()
+    else:
+        assert m.removeRow(index.row())
+
+    w.close_preview.assert_called_once_with(False)
+    assert c._token is None
+    assert not session.foreground_activity.active
+    w.mediaPresented.emit(token.request_generation)
+    assert c.transactions.snapshot.state is DetailRenderState.CANCELLED
+
+
+def test_unrelated_row_removal_preserves_held_preview(qapp, tmp_path):
+    c, s, w, session, m, v, p, _binding = setup_preview(qapp, tmp_path)
+    m.insertRow(0, QStandardItem("other"))
+    index = m.index(1, 0)
+    c._prepare_press(v, index)
+    token = c._token
+    s.ready.emit(token, p)
+    c._handle_request_preview(v, index)
+    assert m.removeRow(0)
+
+    assert c._token == token
+    assert session.foreground_activity.active
+    w.mediaPresented.emit(token.request_generation)
+    assert c.transactions.snapshot.state is DetailRenderState.PRESENTED
+    c.shutdown()
 
 
 def test_preview_can_use_the_visible_cached_micro_thumbnail(qapp):

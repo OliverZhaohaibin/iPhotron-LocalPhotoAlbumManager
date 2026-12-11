@@ -7,7 +7,7 @@ from pathlib import Path
 import time
 from typing import TYPE_CHECKING, Callable
 
-from PySide6.QtCore import QModelIndex, QPersistentModelIndex, QObject, QRect, Signal, Slot
+from PySide6.QtCore import QMetaObject, QModelIndex, QPersistentModelIndex, QObject, QRect, Signal, Slot
 from PySide6.QtGui import QImage, QPixmap
 
 from ....application.ports import EditServicePort
@@ -69,7 +69,7 @@ class PreviewController(QObject):
         self._anchor = None
         self._thumbnail = None
         self._pressed_index = None
-        self._watched_model = None
+        self._model_connections: tuple[QMetaObject.Connection, ...] = ()
 
     def bind_view(self, view: AssetGrid) -> None:
         view.previewProbeRequested.connect(partial(self._prepare_press, view))
@@ -116,8 +116,12 @@ class PreviewController(QObject):
         self._generation += 1
         self._request = request
         self._pressed_index = QPersistentModelIndex(index)
-        self._watched_model = index.model()
-        self._watched_model.dataChanged.connect(self._source_changed)
+        model = index.model()
+        self._model_connections = (
+            model.dataChanged.connect(self._source_changed),
+            model.rowsRemoved.connect(self._revalidate_pressed_source),
+            model.layoutChanged.connect(self._revalidate_pressed_source),
+        )
         self._token = PreviewToken(self._library_epoch_getter(), self._generation, request.asset_id)
         self._session = self._session_getter() if self._session_getter else None
         self._prepared = None
@@ -178,16 +182,27 @@ class PreviewController(QObject):
             and token == self._token
             and token.library_epoch == self._library_epoch_getter()
             and (self._session_getter is None or self._session_getter() is self._session)
-            and self._pressed_index is not None and self._pressed_index.isValid()
-            and self._descriptor(QModelIndex(self._pressed_index)) == self._request
+            and self._pressed_source_matches()
         )
+
+    def _pressed_source_matches(self) -> bool:
+        index = self._pressed_index
+        return bool(
+            index is not None
+            and index.isValid()
+            and self._descriptor(QModelIndex(index)) == self._request
+        )
+
+    @Slot()
+    def _revalidate_pressed_source(self) -> None:
+        if self._token is not None and not self._pressed_source_matches():
+            self.cancel_preview()
 
     @Slot(QModelIndex, QModelIndex, "QList<int>")
     def _source_changed(self, first, last, _roles=None) -> None:
         index = self._pressed_index
-        if (index is not None and index.isValid() and first.row() <= index.row() <= last.row()
-                and self._descriptor(QModelIndex(index)) != self._request):
-            self.cancel_preview()
+        if index is not None and first.row() <= index.row() <= last.row():
+            self._revalidate_pressed_source()
 
     def _handle_request_preview(self, view: AssetGrid, index: QModelIndex) -> None:
         started = time.perf_counter()
@@ -300,7 +315,8 @@ class PreviewController(QObject):
         self._window_closed(self._generation)
 
     def _media_presented(self, generation: int) -> None:
-        if self._token is None or generation != self._token.request_generation:
+        token = self._token
+        if token is None or generation != token.request_generation or not self._is_current(token):
             return
         kind = "live_motion_frame" if self._request.is_live else "video_frame"
         self.transactions.mark_surface_presented(generation, kind)
@@ -336,12 +352,9 @@ class PreviewController(QObject):
                 (self._token is None and self._lease is None and not self._active)):
             return
         self.transactions.cancel_current()
-        if self._watched_model is not None:
-            try:
-                self._watched_model.dataChanged.disconnect(self._source_changed)
-            except (RuntimeError, TypeError):
-                pass
-            self._watched_model = None
+        for connection in self._model_connections:
+            QObject.disconnect(connection)
+        self._model_connections = ()
         self._token = None
         self._prepared = None
         self._pressed_index = None

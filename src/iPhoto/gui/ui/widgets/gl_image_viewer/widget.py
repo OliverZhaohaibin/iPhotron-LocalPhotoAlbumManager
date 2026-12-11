@@ -259,6 +259,8 @@ class GLImageViewer(QRhiWidget):
         staged: bool = False,
     ) -> None:
         super().__init__(parent)
+        self._profile_scope = "detail"
+        self._profile_request_generation = 0
         self.setMouseTracking(True)
 
         # Use the same platform-selected QRhi backend as the video renderer.

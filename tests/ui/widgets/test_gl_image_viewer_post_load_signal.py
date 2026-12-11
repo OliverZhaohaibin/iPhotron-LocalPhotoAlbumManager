@@ -28,6 +28,65 @@ def qapp():
     yield app
 
 
+@pytest.mark.parametrize("staged", [False, True])
+@pytest.mark.parametrize("profiling", [False, True])
+@pytest.mark.parametrize(
+    ("profile_scope", "request_generation"),
+    [("detail", 0), ("long_press_preview", 23)],
+)
+def test_rhi_initialization_uses_profile_context(
+    qapp, monkeypatch, staged, profiling, profile_scope, request_generation
+) -> None:
+    from iPhoto.gui import detail_profile
+    from iPhoto.gui.ui.widgets.gl_image_viewer import widget as viewer_module
+
+    monkeypatch.setenv("IPHOTO_DETAIL_PROFILE", "1" if profiling else "0")
+    emitted = Mock()
+    monkeypatch.setattr(detail_profile, "emit_detail_event", emitted)
+    monkeypatch.setattr(viewer_module, "emit_detail_event", emitted)
+    viewer = GLImageViewer(staged=staged)
+    try:
+        if profile_scope == "long_press_preview":
+            viewer._profile_scope = profile_scope
+            viewer._profile_request_generation = request_generation
+
+        viewer._uses_raw_gl = False
+        viewer_module._load_viewer_runtime_dependencies()
+        renderer = Mock()
+        monkeypatch.setattr(viewer_module, "RhiImageRenderer", lambda: renderer)
+        rhi, render_pass, command_buffer = object(), object(), Mock()
+        target = Mock()
+        target.renderPassDescriptor.return_value = render_pass
+        monkeypatch.setattr(viewer, "rhi", lambda: rhi)
+        monkeypatch.setattr(viewer, "renderTarget", lambda: target)
+        failed = QSignalSpy(viewer.renderFailed)
+
+        viewer.initialize(command_buffer)
+
+        renderer.initialize_resources.assert_called_once_with(
+            rhi, render_pass, command_buffer
+        )
+        assert renderer._profile_scope == profile_scope
+        assert renderer._profile_request_generation == request_generation
+        assert viewer._runtime_ready is True
+        assert viewer._gl_initialized is True
+        assert failed.count() == 0
+
+        stage = "gpu_initialize_end"
+        if profile_scope == "long_press_preview":
+            stage = "preview_" + stage
+        completed = [call for call in emitted.call_args_list if call.args == (stage,)]
+        if profiling:
+            assert len(completed) == 1
+            assert completed[0].kwargs["workflow"] == profile_scope
+            assert completed[0].kwargs["generation"] == request_generation
+            assert completed[0].kwargs["success"] is True
+        else:
+            assert completed == []
+    finally:
+        viewer.close()
+
+
 def test_gl_image_viewer_queues_one_post_load_view_transform(qapp) -> None:
     viewer = GLImageViewer()
     viewer._pending_post_load_view_transform = True

@@ -1408,10 +1408,14 @@ class VideoArea(QWidget):
                     # an error consumer unloads the decoder (especially on Windows).
                     QTimer.singleShot(0, report)
                 return
-            if pts >= 0 and (pts < self._trim_in_ms * 1000 or (
-                self._trim_out_ms > self._trim_in_ms and pts >= self._trim_out_ms * 1000
-            )):
-                return
+            if pts >= 0:
+                trim_in_us = self._trim_in_ms * 1000
+                trim_out_us = self._trim_out_ms * 1000
+                # Seeking can return a frame that started before trim-in and still covers it.
+                ends_before_trim = pts < trim_in_us and frame.endTime() <= trim_in_us
+                starts_after_trim = trim_out_us > trim_in_us and pts >= trim_out_us
+                if ends_before_trim or starts_after_trim:
+                    return
             if self._preview_first_valid_generation != frame_generation:
                 self._preview_first_valid_generation = frame_generation
                 self._emit_profile_event(

@@ -33,8 +33,11 @@ def event(stage, generation, **details):
 
 def frame_matches_trim(frame, trim_in_ms: int, trim_out_ms: int) -> bool:
     pts = frame.startTime()
-    return ((pts >= trim_in_ms * 1000 or (pts < 0 and trim_in_ms == 0))
-            and (pts < 0 or trim_out_ms <= trim_in_ms or pts < trim_out_ms * 1000))
+    if pts < 0:
+        return trim_in_ms == 0
+    overlaps_start = pts >= trim_in_ms * 1000 or frame.endTime() > trim_in_ms * 1000
+    overlaps_end = trim_out_ms <= trim_in_ms or pts < trim_out_ms * 1000
+    return overlaps_start and overlaps_end
 
 
 def _native_gpu_preview_run(qt_platform, system_platform, renderers) -> bool:
@@ -357,10 +360,14 @@ class PreviewBenchmarkHarness(QObject):
             area = window._rhi_popup._video_area
             frame = getattr(area, "_last_presented_video_frame", None)
             if frame is not None and frame.isValid():
-                pts = frame.startTime()
-                trim = getattr(area, "_trim_in_ms", 0)
-                event("visible_content", self.generation, pts_us=pts, trim_in_ms=trim,
-                      trim_verified=not trim or pts >= trim * 1000)
+                trim_in = getattr(area, "_trim_in_ms", 0)
+                trim_out = getattr(area, "_trim_out_ms", 0)
+                event(
+                    "visible_content", self.generation,
+                    pts_us=frame.startTime(), end_pts_us=frame.endTime(),
+                    trim_in_ms=trim_in, trim_out_ms=trim_out,
+                    trim_verified=frame_matches_trim(frame, trim_in, trim_out),
+                )
             self._first_frame(area)
             if getattr(self, "plan", {}).get("capture_frames"):
                 sample = self.generation

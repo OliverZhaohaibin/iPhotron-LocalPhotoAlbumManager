@@ -955,9 +955,9 @@ popup prepares final QRhi parents before its own native show; MainWindow's
 pre-show contract is unchanged. Mouse press creates the preview transaction and
 starts worker metadata preparation. The prepared snapshot starts one hidden,
 muted Qt Multimedia session without waiting for the 130 ms threshold. LoadedMedia
-is only a load milestone: trim positioning is applied after loading, pre-trim
-frames are rejected by PTS, and the first eligible frame pauses speculative
-playback. Confirmation promotes that same source/sink generation rather than
+marks the point when trim positioning is applied. Frames wholly outside the trim
+range are rejected, and the first eligible frame pauses speculative playback.
+Confirmation promotes that same source/sink generation rather than
 loading it again. The retained frame stays paused through the thumbnail animation
 and resumes when the GPU handoff reveals it. Raster compatibility waits until
 the animation ends to start its playback. Speculative cancellation releases

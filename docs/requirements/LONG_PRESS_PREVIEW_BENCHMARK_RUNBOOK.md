@@ -25,8 +25,9 @@ QRhi pipeline creation and draw-recording spans are CPU wall times, not GPU
 execution fences. Cacheable registration does not measure deferred compilation:
 that work belongs to `link()`. Do not add glFinish to normal measurement.
 
-`decoded_frame` must satisfy trim PTS bounds; negative trigger-relative decode
-times represent real pre-trigger preparation and remain negative. The summary
+`decoded_frame` must overlap the trim range. A frame can start before trim-in
+and still cover it. Negative trigger-relative decode times represent real
+pre-trigger preparation and remain negative. The summary
 reports pre-trigger media time and the number decoded before confirmation.
 `visible_content` verifies the retained first-visible frame's trim boundary;
 invalid trim presentations fail correctness validation. `gui_press` and the

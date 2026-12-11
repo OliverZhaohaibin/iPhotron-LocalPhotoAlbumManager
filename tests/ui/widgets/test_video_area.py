@@ -3115,12 +3115,17 @@ def test_speculative_first_frame_filters_trim_and_promotes_without_source_reload
     if activate_before_frame:
         va.activate_preview_playback()
     fmt = QVideoFrameFormat(QSize(64, 64), QVideoFrameFormat.PixelFormat.Format_RGBA8888)
-    before = QVideoFrame(fmt); before.setStartTime(985000)
-    current = QVideoFrame(fmt); current.setStartTime(1001667)
-    va._queue_video_frame(before, generation=va._media_generation)
-    assert va._pending_video_frame is None
+    for start, end in [(968_000, 1_000_000), (2_500_000, 2_532_000)]:
+        outside = QVideoFrame(fmt)
+        outside.setStartTime(start)
+        outside.setEndTime(end)
+        va._queue_video_frame(outside, generation=va._media_generation)
+        assert va._pending_video_frame is None
+    current = QVideoFrame(fmt)
+    current.setStartTime(985_000)
+    current.setEndTime(1_017_000)
     va._queue_video_frame(current, generation=va._media_generation)
-    assert va._pending_video_frame.startTime() == 1001667
+    assert va._pending_video_frame.startTime() == 985_000
     assert va._player.playbackState() == (
         QMediaPlayer.PlaybackState.PlayingState if activate_before_frame
         else QMediaPlayer.PlaybackState.PausedState

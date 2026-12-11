@@ -97,8 +97,16 @@ def test_native_gpu_evidence_requires_the_target_renderer(qt_platform, system_pl
 def test_benchmark_rejects_pretrim_and_unknown_trim_frame_times():
     from iPhoto.gui.preview_benchmark_harness import frame_matches_trim
     frame = Mock()
-    for pts, expected in [(985000, False), (1001667, True), (-1, False), (2500000, False)]:
-        frame.startTime.return_value = pts
+    for start, end, expected in [
+        (968_000, 1_000_000, False),
+        (985_000, 1_017_000, True),
+        (985_000, -1, False),
+        (1_001_667, 1_034_000, True),
+        (-1, -1, False),
+        (2_500_000, 2_532_000, False),
+    ]:
+        frame.startTime.return_value = start
+        frame.endTime.return_value = end
         assert frame_matches_trim(frame, 1000, 2500) is expected
     frame.startTime.return_value = -1
     assert frame_matches_trim(frame, 0, 2500)

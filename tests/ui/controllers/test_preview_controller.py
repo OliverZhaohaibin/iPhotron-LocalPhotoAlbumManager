@@ -49,6 +49,7 @@ class Window(QObject):
 
     def __init__(self):
         super().__init__()
+        self.shutdown_threaded_playback = Mock()
         self.show_placeholder = Mock()
         self.show_prepared = Mock()
         self.prepare_preview = Mock()

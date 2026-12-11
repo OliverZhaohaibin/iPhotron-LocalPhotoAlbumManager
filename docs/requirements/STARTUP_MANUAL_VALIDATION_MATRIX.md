@@ -90,6 +90,13 @@
 - On Windows, hold the left button over the same tile through the thumbnail
   animation and video playback. Release to verify the close delay, then repeat
   and drag to another tile to verify cancellation.
+- Exercise the Windows limited probe with a verified AVC MOV and force an
+  initial probe failure. The default probe should retry once during the same
+  hold. Release during either attempt and verify that no later frame appears.
+  Run the threaded candidate with its benchmark switch on a 4K NV12 source.
+  Repeat A/B/A and switch libraries while the decoder is retiring. Verify that
+  the old source clears before the next load, incompatible frames fall back
+  to the original-source player, and the window keeps the release delay.
 - At high Windows display scales, verify visible intermediate sizes between the
   pressed tile and the final preview, including on the first cold GPU preview.
   Late metadata can prime the decoder while the thumbnail animates. Check that

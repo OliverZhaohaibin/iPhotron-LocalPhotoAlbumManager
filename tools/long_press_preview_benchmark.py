@@ -73,10 +73,12 @@ def summarize(paths):
     probe_count = gui_probes = stale_presented = 0
     gpu_presentations = raster_presentations = 0
     fps = []
+    playback_fps = defaultdict(list)
     failures = cancelled = decoded_before_trigger = invalid_trim = 0
     for events in samples.values():
         stages = {}
         frames = []
+        gui_delays = []
         category = "unknown"
         released = None
         is_presented = False
@@ -107,7 +109,13 @@ def summarize(paths):
             if stage == "gui_press":
                 values["gui_press"].append(float(details["duration_ms"]))
             if stage == "gui_delay":
-                values["gui_event_loop_delay"].append(float(details["duration_ms"]))
+                delay = float(details["duration_ms"])
+                values["gui_event_loop_delay"].append(delay)
+                gui_delays.append((stamp, delay))
+            if stage == "source_clear" and "duration_ms" in details:
+                duration = float(details["duration_ms"])
+                values["source_clear"].append(duration)
+                categories[category]["source_clear"].append(duration)
             if stage.endswith("_end") and isinstance(details.get("duration_ms"), (int, float)):
                 values[stage[:-4]].append(float(details["duration_ms"]))
             if stage == "probe":
@@ -136,6 +144,7 @@ def summarize(paths):
             ("metadata_prepare", "metadata_prepare_start", "metadata_ready"),
             ("trigger_to_video_visible", "trigger", "video_visible"),
             ("release_to_resources_released", "release", "resources_released"),
+            ("release_to_media_resources_released", "release", "media_resources_released"),
         ):
             if start in stages and end in stages:
                 elapsed = stages[end] - stages[start]
@@ -173,6 +182,16 @@ def summarize(paths):
                 presentation_samples[group] += int(valid_sample)
         if len(frames) >= 3 and frames[-1] > frames[0]:
             fps.append((len(frames) - 1) * 1000 / (frames[-1] - frames[0]))
+        if is_presented and released is not None:
+            revealed = stages.get("gpu_presented", stages.get("raster_presented"))
+            delays = [delay for stamp, delay in gui_delays if revealed <= stamp <= released]
+            values["playback_gui_event_loop_delay"].extend(delays)
+            categories[category]["playback_gui_event_loop_delay"].extend(delays)
+            visible_frames = [stamp for stamp in frames if revealed <= stamp <= released]
+            if len(visible_frames) >= 3 and visible_frames[-1] > visible_frames[0]:
+                playback_fps[category].append(
+                    (len(visible_frames) - 1) * 1000 / (visible_frames[-1] - visible_frames[0]),
+                )
     return dict(
         schema=2,
         samples=sum(
@@ -198,6 +217,10 @@ def summarize(paths):
             decoded_before_trigger=decoded_before_trigger,
             invalid_trim_presentations=invalid_trim,
             fps=dict(count=len(fps), p50=_percentile(fps, 0.5), p95=_percentile(fps, 0.95)),
+            playback_fps={
+                k: dict(count=len(v), p50=_percentile(v, 0.5), p95=_percentile(v, 0.95))
+                for k, v in playback_fps.items()
+            },
             resource_peaks={k: max(v) for k, v in resources.items()},
         ),
     )

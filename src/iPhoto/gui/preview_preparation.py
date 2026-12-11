@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Event
 from typing import Any
 import os
@@ -43,7 +43,10 @@ class _Worker(QRunnable):
     def run(self) -> None:
         result = error = None
         try:
-            result = self.service.prepare(self.request, cancelled=self.cancelled.is_set)
+            request = self.request
+            if sys.platform == "win32" and isinstance(request, VideoPreparationRequest):
+                request = replace(request, prefer_preview_header=True)
+            result = self.service.prepare(request, cancelled=self.cancelled.is_set)
             if (
                 isinstance(result, PreparedVideo)
                 and not self.cancelled.is_set()

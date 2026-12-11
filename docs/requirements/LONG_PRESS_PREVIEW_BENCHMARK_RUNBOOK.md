@@ -202,6 +202,30 @@ admission additionally require the real Gallery scroll benchmark on Windows and
 Linux before merge. Native/source/offscreen results do not replace packaged
 validation; record every unavailable platform as `pending_manual_validation`.
 
+### Windows high-bitrate original video
+
+Run the same Windows package configuration on the baseline and candidate,
+with at least 30 gestures each for a cold metadata cache and a cache hit.
+Use a private manifest pointing to the original sample in an isolated test
+library. Collect the local run first, then an already available OneDrive copy
+and an online-only fixture. Keep provider download time separate from app
+preparation and source-to-frame time.
+
+For `莱茵河畔.mov`, compare P50 confirmation-to-video against 700 ms on
+a metadata miss and 500 ms on a hit, and require a P95 improvement in both
+groups. Record metadata preparation, Qt media load, eligible decoder frame,
+GPU presentation and `source_clear`. Count any `limited_probe_retry` and
+`threaded_preview_fallback` events. A cold metadata group evicts both metadata
+caches before a gesture.
+
+Set `IPHOTO_WINDOWS_THREADED_PREVIEW=1` in the benchmark process environment
+to exercise the threaded NV12 candidate. Confirm that the frame format trace
+reports `owned_planes`. Before enabling the candidate by default, require a
+median `playback_fps` of at least 24 and a
+`playback_gui_event_loop_delay` P95 of at most 25 ms. Both exclude time before
+reveal and after release. Verify that every closed snapshot has zero media
+sources and sink frames, no retained frame and an idle threaded decoder.
+
 ## Windows handoff and transparent-corner regression
 
 Run the production popup against three synthetic solid-color motion sources on

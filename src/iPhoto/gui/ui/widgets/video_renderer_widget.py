@@ -53,6 +53,7 @@ from PySide6.QtWidgets import QRhiWidget, QWidget
 
 from iPhoto.gui.shader_data import shader_bytes
 from iPhoto.gui.detail_profile import emit_detail_event
+from iPhoto.gui.preview_frame import PreviewNv12Frame
 
 QVideoFrame = None  # type: ignore[assignment, misc]
 QVideoFrameFormat = None  # type: ignore[assignment, misc]
@@ -321,7 +322,7 @@ class VideoRendererWidget(QRhiWidget):
 
         # --- state ---
         self._letterbox_color = QColor("#e8e8e8")
-        self._current_frame: Optional["QVideoFrame"] = None
+        self._current_frame: QVideoFrame | PreviewNv12Frame | None = None
         self._frame_dirty = False
         self._native_size = QSizeF()
         self._first_render_done = False
@@ -518,14 +519,18 @@ class VideoRendererWidget(QRhiWidget):
 
     def update_frame(
         self,
-        frame: "QVideoFrame",
+        frame: QVideoFrame | PreviewNv12Frame,
         *,
         content_generation: int = 0,
         content_serial: int = 0,
     ) -> None:
         """Accept a new video frame and schedule a repaint."""
         _load_video_frame_types()
-        if frame is None or not frame.isValid():
+        if isinstance(frame, PreviewNv12Frame):
+            fmt = frame.format
+        elif frame is not None and frame.isValid():
+            fmt = frame.surfaceFormat()
+        else:
             return
         self._current_frame = frame
         self._frame_dirty = True
@@ -536,7 +541,6 @@ class VideoRendererWidget(QRhiWidget):
         self._frame_content_revision += 1
 
         # Check for resolution change
-        fmt = frame.surfaceFormat()
         w = fmt.frameWidth()
         h = fmt.frameHeight()
 
@@ -630,13 +634,17 @@ class VideoRendererWidget(QRhiWidget):
     def _refresh_display_rotation(self) -> None:
         """Re-apply user rotation to the currently loaded frame metadata."""
 
-        if self._current_frame is None or not self._current_frame.isValid():
+        frame = self._current_frame
+        if isinstance(frame, PreviewNv12Frame):
+            fmt = frame.format
+        elif frame is not None and frame.isValid():
+            fmt = frame.surfaceFormat()
+        else:
             self._rotate90_steps = (
                 self._base_rotate90_steps + self._user_rotate90_steps
             ) % 4
             self._update_display_native_size(self._last_frame_width, self._last_frame_height)
             return
-        fmt = self._current_frame.surfaceFormat()
         base_rotation_cw = _resolve_frame_rotation_cw(
             fmt,
             container_rotation_cw=self._container_rotation_cw,
@@ -1050,6 +1058,8 @@ class VideoRendererWidget(QRhiWidget):
         """
         _load_video_frame_types()
         frame = self._current_frame
+        if isinstance(frame, PreviewNv12Frame):
+            return self._upload_biplanar_planes(rhi, ru, frame.format, frame.planes, frame.strides)
         if frame is None:
             return False
 
@@ -1101,81 +1111,43 @@ class VideoRendererWidget(QRhiWidget):
                 )
                 return False
 
-            # Y plane
-            y_format = QRhiTexture.Format.R8
-            if pf == QVideoFrameFormat.PixelFormat.Format_P010:
-                y_format = QRhiTexture.Format.R16
-
-            # Recreate Y texture if size or format changed.
-            # Both dimensions AND format must match; switching between an
-            # 8-bit (NV12 → R8) and 10-bit (P010 → R16) stream at the same
-            # resolution would otherwise reuse a texture with the wrong
-            # format, causing garbled frames or GPU crashes.
-            if (self._tex_y is None or
-                    self._tex_y.pixelSize().width() != w or
-                    self._tex_y.pixelSize().height() != h or
-                    self._tex_y_fmt != y_format):
-                if self._tex_y is not None:
-                    self._tex_y.destroy()
-                self._tex_y = rhi.newTexture(y_format, QSize(w, h))
-                self._tex_y.create()
-                self._tex_y_fmt = y_format
-                self._rebuild_srb(rhi)
-
-            # UV plane (half resolution, 2 channels)
-            uv_w = w // 2
-            uv_h = h // 2
-            uv_format = QRhiTexture.Format.RG8
-            if pf == QVideoFrameFormat.PixelFormat.Format_P010:
-                uv_format = QRhiTexture.Format.RG16
-
-            if (self._tex_uv is None or
-                    self._tex_uv.pixelSize().width() != uv_w or
-                    self._tex_uv.pixelSize().height() != uv_h or
-                    self._tex_uv_fmt != uv_format):
-                if self._tex_uv is not None:
-                    self._tex_uv.destroy()
-                self._tex_uv = rhi.newTexture(uv_format, QSize(uv_w, uv_h))
-                self._tex_uv.create()
-                self._tex_uv_fmt = uv_format
-                self._rebuild_srb(rhi)
-
-            # Upload Y plane
-            y_bytes_per_line = frame.bytesPerLine(0)
-            y_data_ptr = frame.bits(0)
-            if y_bytes_per_line <= 0 or y_data_ptr is None:
-                _log.debug("Y plane has invalid stride or null data pointer")
+            strides = (frame.bytesPerLine(0), frame.bytesPerLine(1))
+            y_plane, uv_plane = frame.bits(0), frame.bits(1)
+            if min(strides) <= 0 or y_plane is None or uv_plane is None:
+                _log.debug("Biplanar frame has invalid stride or null data")
                 return False
-            y_data_size = y_bytes_per_line * h
-            y_data = bytes(y_data_ptr[:y_data_size])
-
-            y_sub = QRhiTextureSubresourceUploadDescription(y_data)
-            y_sub.setDataStride(y_bytes_per_line)
-            y_upload = QRhiTextureUploadDescription(
-                QRhiTextureUploadEntry(0, 0, y_sub)
-            )
-            ru.uploadTexture(self._tex_y, y_upload)
-
-            # Upload UV plane
-            uv_bytes_per_line = frame.bytesPerLine(1)
-            uv_data_ptr = frame.bits(1)
-            if uv_bytes_per_line <= 0 or uv_data_ptr is None:
-                _log.debug("UV plane has invalid stride or null data pointer")
-                return False
-            uv_data_size = uv_bytes_per_line * uv_h
-            uv_data = bytes(uv_data_ptr[:uv_data_size])
-
-            uv_sub = QRhiTextureSubresourceUploadDescription(uv_data)
-            uv_sub.setDataStride(uv_bytes_per_line)
-            uv_upload = QRhiTextureUploadDescription(
-                QRhiTextureUploadEntry(0, 0, uv_sub)
-            )
-            ru.uploadTexture(self._tex_uv, uv_upload)
-
-            return True
+            planes = (bytes(y_plane[:strides[0] * h]), bytes(uv_plane[:strides[1] * (h // 2)]))
+            return self._upload_biplanar_planes(rhi, ru, fmt, planes, strides)
 
         finally:
             frame.unmap()
+
+    def _upload_biplanar_planes(self, rhi: QRhi, ru, fmt, planes, strides) -> bool:
+        width, height = fmt.frameWidth(), fmt.frameHeight()
+        ten_bit = fmt.pixelFormat() == QVideoFrameFormat.PixelFormat.Format_P010
+        y_format = QRhiTexture.Format.R16 if ten_bit else QRhiTexture.Format.R8
+        uv_format = QRhiTexture.Format.RG16 if ten_bit else QRhiTexture.Format.RG8
+        textures_changed = False
+        for attr, size, pixel_format in (
+            ("_tex_y", QSize(width, height), y_format),
+            ("_tex_uv", QSize(width // 2, height // 2), uv_format),
+        ):
+            texture = getattr(self, attr)
+            if texture is None or texture.pixelSize() != size or texture.format() != pixel_format:
+                if texture is not None:
+                    texture.destroy()
+                texture = rhi.newTexture(pixel_format, size)
+                texture.create()
+                setattr(self, attr, texture)
+                textures_changed = True
+        self._tex_y_fmt, self._tex_uv_fmt = y_format, uv_format
+        if textures_changed:
+            self._rebuild_srb(rhi)
+        for texture, plane, stride in zip((self._tex_y, self._tex_uv), planes, strides, strict=True):
+            subresource = QRhiTextureSubresourceUploadDescription(plane)
+            subresource.setDataStride(stride)
+            ru.uploadTexture(texture, QRhiTextureUploadDescription(QRhiTextureUploadEntry(0, 0, subresource)))
+        return True
 
     def _upload_rgba_frame(self, rhi: QRhi, ru, frame: "QVideoFrame") -> bool:
         """Convert frame to RGBA QImage and upload as a single texture.

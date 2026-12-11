@@ -12,7 +12,7 @@ from functools import lru_cache
 from threading import Lock, local
 from contextlib import contextmanager
 
-from ..core.video_metadata import video_metadata_from_probe
+from ..core.video_metadata import video_metadata_from_preview_header, video_metadata_from_probe
 from ..domain.video_metadata import VideoMetadata
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Sequence, TYPE_CHECKING
@@ -662,15 +662,57 @@ def probe_video_metadata(source: Path, *, cancelled: Callable[[], bool] | None =
     This API performs stat/probe I/O and belongs exclusively on worker threads.
     Unknown metadata raises rather than becoming a successful zero-rotation entry.
     """
+    key, result = _probe_versioned_video(
+        source, _probe_video_metadata_uncached, _probe_video_rotation_info_cached, cancelled,
+    )
+    if key is not None:
+        with _PROBE_LOCK:
+            _LINUX_180_HINT_CACHE[key[0]] = (key, result.linux_180_hint)
+            while len(_LINUX_180_HINT_CACHE) > 512:
+                _LINUX_180_HINT_CACHE.pop(next(iter(_LINUX_180_HINT_CACHE)))
+    return result
+
+
+def _probe_video_header(source: Path) -> VideoMetadata | None:
+    try:
+        return video_metadata_from_preview_header(probe_media(source, find_stream_info=False))
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+@lru_cache(maxsize=512)
+def _probe_video_header_cached(
+    resolved_path: str, mtime_ns: int, size: int, ctime_ns: int, device: int, inode: int,
+) -> VideoMetadata | None:
+    del mtime_ns, size, ctime_ns, device, inode
+    return _probe_video_header(Path(resolved_path))
+
+
+def probe_video_preview_header(
+    source: Path, *, cancelled: Callable[[], bool] | None = None,
+) -> VideoMetadata | None:
+    """Keep header facts and unsupported headers separate from full probe results."""
+    _, facts = _probe_versioned_video(
+        source, _probe_video_header, _probe_video_header_cached, cancelled,
+    )
+    return facts
+
+
+def _probe_versioned_video[T](
+    source: Path,
+    uncached: Callable[[Path], T],
+    cached: Callable[..., T],
+    cancelled: Callable[[], bool] | None,
+) -> tuple[_VideoProbeKey | None, T]:
     key = _probe_video_rotation_cache_key(source)
     previous_cancelled = getattr(_PROBE_CONTEXT, "cancelled", None)
     try:
         if key is None:
             _PROBE_CONTEXT.cancelled = cancelled
-            result = _probe_video_metadata_uncached(source)
+            result = uncached(source)
             if cancelled is not None and cancelled():
                 raise InterruptedError("Media probe subscriber cancelled")
-            return result
+            return key, result
         with _video_probe_lease(key, cancelled):
             def owner_cancelled():
                 if cancelled is None or not cancelled():
@@ -680,14 +722,10 @@ def probe_video_metadata(source: Path, *, cancelled: Callable[[], bool] | None =
                 with _PROBE_LOCK:
                     return _PROBE_INFLIGHT[key][1] == 1
             _PROBE_CONTEXT.cancelled = owner_cancelled if cancelled is not None else None
-            result = _probe_video_rotation_info_cached(*key)
-            with _PROBE_LOCK:
-                _LINUX_180_HINT_CACHE[key[0]] = (key, result.linux_180_hint)
-                while len(_LINUX_180_HINT_CACHE) > 512:
-                    _LINUX_180_HINT_CACHE.pop(next(iter(_LINUX_180_HINT_CACHE)))
+            result = cached(*key)
             if cancelled is not None and cancelled():
                 raise InterruptedError("Media probe subscriber cancelled")
-            return result
+            return key, result
     finally:
         _PROBE_CONTEXT.cancelled = previous_cancelled
 
@@ -724,7 +762,7 @@ def get_linux_180_prerotate_hint(source: Path) -> bool:
     return bool(entry and entry[0] == key and entry[1])
 
 
-def probe_media(source: Path) -> Dict[str, Any]:
+def probe_media(source: Path, *, find_stream_info: bool = True) -> Dict[str, Any]:
     """Return ffprobe metadata for *source*.
 
     The JSON structure mirrors ffprobe's ``show_format`` and ``show_streams``
@@ -741,8 +779,10 @@ def probe_media(source: Path) -> Dict[str, Any]:
         "json",
         "-show_format",
         "-show_streams",
-        str(source.absolute()),
     ]
+    if not find_stream_info:
+        command.append("-nofind_stream_info")
+    command.append(str(source.absolute()))
 
     with media_access.read(source):
         cancellation = getattr(_PROBE_CONTEXT, "cancelled", None)

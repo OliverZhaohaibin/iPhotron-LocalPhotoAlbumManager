@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+SDR_VIDEO_TRANSFERS = frozenset({"bt709", "smpte170m", "bt470bg", "iec61966-2-1"})
+
 
 @dataclass(frozen=True, slots=True)
 class VideoMetadata:

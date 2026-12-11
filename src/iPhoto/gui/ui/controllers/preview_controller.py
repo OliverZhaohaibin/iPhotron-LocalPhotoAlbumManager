@@ -394,3 +394,5 @@ class PreviewController(QObject):
         self._closed = True
         self.cancel_preview()
         self._scheduler.shutdown()
+        if self._preview_window is not None:
+            self._preview_window.shutdown_threaded_playback()

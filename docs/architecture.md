@@ -949,6 +949,13 @@ When ffprobe cannot inspect the source, bundled PyAV can read the track and its
 display matrix from the first decoded frame on the same worker. Preview still
 requires verified orientation. Detail retains its Qt-frame fallback if both
 probes fail.
+Windows long-press preparation can read only the container header of a standalone
+MOV or MP4 with no edit sidecar. The header must identify a single playable AVC
+track with square pixels, usable geometry and duration, quarter-turn orientation,
+and known SDR transfer. Header results have their own cache with the same full
+file identity as the ordinary probe. Incomplete headers, Live Photos and edited
+assets use the ordinary probe and fallback. If an edit sidecar appears during
+the header probe, preparation resolves its state against the full metadata.
 
 The preview chooses GPU first, with native-video rendering for simple media and
 adjusted rendering where edits require it. macOS retains its single adjusted
@@ -967,6 +974,13 @@ the session immediately. Confirmed
 release retains the existing 150 ms close delay. Cached source-revision changes,
 invalidation of the pressed row, model resets, library epochs and session
 replacement retire the request.
+
+On Windows a verified preview header enables a 64 KiB Qt FFmpeg probe. A
+load failure, missing track, or one second without an eligible frame allows one
+retry with the default probe. It belongs to the same gesture and keeps the
+thumbnail visible through the handoff. Release cancels the retry. Muted Windows
+previews disable the audio track before playback, and trace source clear
+independently from the close delay.
 While the left button is held, Windows hover changes from the preview tools
 keep the confirmed gesture active. Dragging off the tile still cancels it.
 During a video or Live Photo press, Gallery keeps the tile in place when Qt
@@ -1004,6 +1018,16 @@ the retained frame during the animation if the same native window, renderer,
 screen, DPR and target size are still usable. Geometry or resource changes and
 cancellation retire the parked window. Both handoff paths wait for the full
 reveal barrier and the end of the animation.
+
+The opt-in Windows OpenGL preview decoder runs in a dedicated Qt thread for
+unedited standalone SDR video at 4K or higher. That thread owns the player and
+sink and copies NV12 at source size and timestamps. A bounded handoff keeps the
+first frame until reveal and coalesces later frames. The widget thread submits
+the owned planes through the existing video renderer. Cancellation invalidates
+delivery immediately. Native window reuse and the next decoder load wait for
+source retirement. An incompatible frame or a failed copy returns to the
+ordinary original-source player after retirement. The threaded path is disabled
+by default pending the native frame cadence and GUI latency gates in the runbook.
 
 The Windows GPU tool also opens at zero window opacity. Current-generation
 content submission arms a reveal only in the next event-loop turn; a further

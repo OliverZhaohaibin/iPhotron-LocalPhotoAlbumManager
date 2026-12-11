@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from dataclasses import replace
 from struct import pack
 from threading import Event
 from types import SimpleNamespace
@@ -35,6 +36,82 @@ def _edit_state(**kwargs):
     )
     values.update(kwargs)
     return EditRenderingState(**values)
+
+
+def _avc_header(**changes):
+    tracks = [{
+        "codec_type": "video", "codec_name": "h264", "codec_tag_string": "avc1",
+        "width": 3840, "height": 2160, "sample_aspect_ratio": "1:1",
+        "color_transfer": "bt709", "duration": "29.21",
+        **changes,
+    }, {"codec_type": "audio"}]
+    return {"format": {"format_name": "mov,mp4", "duration": "29.22"}, "streams": tracks}
+
+
+def test_preview_header_cache_is_versioned_and_kept_out_of_full_probes(tmp_path, monkeypatch):
+    path = tmp_path / "source.mov"
+    path.write_bytes(b"first version")
+    probe = Mock(return_value=_avc_header(side_data_list=[{
+        "side_data_type": "Display Matrix", "rotation": -90,
+    }]))
+    monkeypatch.setattr(ffmpeg, "probe_media", probe)
+    service = VideoPreparationService(edit=None, metadata=FileVideoMetadataService())
+    request = VideoPreparationRequest("source", path, path, prefer_preview_header=True)
+
+    result = service.prepare(request)
+    assert result.preview_header_verified and result.metadata.display_size == (2160, 3840)
+    assert service.prepare(request) == result
+    assert not service.prepare(replace(request, prefer_preview_header=False)).preview_header_verified
+    path.write_bytes(b"a different file version")
+    assert service.prepare(request).preview_header_verified
+    assert [call.kwargs for call in probe.call_args_list] == [
+        {"find_stream_info": False}, {}, {"find_stream_info": False},
+    ]
+
+
+@pytest.mark.parametrize("reason", ["missing_transfer", "unknown_rotation", "multiple_tracks", "sidecar", "live"])
+def test_preview_uses_full_probe_for_unverified_headers_and_nonraw_requests(tmp_path, monkeypatch, reason):
+    path = tmp_path / "source.mov"
+    path.touch()
+    header = _avc_header()
+    if reason == "missing_transfer":
+        header["streams"][0].pop("color_transfer")
+    elif reason == "unknown_rotation":
+        header["streams"][0]["side_data_list"] = [{"side_data_type": "Display Matrix"}]
+    elif reason == "multiple_tracks":
+        header["streams"].append(dict(header["streams"][0]))
+    edit = SimpleNamespace(
+        sidecar_exists=Mock(return_value=reason == "sidecar"),
+        describe_adjustments=Mock(return_value=_edit_state(sidecar_exists=reason == "sidecar")),
+    )
+    probe = Mock(side_effect=lambda path, *, find_stream_info=True: _avc_header() if find_stream_info else header)
+    monkeypatch.setattr(ffmpeg, "probe_media", probe)
+    service = VideoPreparationService(edit=edit, metadata=FileVideoMetadataService())
+    request = VideoPreparationRequest("source", path, path, is_live=reason == "live", prefer_preview_header=True)
+
+    assert not service.prepare(request).preview_header_verified
+    expected = [{}] if reason in {"sidecar", "live"} else [{"find_stream_info": False}, {}]
+    assert [call.kwargs for call in probe.call_args_list] == expected
+
+
+def test_sidecar_appearing_during_header_probe_reloads_full_duration(tmp_path, monkeypatch):
+    path = tmp_path / "source.mov"
+    path.touch()
+    header = _avc_header()
+    del header["format"]["duration"]
+    probe = Mock(side_effect=lambda path, *, find_stream_info=True: _avc_header() if find_stream_info else header)
+    monkeypatch.setattr(ffmpeg, "probe_media", probe)
+    edit = SimpleNamespace(
+        sidecar_exists=Mock(return_value=False),
+        describe_adjustments=Mock(return_value=_edit_state()),
+    )
+    service = VideoPreparationService(edit=edit, metadata=FileVideoMetadataService())
+
+    result = service.prepare(VideoPreparationRequest("source", path, path, prefer_preview_header=True))
+
+    assert not result.preview_header_verified
+    assert result.metadata.duration_sec == 29.22
+    assert [call.kwargs["duration_hint"] for call in edit.describe_adjustments.call_args_list] == [29.21, 29.22]
 
 
 def test_live_uses_motion_facts_still_sidecar_and_motion_duration(tmp_path):

@@ -16,6 +16,7 @@ from PySide6.QtGui import QCursor
 from PySide6.QtTest import QTest
 
 from iPhoto.gui.detail_profile import emit_detail_event
+from iPhoto.gui.preview_frame import PreviewNv12Frame
 from iPhoto.gui.ui.models.roles import Roles
 
 
@@ -32,12 +33,18 @@ def event(stage, generation, **details):
 
 
 def frame_matches_trim(frame, trim_in_ms: int, trim_out_ms: int) -> bool:
-    pts = frame.startTime()
+    pts, end = _frame_times(frame)
     if pts < 0:
         return trim_in_ms == 0
-    overlaps_start = pts >= trim_in_ms * 1000 or frame.endTime() > trim_in_ms * 1000
+    overlaps_start = pts >= trim_in_ms * 1000 or end > trim_in_ms * 1000
     overlaps_end = trim_out_ms <= trim_in_ms or pts < trim_out_ms * 1000
     return overlaps_start and overlaps_end
+
+
+def _frame_times(frame) -> tuple[int, int]:
+    if isinstance(frame, PreviewNv12Frame):
+        return frame.pts_us, frame.end_pts_us
+    return frame.startTime(), frame.endTime()
 
 
 def _native_gpu_preview_run(qt_platform, system_platform, renderers) -> bool:
@@ -192,7 +199,8 @@ class PreviewBenchmarkHarness(QObject):
 
         def probe(*args, **kwargs):
             event(
-                "probe", self.generation, gui=threading.current_thread() is threading.main_thread()
+                "probe", self.generation, gui=threading.current_thread() is threading.main_thread(),
+                header_only=not kwargs.get("find_stream_info", True),
             )
             return original_probe(*args, **kwargs)
 
@@ -301,6 +309,21 @@ class PreviewBenchmarkHarness(QObject):
             return callback(frame, *args, **kwargs)
 
         area._queue_video_frame = queued
+        threaded_ref = _weak_method(getattr(area, "accept_threaded_preview_frame", None))
+
+        def copied(frame, generation):
+            owner, child, callback = owner_ref(), area_ref(), threaded_ref()
+            if child is None or callback is None:
+                return
+            if (
+                owner is not None and owner.active is not None and not owner._intermediate
+                and generation == child._detail_request_generation and child._accept_video_frames
+            ):
+                owner._record_decoded(frame)
+            return callback(frame, generation)
+
+        if threaded_ref() is not None:
+            area.accept_threaded_preview_frame = copied
         if getattr(window, "mediaPresented", None) is None:
             area.mediaFirstFrameReady.connect(lambda _g: owner_ref()._first_frame(area_ref())
                 if owner_ref() is not None and area_ref() is not None else None)
@@ -308,21 +331,22 @@ class PreviewBenchmarkHarness(QObject):
             if owner_ref() is not None and area_ref() is not None else None)
 
     def _record_decoded(self, frame):
-        if self.active is None or self._intermediate or frame is None or not frame.isValid():
+        owned = isinstance(frame, PreviewNv12Frame)
+        if self.active is None or self._intermediate or frame is None or (not owned and not frame.isValid()):
             return
-        timestamp = frame.startTime()
+        timestamp, _ = _frame_times(frame)
         if timestamp != self._last_decoded_timestamp:
             self._decoded_frames += 1
             self._last_decoded_timestamp = timestamp
         event("decoded_frame", self.generation, pts_us=timestamp)
         if not self.format_recorded:
             self.format_recorded = True
-            fmt = frame.surfaceFormat()
+            fmt = frame.format if owned else frame.surfaceFormat()
             event(
                 "frame_format",
                 self.generation,
                 pixel_format=fmt.pixelFormat().name,
-                handle_type=frame.handleType().name,
+                handle_type="owned_planes" if owned else frame.handleType().name,
                 transfer=fmt.colorTransfer().name,
             )
 
@@ -360,12 +384,13 @@ class PreviewBenchmarkHarness(QObject):
         if getattr(window, "_using_rhi_popup", False):
             area = window._rhi_popup._video_area
             frame = getattr(area, "_last_presented_video_frame", None)
-            if frame is not None and frame.isValid():
+            if isinstance(frame, PreviewNv12Frame) or (frame is not None and frame.isValid()):
                 trim_in = getattr(area, "_trim_in_ms", 0)
                 trim_out = getattr(area, "_trim_out_ms", 0)
+                pts, end = _frame_times(frame)
                 event(
                     "visible_content", self.generation,
-                    pts_us=frame.startTime(), end_pts_us=frame.endTime(),
+                    pts_us=pts, end_pts_us=end,
                     trim_in_ms=trim_in, trim_out_ms=trim_out,
                     trim_verified=frame_matches_trim(frame, trim_in, trim_out),
                 )
@@ -485,6 +510,7 @@ class PreviewBenchmarkHarness(QObject):
             from iPhoto.utils import ffmpeg
 
             ffmpeg._probe_video_rotation_info_cached.cache_clear()
+            ffmpeg._probe_video_header_cached.cache_clear()
         self.timeout.start(15000 + self.hold_ms)
         QTimer.singleShot(50, self._press)
 
@@ -641,6 +667,15 @@ class PreviewBenchmarkHarness(QObject):
         QTimer.singleShot(200, self._after_close)
 
     def _after_close(self):
+        if self._finishing or self.active is None:
+            return
+        window = getattr(self.controller, "_preview_window", None)
+        playback = getattr(window, "_threaded_playback", None)
+        if playback is not None and playback.busy:
+            # The close delay can end before the decoder acknowledges source
+            # retirement. Keep the watchdog and the current sample active.
+            QTimer.singleShot(20, self._after_close)
+            return
         self.timeout.stop()
         objects = {}
         for root in self.app.topLevelWidgets():
@@ -672,7 +707,7 @@ class PreviewBenchmarkHarness(QObject):
         from iPhoto.utils import ffmpeg
 
         cache = ffmpeg._probe_video_rotation_info_cached.cache_info()
-        popup = getattr(getattr(self.controller, "_preview_window", None), "_rhi_popup", None)
+        popup = getattr(window, "_rhi_popup", None)
         shadow_now = getattr(getattr(popup, "_shadow_frame", None), "_paint_count", None)
         shadow_before = getattr(self, "_shadow_paints_at_first", None)
         shadow_generations = getattr(getattr(popup, "_shadow_cache", None), "generations", None)
@@ -686,6 +721,7 @@ class PreviewBenchmarkHarness(QObject):
             retained_frames=retained,
             media_sources=sources,
             sink_frames=sink_frames,
+            threaded_decoder_busy=bool(playback is not None and playback.busy),
             media_texture_bytes=texture_bytes,
             foreground_lease_held=getattr(self.controller, "_lease", None) is not None,
             probe_cache_hits=cache.hits,
@@ -801,6 +837,7 @@ class PreviewBenchmarkHarness(QObject):
             qt_program_cache_test_mode=QStandardPaths.isTestModeEnabled(),
             qt_program_cache_root=QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericCacheLocation),
             shader_cache_namespace=os.environ.get("IPHOTO_PREVIEW_SHADER_CACHE_NAMESPACE"),
+            threaded_preview=os.environ.get("IPHOTO_WINDOWS_THREADED_PREVIEW") == "1",
             variant=os.environ.get("IPHOTO_PREVIEW_BENCHMARK_VARIANT", "final"),
             frame_captures=bool(self.plan.get("capture_frames", False)),
             resource_metrics=getattr(self, "resource_support", False),

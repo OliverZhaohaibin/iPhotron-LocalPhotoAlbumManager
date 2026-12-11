@@ -555,6 +555,75 @@ def _submit_and_compose(qapp, area, generation, serial):
     area.surfaceCompositionSubmitted.emit()
 
 
+@pytest.mark.parametrize("event", ["timeout", "error", "cancelled"])
+def test_limited_preview_probe_retries_once_for_the_current_press(qapp, windows_preview, event):
+    window, popup, prepared = windows_preview
+    popup.prepare_media = Mock()
+    prepared = replace(prepared, preview_header_verified=True)
+    window.prepare_preview(prepared, _transaction(prepared))
+    assert popup.prepare_media.call_args.kwargs["preview_probe_bytes"] == 65536
+
+    if event == "timeout":
+        window._limited_probe_timeout()
+    else:
+        window._media_failed(prepared.media_path, "test failure")
+        if event == "cancelled":
+            window.close_preview(False)
+        qapp.processEvents()
+    window._limited_probe_timeout()
+
+    if event == "cancelled":
+        assert popup.prepare_media.call_count == 1
+    else:
+        assert popup.prepare_media.call_count == 2
+        assert "preview_probe_bytes" not in popup.prepare_media.call_args.kwargs
+
+
+def test_next_preview_waits_for_the_threaded_source_to_clear(qapp, windows_preview):
+    window, popup, prepared = windows_preview
+    popup.prepare_media = Mock()
+    playback = SimpleNamespace(busy=True, source_generation=1, stop=Mock())
+    window._threaded_playback = playback
+    closed = Mock()
+    window.previewClosed.connect(closed)
+    window.close_preview(False)
+    playback.stop.assert_called_once()
+    closed.assert_not_called()
+
+    transaction = replace(_transaction(prepared), generation=2)
+    window.show_placeholder(None, request_generation=2, defer_show=True)
+    window.prepare_preview(prepared, transaction)
+    popup.prepare_media.assert_not_called()
+
+    playback.busy = False
+    playback.source_generation = None
+    window._threaded_playback_idle()
+    closed.assert_called_once_with(1)
+    popup.prepare_media.assert_called_once()
+    assert popup.prepare_media.call_args.kwargs["presentation_state"].generation == 2
+    window._threaded_playback = None
+
+
+def test_threaded_failure_restarts_on_the_local_player_after_retirement(windows_preview):
+    window, popup, prepared = windows_preview
+    popup.prepare_media = Mock()
+    popup._video_area.stop = Mock()
+    playback = SimpleNamespace(busy=True, source_generation=1, stop=Mock())
+    window._threaded_playback = playback
+    window._threaded_playback_failed(1, "frame_mapping")
+    popup._video_area.stop.assert_called_once()
+    popup.prepare_media.assert_not_called()
+
+    playback.busy = False
+    playback.source_generation = None
+    window._threaded_playback_idle()
+    popup.prepare_media.assert_called_once()
+    assert popup.prepare_media.call_args.args == (prepared.media_path,)
+    assert "threaded_preview" not in popup.prepare_media.call_args.kwargs
+    assert "preview_probe_bytes" not in popup.prepare_media.call_args.kwargs
+    window._threaded_playback = None
+
+
 def test_preview_layout_uses_current_decoder_frame_size(windows_preview):
     window, popup, _prepared = windows_preview
     popup._video_area.prepared_frame_display_size = Mock(return_value=QSizeF(72, 128))

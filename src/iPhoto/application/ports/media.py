@@ -32,6 +32,11 @@ class VideoMetadataPort(Protocol):
     ) -> tuple[Path, int, int, VideoMetadata]:
         """Validate file version and return container facts on a worker."""
 
+    def prepare_preview_header(
+        self, path: Path, *, cancelled: Callable[[], bool] | None = None,
+    ) -> tuple[Path, int, int, VideoMetadata] | None:
+        """Return verified header facts when suitable for a raw preview."""
+
 
 class MediaScannerPort(Protocol):
     """Discover media rows for a scan scope without deciding persistence policy."""

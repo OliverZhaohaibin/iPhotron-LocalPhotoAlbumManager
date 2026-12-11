@@ -10,7 +10,7 @@ from types import MappingProxyType
 from typing import Any
 
 from ..ports.media import EditServicePort, VideoMetadataPort
-from ...domain.video_metadata import VideoMetadata
+from ...domain.video_metadata import SDR_VIDEO_TRANSFERS, VideoMetadata
 
 
 def _frozen(values: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -45,6 +45,7 @@ class VideoPreparationRequest:
     use_persisted_edits: bool = True
     allow_qt_metadata_fallback: bool = False
     duration_hint: float | None = None
+    prefer_preview_header: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "info", _frozen(self.info))
@@ -65,6 +66,7 @@ class PreparedVideo:
     has_visible_edits: bool
     sidecar_path: Path | None = None
     sidecar_revision: tuple[int, int] | None = None
+    preview_header_verified: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "adjustments", _frozen(self.adjustments))
@@ -82,7 +84,7 @@ class PreparedVideo:
             and not self.adjusted_preview
             and self.trim_range_ms is None
             and self.metadata.rotation_cw == 0
-            and self.metadata.transfer in {"bt709", "smpte170m", "bt470bg", "iec61966-2-1"}
+            and self.metadata.transfer in SDR_VIDEO_TRANSFERS
         )
 
 
@@ -125,21 +127,43 @@ class VideoPreparationService:
         # A Live Photo's Gallery row describes HEIC/JPEG geometry, not its MOV.
         hints = {} if request.is_live else request.info
         options = {"allow_qt_fallback": True} if request.allow_qt_metadata_fallback else {}
-        options["cancelled"] = lambda: self._closed.is_set() or cancelled()
-        path, size, mtime_ns, metadata = self._metadata.prepare(path, hints, **options)
-        check()
+        def is_cancelled() -> bool:
+            return self._closed.is_set() or cancelled()
+
+        options["cancelled"] = is_cancelled
         adjustments, trim = request.adjustments, request.trim_range_ms
         adjusted = request.adjusted_preview
         visible = bool(adjustments) or trim is not None
+        persisted_edits = self._edit if request.use_persisted_edits else None
+        header = None
+        if (
+            request.prefer_preview_header
+            and not request.is_live
+            and not request.allow_qt_metadata_fallback
+            and not (visible or adjusted)
+            and (persisted_edits is None or not persisted_edits.sidecar_exists(request.adjustment_path))
+        ):
+            header = self._metadata.prepare_preview_header(path, cancelled=is_cancelled)
+        resolved_path, size, mtime_ns, metadata = header or self._metadata.prepare(path, hints, **options)
+        check()
         sidecar_path = sidecar_revision = None
-        if self._edit is not None and request.use_persisted_edits:
-            state = self._edit.describe_adjustments(
-                request.adjustment_path,
-                duration_hint=request.duration_hint
-                if request.duration_hint is not None
-                else metadata.duration_sec,
-                include_source_revision=True,
-            )
+        if persisted_edits is not None:
+            def describe_edits():
+                return persisted_edits.describe_adjustments(
+                    request.adjustment_path,
+                    duration_hint=request.duration_hint
+                    if request.duration_hint is not None
+                    else metadata.duration_sec,
+                    include_source_revision=True,
+                )
+
+            state = describe_edits()
+            if header is not None and state.sidecar_exists:
+                # The sidecar appeared while the container header was being read.
+                header = None
+                resolved_path, size, mtime_ns, metadata = self._metadata.prepare(path, hints, **options)
+                check()
+                state = describe_edits()
             adjusted, trim, visible = (
                 state.adjusted_preview,
                 state.trim_range_ms,
@@ -150,7 +174,7 @@ class VideoPreparationService:
         check()
         return PreparedVideo(
             request.asset_id,
-            path,
+            resolved_path,
             request.adjustment_path,
             size,
             mtime_ns,
@@ -161,4 +185,5 @@ class VideoPreparationService:
             visible,
             sidecar_path,
             sidecar_revision,
+            preview_header_verified=header is not None,
         )

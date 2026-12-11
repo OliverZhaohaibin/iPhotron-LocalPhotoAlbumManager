@@ -19,7 +19,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, QSize, QSizeF, Qt, QTimer
 from PySide6.QtGui import QColor, QImage, QKeyEvent, QRhiCommandBuffer, QShowEvent
-from PySide6.QtMultimedia import QMediaPlayer, QVideoFrame, QVideoFrameFormat
+from PySide6.QtMultimedia import QMediaPlayer, QPlaybackOptions, QVideoFrame, QVideoFrameFormat
 from PySide6.QtTest import QSignalSpy
 from PySide6.QtWidgets import (
     QApplication,
@@ -98,6 +98,9 @@ class _FakeMediaPlayer:
         self._source = None
         self._audio_output = None
         self._video_output = None
+        self.active_audio_track = 0
+        self.source_probe_sizes = []
+        self._options = QPlaybackOptions()
 
     def setAudioOutput(self, output) -> None:
         self._audio_output = output
@@ -107,6 +110,19 @@ class _FakeMediaPlayer:
 
     def setSource(self, source) -> None:
         self._source = source
+        self.source_probe_sizes.append(self._options.probeSize())
+
+    def playbackOptions(self) -> QPlaybackOptions:
+        return QPlaybackOptions(self._options)
+
+    def setPlaybackOptions(self, options: QPlaybackOptions) -> None:
+        self._options = options
+
+    def hasVideo(self) -> bool:
+        return True
+
+    def setActiveAudioTrack(self, track: int) -> None:
+        self.active_audio_track = track
 
     def setPosition(self, position: int) -> None:
         self._position = int(position)
@@ -3133,6 +3149,8 @@ def test_speculative_first_frame_filters_trim_and_promotes_without_source_reload
     va.prepare_preview_frame()
     va._player._media_status = QMediaPlayer.MediaStatus.LoadedMedia
     va._on_media_status_changed(QMediaPlayer.MediaStatus.LoadedMedia)
+    if sys.platform == "win32":
+        assert va._player.active_audio_track == -1
     if activate_before_frame:
         va.activate_preview_playback()
     fmt = QVideoFrameFormat(QSize(64, 64), QVideoFrameFormat.PixelFormat.Format_RGBA8888)
@@ -3159,6 +3177,16 @@ def test_speculative_first_frame_filters_trim_and_promotes_without_source_reload
     old_handler(current)
     assert va._pending_video_frame is None and va._last_presented_video_frame is None
     assert not va._video_output_attached and va.current_source() is None
+
+
+def test_preview_probe_size_is_applied_before_set_source_and_reset_on_retry(qapp):
+    area = VideoArea(profile_scope="long_press_preview")
+    source = Path("/fake/raw.mov")
+    area.begin_load(source, 1, preview_probe_bytes=65536)
+    area.stop()
+    area.begin_load(source, 1)
+
+    assert area._player.source_probe_sizes == [65536, 65536, -1]
     qapp.processEvents()
 
 

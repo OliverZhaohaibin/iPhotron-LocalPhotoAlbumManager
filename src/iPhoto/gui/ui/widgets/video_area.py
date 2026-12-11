@@ -219,6 +219,7 @@ class VideoArea(QWidget):
         self._preview_priming_generation = None
         self._preview_primed = False
         self._preview_activated = False
+        self._preview_upload_deferred = False
         self._preview_decoder_started = False
         self._preview_first_valid_generation = None
         self._preview_notified_generation = None
@@ -1090,15 +1091,28 @@ class VideoArea(QWidget):
         """Pause playback."""
         self._player.pause()
 
-    def prepare_preview_frame(self) -> None:
+    def prepare_preview_frame(self, *, defer_upload: bool = False) -> None:
         """Prime this committed session without showing a surface or playing sound."""
         if not self._presentation_committed or self._current_source is None:
             return
         self._preview_priming_generation = self._media_generation
         self._preview_primed = False
         self._preview_activated = False
+        self._preview_upload_deferred = defer_upload
         self.set_muted(True)
         self._start_preview_decoder()
+
+    def has_prepared_preview_frame(self) -> bool:
+        return (self._preview_first_valid_generation == self._media_generation
+                and self._last_presented_video_frame is not None)
+
+    def allow_prepared_preview_upload(self) -> None:
+        """Release the retained frame to the same surface and content serial."""
+        if self._preview_upload_deferred:
+            self._preview_upload_deferred = False
+            self._queue_retained_frame_for_surface(
+                self.video_view(), content_serial=self._retained_video_content_serial,
+            )
 
     def _start_preview_decoder(self) -> None:
         if (
@@ -1217,6 +1231,7 @@ class VideoArea(QWidget):
         self._preview_priming_generation = None
         self._preview_primed = False
         self._preview_activated = False
+        self._preview_upload_deferred = False
         self._preview_first_valid_generation = None
         self._bind_error_generation(self._media_generation)
         self._end_detection_armed_media_generation = None
@@ -1560,6 +1575,8 @@ class VideoArea(QWidget):
     ) -> None:
         """Queue one identified frame on exactly one QRhi child surface."""
 
+        if self._preview_upload_deferred:
+            return
         if surface is self._edit_viewer:
             resolved_rotation_cw = _resolve_frame_rotation_cw(
                 frame.surfaceFormat(),

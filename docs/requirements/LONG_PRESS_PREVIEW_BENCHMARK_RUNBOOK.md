@@ -217,16 +217,70 @@ from source-sized texture accounting.
 ```powershell
 ..\.venv\Scripts\python.exe tools/windows_preview_probe.py `
   --output-dir benchmark-output/preview/windows-corners --repetitions 100
+..\.venv\Scripts\python.exe tools/windows_preview_probe.py `
+  --output-dir benchmark-output/preview/windows-animation --repetitions 30 --check-animation
 # Adjust QT_SCALE_FACTOR in fresh processes to obtain dpr=1, 1.25, 1.5, 2.
 $env:IPHOTO_RUN_WINDOWS_COMPOSITOR_TESTS = "1"
 ..\.venv\Scripts\python.exe -m pytest -q tests/test_windows_preview_probe.py
 ```
 
 Each output directory must be new. Keep the desktop idle and the probe unobscured.
+`--check-animation` samples a desktop scanline across the pressed tile, records
+the distinct on-screen thumbnail widths, and requires at least two intermediate
+widths between the anchor and the final preview. Run the default mode separately
+for the stale opening-bitmap check with its deliberately delayed first repaint.
 Qt scale overrides are per-process diagnostics; retain actual `dpr` and separately
 validate OS display-scale and mixed-monitor behavior. Desktop captures affect
 timing, so this probe always reports `performance_evidence=false`. It does not
 replace packaged acceptance or the performance harness above.
+
+For hot handoff A/B, use `--compatible-pairs --check-animation --repetitions 60`
+in fresh processes. Set `IPHOTO_WINDOWS_PREVIEW_WARM_HANDOFF=0` for the control
+and `=1` for the candidate. Each second gesture repeats the same geometry and
+profile with different pixels. Check the distinct animation widths, native
+input passthrough, two-second expiry, and closed media ownership. The probe
+records both the reveal callback and the first matching desktop pixel received
+through DXGI Desktop Duplication. The capture receipt includes sampling and
+transport time. For the two-refresh-period P95 gate, use `--desktop-timestamp-exe`
+with the native helper. It samples a scanline independently of the GUI thread
+and reports the DXGI frame's `LastPresentTime` on the same performance-counter
+clock as the probe. Animation widths can then be checked without synchronously
+grabbing desktop pixels on each Qt tick.
+Build it in a Visual Studio Developer PowerShell from the repository root.
+
+```powershell
+cl /nologo /std:c++17 /O2 /EHsc /Fobenchmark-output/preview-timestamp.obj `
+  /Febenchmark-output/preview-timestamp.exe tools/windows_preview_desktop_timestamp.cpp `
+  d3d11.lib dxgi.lib user32.lib
+..\.venv\Scripts\python.exe tools/windows_preview_probe.py `
+  --output-dir benchmark-output/preview/windows-warm `
+  --compatible-pairs --check-animation --repetitions 60 `
+  --desktop-timestamp-exe benchmark-output/preview-timestamp.exe
+```
+
+For adjusted OpenGL first use, collect a fresh shader namespace with
+`IPHOTO_WINDOWS_PREVIEW_SHADER_WARMUP=0` for the cold control, and use a separate
+namespace with the helper enabled for prewarming. Include an early press while
+the helper is still running. Compare `preview_shader_warmup_end`,
+`preview_first_valid_frame_decoded`, `preview_main_program_link_end` and
+`preview_gpu_presented`. Enable `qt.opengl.diskcache` logging to verify the
+renderer actually loaded a binary. The helper's successful link alone only
+records that it compiled or loaded the program.
+
+### Windows worker and warm handoff source validation, 2026-12-11
+
+The source build ran on Windows 11 with Qt 6.10.1 and Intel Iris Xe at 60 Hz.
+The ignored results are under `benchmark-output/windows-preview-workers/`.
+
+| Check | Observed result |
+| --- | --- |
+| DXGI handoff at 250% | Compatible repeats reached the desktop at P95 126.7 ms with reuse disabled (30 repeats) and 22.0 ms with reuse enabled (50 repeats). The warm-window target was 33.3 ms. |
+| Animation and window ownership | All 100 candidate gestures at 250% and 10 per Qt scale at 100%, 125%, 150% and 200% met the intermediate-frame gate. Input passthrough, rounded corners, two-second expiry and closed media ownership passed. |
+| Adjusted shader | A cold renderer link took 938 ms. A confirmed binary cache hit on the same asset took 3.2 ms. With the helper deliberately delayed, Gallery presented through its standard shader load. |
+| Matched Gallery media load | With 24 gestures per arm and a shared shader cache, source-to-first-qualified-frame P95 was 179 ms with reuse disabled and 178 ms with reuse enabled. The medians were 107 and 119 ms. Confirmation-to-video P95 was 363 and 315 ms. |
+| Gallery scenarios | 30 GPU presentations with raw and edited video, trim, rotation, Live Photos and rapid A/B/A. Another 100 early-release gestures produced zero presentations. Switching libraries retired a parked tool and released the old source before the new library played. |
+
+Packaged validation and physical mixed-DPI monitor switching remain pending.
 
 ### Windows source follow-up, 2026-12-07
 

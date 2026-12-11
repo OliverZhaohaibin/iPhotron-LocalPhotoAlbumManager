@@ -3,24 +3,41 @@
 from __future__ import annotations
 
 from pathlib import Path
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import os
 import logging
 import sys
 import weakref
 from typing import Callable, Mapping, Optional
 
-from PySide6.QtCore import QEasingCurve, QVariantAnimation, QEvent, QObject, QPoint, QRect, QRectF, QSize, QSizeF, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QEasingCurve,
+    QElapsedTimer,
+    QEvent,
+    QObject,
+    QPoint,
+    QRect,
+    QRectF,
+    QSize,
+    QSizeF,
+    Qt,
+    QTimer,
+    QVariantAnimation,
+    Signal,
+)
 from PySide6.QtGui import (
     QColor,
     QGuiApplication,
     QPainter,
     QPainterPath,
     QPen,
+    QPlatformSurfaceEvent,
     QRegion,
     QResizeEvent,
+    QScreen,
     QPixmap,
     QImage,
+    QWindow,
 )
 from PySide6.QtWidgets import (
     QGraphicsObject,
@@ -44,6 +61,7 @@ from ...detail_profile import profiled_render_stage
 from ...detail_pipeline import DetailRenderTransaction, VideoPresentationState
 from ...preview_preparation import preview_event
 from ...preview_policy import immediate_feedback_enabled
+from ...render_backend import selected_rhi_backend_name
 from ...i18n import tr
 from ..media import MediaController
 from .video_area import VideoArea
@@ -60,6 +78,10 @@ _RHI_PREVIEW_SHADOW_OFFSET_Y = 12
 _RHI_PREVIEW_SHADOW_PADDING = int(
     _RHI_PREVIEW_SHADOW_BLUR_RADIUS + abs(_RHI_PREVIEW_SHADOW_OFFSET_Y)
 )
+_FEEDBACK_DURATION_MS = 120
+_WINDOWS_FEEDBACK_TICK_MS = 16
+_WINDOWS_FEEDBACK_MAX_STEP_MS = 24
+_WINDOWS_POPUP_WARM_MS = 2000
 
 
 class _PreviewWheelGuard(QObject):
@@ -300,6 +322,8 @@ class _StaticPreviewShadow:
         self.scene = QGraphicsScene(owner)
         self.key = None
         self.pixmap: QPixmap | None = None
+        self._template_key = None
+        self._template: QImage | None = None
         self.generations = 0
 
     def get(self, content: QSize, padding: int, radius: int, dpr: float) -> QPixmap:
@@ -316,6 +340,31 @@ class _StaticPreviewShadow:
         )
         if key == self.key and self.pixmap is not None:
             return self.pixmap
+        corner_reach = _RHI_PREVIEW_SHADOW_PADDING + radius
+        template_side = 2 * corner_reach + 2
+        _, scale_unit = dpr.as_integer_ratio()
+        if (sys.platform == "win32" and dpr >= 1.0 and scale_unit <= 8
+                and min(content.width(), content.height()) >= template_side + scale_unit):
+            # Match the destination's subpixel alignment at the far edges.
+            template_size = QSize(
+                template_side + (content.width() - template_side) % scale_unit,
+                template_side + (content.height() - template_side) % scale_unit,
+            )
+            template_key = (template_size, key[2:])
+            if self._template is None or self._template_key != template_key:
+                self._template = self._rasterize(template_size, padding, radius, dpr)
+                self._template_key = template_key
+            edge = round((padding + corner_reach) * dpr)
+            size = (content + QSize(2 * padding, 2 * padding)) * dpr
+            image = self._stretch_template(self._template, size, edge, dpr)
+        else:
+            image = self._rasterize(content, padding, radius, dpr)
+        self.pixmap = QPixmap.fromImage(image)
+        self.key = key
+        self.generations += 1
+        return self.pixmap
+
+    def _rasterize(self, content: QSize, padding: int, radius: int, dpr: float) -> QImage:
         self.scene.clear()
         shape = QPainterPath()
         shape.addRoundedRect(
@@ -338,10 +387,33 @@ class _StaticPreviewShadow:
             QRectF(0, 0, size.width(), size.height()),
         )
         painter.end()
-        self.pixmap = QPixmap.fromImage(image)
-        self.key = key
-        self.generations += 1
-        return self.pixmap
+        return image
+
+    @staticmethod
+    def _stretch_template(source: QImage, size: QSize, edge: int, dpr: float) -> QImage:
+        # Blur reaches past the rounded corners. Keep that whole region at
+        # native resolution and stretch only the flat middle of each edge.
+        image = QImage(size, QImage.Format.Format_ARGB32_Premultiplied)
+        painter = QPainter(image)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+        source_x = (0, edge, source.width() - edge, source.width())
+        source_y = (0, edge, source.height() - edge, source.height())
+        x_bounds = (0, edge, size.width() - edge, size.width())
+        y_bounds = (0, edge, size.height() - edge, size.height())
+        for row in range(3):
+            for col in range(3):
+                source_rect = QRect(
+                    source_x[col], source_y[row],
+                    source_x[col + 1] - source_x[col], source_y[row + 1] - source_y[row],
+                )
+                target_rect = QRect(
+                    x_bounds[col], y_bounds[row],
+                    x_bounds[col + 1] - x_bounds[col], y_bounds[row + 1] - y_bounds[row],
+                )
+                painter.drawImage(target_rect, source, source_rect)
+        painter.end()
+        image.setDevicePixelRatio(dpr)
+        return image
 
 
 class _RhiPreviewPopup(QWidget):
@@ -419,6 +491,7 @@ class _RhiPreviewPopup(QWidget):
     def prepare_media(
         self, source: Path, *, adjustments, trim_range_ms, adjusted_preview,
         presentation_state: VideoPresentationState | None = None, speculative: bool = True,
+        defer_upload: bool = False,
     ) -> None:
         if presentation_state is not None:
             self._profile_request_generation = presentation_state.generation
@@ -454,7 +527,7 @@ class _RhiPreviewPopup(QWidget):
             **prepared_options,
         )
         # Loading/seek is asynchronous even for an already confirmed request.
-        self._video_area.prepare_preview_frame()
+        self._video_area.prepare_preview_frame(defer_upload=defer_upload)
 
     @profiled_render_stage("native_popup_show")
     def activate_preview(self) -> None:
@@ -618,6 +691,17 @@ class _PreviewPlaceholder(QWidget):
         self.painted.emit()
 
 
+@dataclass(slots=True)
+class _ParkedPreview:
+    window: QWindow
+    screen: QScreen
+    dpr: float
+    geometry: QRect
+    surface: QWidget
+    profile: str
+    invalidated: bool = False
+
+
 class PreviewWindow(QWidget):
     """Independent, reusable GPU-first preview with lazy raster compatibility."""
 
@@ -684,6 +768,30 @@ class PreviewWindow(QWidget):
         self._activated = False
         self._preparation_unavailable = False
         self._requires_gpu_reveal_barrier = sys.platform == "win32"
+        self._parked_preview: _ParkedPreview | None = None
+        self._park_timer: QTimer | None = None
+        if (self._requires_gpu_reveal_barrier and self._feedback_enabled
+                and QGuiApplication.platformName() == "windows"
+                and os.environ.get("IPHOTO_WINDOWS_PREVIEW_WARM_HANDOFF", "1") == "1"
+                and selected_rhi_backend_name() == "opengl"):
+            self._park_timer = QTimer(self)
+            self._park_timer.setSingleShot(True)
+            self._park_timer.setTimerType(Qt.TimerType.PreciseTimer)
+            self._park_timer.setInterval(_WINDOWS_POPUP_WARM_MS)
+            self._park_timer.timeout.connect(self._hide_parked_preview)
+            app = QGuiApplication.instance()
+            if app is not None:
+                app.applicationStateChanged.connect(self._on_warm_application_state)
+        self._windows_feedback_timer: QTimer | None = None
+        if self._requires_gpu_reveal_barrier:
+            self._windows_feedback_timer = QTimer(self)
+            self._windows_feedback_timer.setTimerType(Qt.TimerType.PreciseTimer)
+            self._windows_feedback_timer.setInterval(_WINDOWS_FEEDBACK_TICK_MS)
+            self._windows_feedback_timer.timeout.connect(self._step_windows_feedback)
+            self._feedback_clock = QElapsedTimer()
+            self._feedback_easing = QEasingCurve(QEasingCurve.Type.OutQuad)
+            self._feedback_elapsed_ms = 0
+            self._feedback_paint_pending = False
         self._gpu_reveal_epoch = 0
         self._gpu_reveal_pending = False
         self._gpu_reveal_armed = False
@@ -794,7 +902,11 @@ class PreviewWindow(QWidget):
         if rotate % 2:
             width, height = height, width
         self._current_native_size = QSizeF(width, height)
-        self._apply_layout_for_anchor()
+        if self._parked_preview is not None:
+            self._match_parked_preview(prepared)
+        keep_feedback_geometry = self._windows_feedback_in_progress()
+        if not keep_feedback_geometry:
+            self._apply_layout_for_anchor()
         if os.environ.get("IPHOTO_PREVIEW_BACKEND", "auto").lower() == "raster" or self._gpu_failed:
             if self._activated:
                 self._fallback()
@@ -802,7 +914,8 @@ class PreviewWindow(QWidget):
         try:
             self._ensure_rhi_popup(prepared)
             self._using_rhi_popup = True
-            self._apply_layout_for_anchor()
+            if not keep_feedback_geometry:
+                self._apply_layout_for_anchor()
             metadata = prepared.metadata
             state = VideoPresentationState(
                 transaction.generation,
@@ -826,6 +939,7 @@ class PreviewWindow(QWidget):
                 adjusted_preview=prepared.adjusted_preview,
                 presentation_state=state,
                 speculative=speculative or self._feedback_started,
+                defer_upload=self._parked_preview is not None,
             )
             if self._activated:
                 self._maybe_start_gpu()
@@ -840,8 +954,15 @@ class PreviewWindow(QWidget):
         return (generation == self._request_generation and epoch == self._animation_epoch
                 and self._closing_generation is None and self._activated)
 
+    def _windows_feedback_in_progress(self) -> bool:
+        return (self._windows_feedback_timer is not None and self._feedback_started
+                and not self._animation_complete)
+
     def _stop_animation(self) -> None:
         self._animation_epoch += 1
+        if self._windows_feedback_timer is not None:
+            self._windows_feedback_timer.stop()
+            self._feedback_paint_pending = False
         animation, self._animation = self._animation, None
         if animation is not None:
             animation.stop()
@@ -879,12 +1000,13 @@ class PreviewWindow(QWidget):
         else:
             self._feedback_host = self
         self._apply_layout_for_anchor()
-        self._update_feedback_geometry()
         self._show_feedback_host()
+        if self._windows_feedback_timer is not None:
+            return  # The first thumbnail paint starts the Windows clock.
         generation, epoch = self._request_generation, self._animation_epoch
         animation = QVariantAnimation(self)
         self._animation = animation
-        animation.setDuration(120)
+        animation.setDuration(_FEEDBACK_DURATION_MS)
         animation.setStartValue(0.0)
         animation.setEndValue(1.0)
         animation.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -893,6 +1015,19 @@ class PreviewWindow(QWidget):
         animation.finished.connect(lambda: self._finish_animation(generation, epoch))
         preview_event("animation_start", generation)
         animation.start()
+
+    def _step_windows_feedback(self) -> None:
+        # A late GUI tick can extend the transition a little. Bound the amount
+        # of motion per tick so a delayed update cannot consume the animation.
+        if self._feedback_paint_pending:
+            return
+        self._feedback_elapsed_ms += min(self._feedback_clock.restart(), _WINDOWS_FEEDBACK_MAX_STEP_MS)
+        progress = min(1.0, self._feedback_elapsed_ms / _FEEDBACK_DURATION_MS)
+        if progress >= 1.0:
+            self._finish_animation(self._request_generation, self._animation_epoch)
+        else:
+            self._feedback_paint_pending = True
+            self._advance_animation(self._feedback_easing.valueForProgress(progress))
 
     def _show_feedback_host(self) -> None:
         host = self._feedback_host
@@ -908,9 +1043,11 @@ class PreviewWindow(QWidget):
                 host.show()
                 host.raise_()
 
-    def _advance_animation(self, value) -> None:
+    def _advance_animation(self, value: float) -> None:
+        previous_shadow = (self._feedback_shadow_rect(self).toAlignedRect()
+                           if self._windows_feedback_timer is not None else None)
         self._animation_progress = float(value)
-        self._update_feedback_geometry()
+        self._update_feedback_geometry(previous_shadow)
 
     def _feedback_rect(self, host) -> QRectF:
         pad = host._shadow_padding
@@ -932,7 +1069,7 @@ class PreviewWindow(QWidget):
                       start.width() + (target.width() - start.width()) * t,
                       start.height() + (target.height() - start.height()) * t)
 
-    def _update_feedback_geometry(self) -> None:
+    def _update_feedback_geometry(self, previous_shadow: QRect | None = None) -> None:
         host = self._feedback_host
         if host is None:
             return
@@ -941,15 +1078,23 @@ class PreviewWindow(QWidget):
         if host is self._rhi_popup:
             rect.translate(-host._shadow_padding, -host._shadow_padding)
         placeholder.setGeometry(rect)
-        host.update()
+        if previous_shadow is None:
+            host.update()
+        else:
+            # Clear the pixels the old shadow occupied as the tile grows or
+            # moves, without repainting the full high-DPI layered window.
+            current_shadow = self._feedback_shadow_rect(host).toAlignedRect()
+            host.update(previous_shadow.united(current_shadow))
 
-    def _paint_feedback_shadow(self, painter, host, pixmap) -> None:
+    def _feedback_shadow_rect(self, host) -> QRectF:
         rect = self._feedback_rect(host)
         sx = rect.width() / max(1, self._content_size.width())
         sy = rect.height() / max(1, self._content_size.height())
         pad = host._shadow_padding
-        outer = rect.adjusted(-pad * sx, -pad * sy, pad * sx, pad * sy)
-        painter.drawPixmap(outer, pixmap, QRectF(pixmap.rect()))
+        return rect.adjusted(-pad * sx, -pad * sy, pad * sx, pad * sy)
+
+    def _paint_feedback_shadow(self, painter, host, pixmap) -> None:
+        painter.drawPixmap(self._feedback_shadow_rect(host), pixmap, QRectF(pixmap.rect()))
 
     def _placeholder_painted(self) -> None:
         if (not self._feedback_started or self._feedback_painted or not self._activated
@@ -965,7 +1110,15 @@ class PreviewWindow(QWidget):
                 self.setWindowOpacity(1.0)
             self._feedback_painted = True
             preview_event("placeholder_visible", generation)
-            self._maybe_start_gpu(after_feedback_flush=needs_reveal)
+            if self._windows_feedback_timer is not None:
+                # The layered window now has this request's first bitmap. Time
+                # spent showing it or painting the initial shadow is outside
+                # the animation clock.
+                self._feedback_elapsed_ms = 0
+                self._feedback_clock.start()
+                preview_event("animation_start", generation)
+                self._windows_feedback_timer.start()
+            self._maybe_start_gpu()
 
         if needs_reveal:
             # The child's paint signal precedes Qt's flush to the native window.
@@ -978,7 +1131,11 @@ class PreviewWindow(QWidget):
             return
         self._animation_progress = 1.0
         self._animation_complete = True
-        self._update_feedback_geometry()
+        if self._windows_feedback_timer is not None:
+            self._windows_feedback_timer.stop()
+            self._apply_layout_for_anchor()
+        else:
+            self._update_feedback_geometry()
         preview_event("animation_end", generation)
         if self._raster_play_pending:
             self._frame.show()
@@ -988,7 +1145,7 @@ class PreviewWindow(QWidget):
         if self._gpu_ready_generation == generation:
             self._gpu_presented(generation)
 
-    def _maybe_start_gpu(self, *, after_feedback_flush: bool = False) -> None:
+    def _maybe_start_gpu(self) -> None:
         popup = self._rhi_popup
         if (not self._activated or self._closing_generation is not None
                 or self._prepared is None or popup is None or not self._using_rhi_popup):
@@ -996,9 +1153,11 @@ class PreviewWindow(QWidget):
         if self._feedback_started:
             if not self._feedback_painted:
                 return
-            if not self._requires_gpu_reveal_barrier and not self._animation_complete:
-                # Without the Windows opacity barrier, showing the GPU tool
-                # would place its static cover over the running animation.
+            if not self._animation_complete and not (
+                self._parked_preview_is_exposed() and popup._video_area.has_prepared_preview_frame()
+            ):
+                # Opening even a transparent QRhi tool can block the GUI thread
+                # in native surface creation and the first OpenGL composition.
                 return
             if (self._feedback_host is popup and
                     popup._video_area._preview_first_valid_generation != popup._video_area._media_generation):
@@ -1007,14 +1166,27 @@ class PreviewWindow(QWidget):
             return
         self._gpu_started_generation = self._request_generation
         generation = self._request_generation
+
         def start():
             if not self._gpu_request_is_current(popup, generation):
                 return
+            if self._parked_preview_is_exposed():
+                self._park_timer.stop()
+                preview_event("warm_popup_submit", generation, during_animation=not self._animation_complete)
+                popup._video_area.allow_prepared_preview_upload()
+                return
+            if not self._animation_complete:
+                self._gpu_started_generation = None
+                return
+            if self._parked_preview is not None:
+                self._hide_parked_preview(reason="not_exposed")
+                self._gpu_started_generation = generation
+                self._apply_layout_for_anchor()
             if self._feedback_host is popup:
                 popup._video_area.show()
             popup.activate_preview()
-        if self._feedback_started and not after_feedback_flush:
-            QTimer.singleShot(0, start)
+        if self._feedback_started:
+            QTimer.singleShot(0, self, start)
         else:
             start()
 
@@ -1098,14 +1270,22 @@ class PreviewWindow(QWidget):
         size = popup._video_area.prepared_frame_display_size()
         if not size.isEmpty() and size != self._current_native_size:
             self._current_native_size = size
-            self._apply_layout_for_anchor()
+            if self._parked_preview is not None:
+                self._match_parked_preview(self._prepared)
+            if not self._windows_feedback_in_progress():
+                self._apply_layout_for_anchor()
         self._maybe_start_gpu()
 
     def eventFilter(self, watched, event):
-        if watched is self._rhi_popup and event.type() == QEvent.Type.PlatformSurface:
-            kind = event.surfaceEventType()
-            preview_event("native_surface", self._request_generation,
-                          event=getattr(kind, "name", str(kind)))
+        if watched is self._rhi_popup:
+            if event.type() == QEvent.Type.PlatformSurface:
+                kind = event.surfaceEventType()
+                preview_event("native_surface", self._request_generation,
+                              event=getattr(kind, "name", str(kind)))
+                if kind == QPlatformSurfaceEvent.SurfaceEventType.SurfaceAboutToBeDestroyed:
+                    self._invalidate_parked_preview()
+            elif event.type() in {QEvent.Type.Hide, QEvent.Type.DevicePixelRatioChange}:
+                self._invalidate_parked_preview()
         return super().eventFilter(watched, event)
 
     def _invalidate_gpu_reveal(self) -> None:
@@ -1123,7 +1303,8 @@ class PreviewWindow(QWidget):
         # A QWidget cover cannot cover an AlwaysStackOnTop QRhi surface.
         # Keep that attribute for transparent corners, and conceal the entire
         # native popup until current content has replaced its retained buffer.
-        popup.setWindowOpacity(0.0)
+        if popup.windowOpacity() != 0.0:
+            popup.setWindowOpacity(0.0)
 
     def _gpu_request_is_current(self, popup: _RhiPreviewPopup, generation: int) -> bool:
         return bool(
@@ -1184,6 +1365,7 @@ class PreviewWindow(QWidget):
     def _on_gpu_surface_invalidated(
         self, popup: _RhiPreviewPopup, generation: int, serial: int
     ) -> None:
+        self._invalidate_parked_preview()
         if not self._gpu_request_is_current(popup, generation):
             return
         self._begin_gpu_reveal(popup, serial)
@@ -1204,6 +1386,9 @@ class PreviewWindow(QWidget):
         if self._requires_gpu_reveal_barrier:
             if not self._gpu_reveal_pending or not self._gpu_reveal_armed:
                 return
+            if self._parked_preview is not None and not self._parked_preview_is_exposed():
+                self._invalidate_parked_preview()
+                return
         elif self._presented:
             return
         if self._gpu_ready_generation != generation:
@@ -1212,6 +1397,8 @@ class PreviewWindow(QWidget):
         if self._feedback_started and not self._animation_complete:
             return
         first_presentation = not self._presented
+        used_parked_popup = self._parked_preview is not None
+        self._clear_parked_preview()
         self._invalidate_gpu_reveal()
         self._presented = True
         self._first_frame_timer.stop()
@@ -1225,7 +1412,7 @@ class PreviewWindow(QWidget):
         if first_presentation:
             if self._requires_gpu_reveal_barrier:
                 preview_event("popup_visible", generation)
-            preview_event("gpu_presented", generation)
+            preview_event("gpu_presented", generation, warm_popup=used_parked_popup)
             preview_event("video_visible", generation)
             self._rhi_popup._video_area.activate_preview_playback()
             self.mediaPresented.emit(generation)
@@ -1242,6 +1429,7 @@ class PreviewWindow(QWidget):
         if self._prepared is None or self._closing_generation is not None or self._gpu_failed:
             return
         self._gpu_failed = True
+        self._clear_parked_preview()
         popup = self._rhi_popup
         keep_host = popup is not None and popup is self._feedback_host
         if not keep_host:
@@ -1270,6 +1458,7 @@ class PreviewWindow(QWidget):
 
     def _fallback(self) -> None:
         prepared = self._prepared
+        self._clear_parked_preview()
         self._invalidate_gpu_reveal()
         self._using_rhi_popup = False
         if self._rhi_popup is not None:
@@ -1307,7 +1496,8 @@ class PreviewWindow(QWidget):
             if self._frame.parentWidget() is not raster_parent:
                 self._frame.setParent(raster_parent)
             self._media.set_video_output(self._frame.video_item())
-            self._apply_layout_for_anchor()
+            if not self._windows_feedback_in_progress():
+                self._apply_layout_for_anchor()
             if not self._feedback_started or self._animation_complete:
                 self._frame.show()
             else:
@@ -1362,7 +1552,8 @@ class PreviewWindow(QWidget):
             self._frame.hide()
         self._placeholder.show()
         self._placeholder.raise_()
-        self._apply_layout_for_anchor()
+        if not self._windows_feedback_in_progress():
+            self._apply_layout_for_anchor()
         if self._feedback_host is not None:
             self._show_feedback_host()
         else:
@@ -1458,28 +1649,121 @@ class PreviewWindow(QWidget):
 
     def _close_current_generation(self) -> None:
         if self._closing_generation == self._request_generation:
-            self._do_close()
+            self._do_close(allow_parking=True)
 
-    def _stop_media(self) -> None:
+    def _park_current_popup(self) -> bool:
+        popup = self._rhi_popup
+        if (self._park_timer is None or not self._presented or not self._using_rhi_popup
+                or popup is None or popup.windowOpacity() != 1.0 or not popup._active_render_profile):
+            return False
+        window = popup.windowHandle()
+        if window is None or not window.isExposed() or window.screen() is None:
+            return False
+        self._parked_preview = _ParkedPreview(
+            window, window.screen(), window.devicePixelRatio(), popup.geometry(),
+            popup._video_area.video_view(), popup._active_render_profile,
+        )
+        self._park_timer.start()
+        preview_event("warm_popup_parked", self._request_generation)
+        return True
+
+    def _clear_parked_preview(self) -> None:
+        if self._parked_preview is not None:
+            self._parked_preview = None
+            self._park_timer.stop()
+
+    def _hide_parked_preview(self, *, reason: str = "expiry") -> None:
+        if self._parked_preview is None:
+            return
+        self._clear_parked_preview()
+        preview_event("warm_popup_retired", self._request_generation, reason=reason)
+        popup = self._rhi_popup
+        popup.hide()
+        # A decoder may already be paused with a frame queued for this popup.
+        # Forward it to the hidden renderer for the normal cold handoff.
+        popup._video_area.allow_prepared_preview_upload()
+        if self._using_rhi_popup and self._gpu_started_generation == self._request_generation:
+            self._gpu_started_generation = None
+            self._begin_gpu_reveal(popup, self._gpu_reveal_min_serial)
+
+    def _invalidate_parked_preview(self) -> None:
+        parked = self._parked_preview
+        if parked is None or parked.invalidated:
+            return
+        parked.invalidated = True
+
+        def finish() -> None:
+            if self._parked_preview is parked:
+                self._hide_parked_preview(reason="invalidated")
+                if self._animation_complete and self._activated:
+                    self._apply_layout_for_anchor()
+                self._maybe_start_gpu()
+
+        # QRhi can invalidate resources while Qt is inside native composition.
+        QTimer.singleShot(0, self, finish)
+
+    def _on_warm_application_state(self, state: Qt.ApplicationState) -> None:
+        if state != Qt.ApplicationState.ApplicationActive:
+            self._invalidate_parked_preview()
+
+    def _parked_preview_is_exposed(self) -> bool:
+        parked = self._parked_preview
+        popup = self._rhi_popup
+        return (
+            parked is not None and not parked.invalidated and popup.isVisible()
+            and popup.windowHandle() is parked.window and parked.window.isExposed()
+            and parked.window.screen() is parked.screen
+            and parked.window.devicePixelRatio() == parked.dpr
+            and popup.geometry() == parked.geometry
+            and popup._video_area.video_view() is parked.surface
+        )
+
+    def _match_parked_preview(self, prepared: PreparedVideo) -> None:
+        from ....core.adjustment_mapping import video_requires_adjusted_preview
+
+        parked, popup = self._parked_preview, self._rhi_popup
+        profile = popup._render_profile(adjustments=prepared.adjustments,
+                                        trim_range_ms=prepared.trim_range_ms,
+                                        adjusted_preview=prepared.adjusted_preview)
+        video_area = popup._video_area
+        adjusted = prepared.adjusted_preview or video_requires_adjusted_preview(prepared.adjustments)
+        pad = popup._shadow_padding
+        target_size = self._desired_content_size() + QSize(2 * pad, 2 * pad)
+        origin = self._popup_origin(target_size, pad)
+        if (not self._parked_preview_is_exposed() or self._anchor_screen() is not parked.screen
+                or profile != parked.profile or adjusted != video_area.adjusted_preview_enabled()
+                or target_size != parked.geometry.size()
+                or (origin is not None and origin != parked.geometry.topLeft() and self._feedback_started)):
+            self._hide_parked_preview(reason="incompatible_layout")
+        elif origin is not None and origin != parked.geometry.topLeft():
+            # Move only before the thumbnail starts, without resizing or switching
+            # the already exposed native surface during the transition.
+            parked.geometry.moveTopLeft(origin)
+            popup.move(origin)
+
+    def _stop_media(self, *, keep_popup: bool = False) -> None:
         self._invalidate_gpu_reveal()
         self._using_rhi_popup = False
         self._raster_play_pending = False
+        if not keep_popup:
+            self._clear_parked_preview()
         if self._media is not None:
             self._media.unload(release_video_output=True)
         if self._rhi_popup is not None:
             if self._requires_gpu_reveal_barrier:
                 self._rhi_popup.setWindowOpacity(0.0)
-            if self._rhi_popup is self._feedback_host:
+            if keep_popup or self._rhi_popup is self._feedback_host:
                 if self._rhi_popup._video_area.has_video():
                     self._rhi_popup._video_area.stop()
-                self._rhi_popup._video_area.hide()
+                if not keep_popup:
+                    self._rhi_popup._video_area.hide()
             else:
                 self._rhi_popup.close_preview()
 
-    def _do_close(self) -> None:
+    def _do_close(self, *, allow_parking: bool = False) -> None:
         self._close_timer.stop()
         self._first_frame_timer.stop()
-        self._stop_media()
+        self._stop_media(keep_popup=allow_parking and self._park_current_popup())
         if self._feedback_host is not None:
             self._feedback_host.hide()
         self._stop_animation()
@@ -1515,9 +1799,12 @@ class PreviewWindow(QWidget):
     def _popup_size_for_aspect(self, max_dimension: int, aspect_ratio: float) -> QSize:
         return self._size_for_aspect(max_dimension, aspect_ratio)
 
-    def _clamp_to_screen(self, origin: QPoint, *, size=None) -> QPoint:
+    def _anchor_screen(self) -> QScreen | None:
         anchor = self._anchor_rect.center() if self._anchor_rect is not None else self._anchor_point
-        screen = (QGuiApplication.screenAt(anchor) if anchor is not None else None) or self.screen()
+        return (QGuiApplication.screenAt(anchor) if anchor is not None else None) or self.screen()
+
+    def _clamp_to_screen(self, origin: QPoint, *, size=None) -> QPoint:
+        screen = self._anchor_screen()
         if screen is None:
             return origin
         area, size = screen.availableGeometry(), size or self.size()
@@ -1526,27 +1813,35 @@ class PreviewWindow(QWidget):
             max(area.y(), min(origin.y(), area.bottom() - size.height() + 1)),
         )
 
-    def _apply_layout_for_anchor(self) -> None:
+    def _desired_content_size(self) -> QSize:
         rect = self._anchor_rect
         dimension = (
             max(PREVIEW_WINDOW_DEFAULT_WIDTH, rect.width(), rect.height())
             if rect
             else PREVIEW_WINDOW_DEFAULT_WIDTH
         )
-        content = self._size_for_aspect(dimension, self._effective_aspect_ratio())
+        return self._size_for_aspect(dimension, self._effective_aspect_ratio())
+
+    def _popup_origin(self, size: QSize, padding: int) -> QPoint | None:
+        if self._anchor_rect is not None:
+            origin = self._anchor_rect.center() - QPoint(size.width() // 2, size.height() // 2)
+        elif self._anchor_point is not None:
+            origin = self._anchor_point - QPoint(padding, padding)
+        else:
+            return None
+        return self._clamp_to_screen(origin, size=size)
+
+    def _apply_layout_for_anchor(self) -> None:
+        content = self._desired_content_size()
         self._apply_content_size(content.width(), content.height())
         targets = [self]
-        if self._rhi_popup is not None:
+        if self._rhi_popup is not None and self._parked_preview is None:
             self._rhi_popup.resize_preview(content)
             targets.append(self._rhi_popup)
         for target in targets:
-            if rect is not None:
-                origin = rect.center() - QPoint(target.width() // 2, target.height() // 2)
-            elif self._anchor_point is not None:
-                origin = self._anchor_point - QPoint(target._shadow_padding, target._shadow_padding)
-            else:
-                continue
-            target.move(self._clamp_to_screen(origin, size=target.size()))
+            origin = self._popup_origin(target.size(), target._shadow_padding)
+            if origin is not None:
+                target.move(origin)
         if self._feedback_started:
             self._update_feedback_geometry()
 
@@ -1576,6 +1871,8 @@ class PreviewWindow(QWidget):
 
     def paintEvent(self, event) -> None:
         del event
+        if self._windows_feedback_timer is not None:
+            self._feedback_paint_pending = False
         self._sync_shadow()
         if self._shadow_pixmap is not None:
             painter = QPainter(self)

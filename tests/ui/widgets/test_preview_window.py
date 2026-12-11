@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -11,7 +12,7 @@ pytest.importorskip(
     "PySide6", reason="PySide6 is required for preview window tests", exc_type=ImportError
 )
 
-from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QRect, QSize, QSizeF, Qt, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QRect, QSize, QSizeF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QWheelEvent
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -400,6 +401,29 @@ def test_shadow_is_not_regenerated_by_video_paints_and_dpr_is_versioned(qapp):
         window.close()
 
 
+@pytest.mark.parametrize("dpr", [1.25, 2.5])
+def test_windows_shadow_reuses_aligned_corners_across_preview_sizes(qapp, monkeypatch, dpr):
+    import numpy as np
+
+    from iPhoto.gui.ui.widgets import preview_window as module
+
+    monkeypatch.setattr(module, "sys", SimpleNamespace(platform="win32"))
+    owner = QWidget()
+    shadow = module._StaticPreviewShadow(owner)
+    size = QSize(640, 483)
+    stretched = shadow.get(size, 60, 16, dpr).toImage()
+    original = shadow._rasterize(size, 60, 16, dpr)
+    assert stretched.size() == original.size()
+    assert stretched.devicePixelRatio() == dpr
+    actual = np.frombuffer(stretched.constBits(), dtype=np.uint8).astype(np.int16)
+    expected = np.frombuffer(original.constBits(), dtype=np.uint8)
+    assert np.abs(actual - expected).max() <= 8
+
+    template = shadow._template
+    shadow.get(QSize(480, 643), 60, 16, dpr)
+    assert template is not None and shadow._template is template
+
+
 def test_macos_profile_switch_replaces_popup_without_reparenting_existing_surface(
     qapp, monkeypatch
 ):
@@ -718,17 +742,50 @@ def test_windows_feedback_reveal_rejects_an_earlier_request_paint(qapp, monkeypa
     window.activate_preview(1)
     window._placeholder_painted()
     assert window.windowOpacity() == 0.0 and not window._feedback_painted
+    assert not window._windows_feedback_timer.isActive()
 
     window.close_preview(False)
     window.show_placeholder(None, request_generation=2, defer_show=True)
     window.activate_preview(2)
     qapp.processEvents()
     assert window.windowOpacity() == 0.0 and not window._feedback_painted
+    assert not window._windows_feedback_timer.isActive()
 
     window._placeholder_painted()
     assert window.windowOpacity() == 0.0 and not window._feedback_painted
     qapp.processEvents()
     assert window.windowOpacity() == 1.0 and window._feedback_painted
+    assert window._windows_feedback_timer.isActive()
+
+
+def test_windows_late_gui_tick_keeps_intermediate_animation_frames(qapp, monkeypatch):
+    from iPhoto.gui.ui.widgets import preview_window as module
+
+    monkeypatch.setattr(module, "sys", SimpleNamespace(platform="win32"))
+    window = PreviewWindow()
+    window._feedback_clock = Mock()
+    # One late tick would finish a wall-clock animation before its next paint.
+    window._feedback_clock.restart.return_value = 250
+    window.show_placeholder(None, QRect(180, 160, 80, 60), request_generation=1, defer_show=True)
+    window.activate_preview(1)
+    window._placeholder_painted()
+    qapp.processEvents()
+
+    assert window._windows_feedback_timer.isActive()
+    start = window._placeholder.width()
+    window._step_windows_feedback()
+    assert start < window._placeholder.width() < window._content_size.width()
+    assert not window._animation_complete
+    intermediate = window._placeholder.width()
+    window._step_windows_feedback()
+    assert window._placeholder.width() == intermediate
+    window._windows_feedback_timer.stop()
+    window.repaint()
+    window._step_windows_feedback()
+    assert window._placeholder.width() > intermediate
+
+    window.close_preview(False)
+    assert not window._windows_feedback_timer.isActive()
 
 
 @pytest.mark.parametrize("thumbnail_size", [QSize(240, 80), QSize(80, 240)])
@@ -761,20 +818,134 @@ def test_windows_feedback_paints_centered_thumbnail_crop_at_high_dpi(
 
 def test_windows_feedback_is_visible_while_gpu_waits_and_handoff_waits_for_animation(qapp, windows_preview):
     window, popup, prepared = windows_preview
+    window.close_preview(False)
+    window.show_placeholder(None, request_generation=2, defer_show=True)
+    window.prepare_preview(prepared, _transaction(prepared, generation=2))
     resume = popup._video_area.activate_preview_playback
+    popup.activate_preview = Mock(wraps=popup.activate_preview)
     presented = Mock()
     window.mediaPresented.connect(presented)
-    window.activate_preview(1)
+    window.activate_preview(2)
     assert window.isVisible() and popup.windowOpacity() == 0
     assert not window._animation_complete
-    _submit_and_compose(qapp, popup._video_area, 1, 1)
+    window._placeholder_painted()
+    qapp.processEvents()
+    assert window._feedback_painted
+    popup.activate_preview.assert_not_called()
+    assert popup.isHidden()
     assert popup.windowOpacity() == 0 and not window._presented
     presented.assert_not_called()
     resume.assert_not_called()
-    window._finish_animation(1, window._animation_epoch)
+    window._finish_animation(2, window._animation_epoch)
+    qapp.processEvents()
+    popup.activate_preview.assert_called_once_with()
+    assert popup.windowOpacity() == 0 and window.isVisible()
+    _submit_and_compose(qapp, popup._video_area, 2, 1)
     assert popup.windowOpacity() == 1 and not window.isVisible()
     resume.assert_called_once_with()
-    presented.assert_called_once_with(1)
+    presented.assert_called_once_with(2)
+
+
+def test_windows_late_metadata_primes_video_without_resizing_the_animation(qapp, windows_preview):
+    window, popup, prepared = windows_preview
+    popup.prepare_media = Mock()
+    prepared = replace(prepared, metadata=replace(prepared.metadata, raw_width=240, raw_height=320))
+    window.show_placeholder(None, request_generation=2, defer_show=True)
+    window.activate_preview(2)
+    before = window.geometry()
+    window.prepare_preview(prepared, _transaction(prepared, generation=2))
+    popup.prepare_media.assert_called_once()
+    assert window.geometry() == before
+    assert window._content_size.width() > window._content_size.height()
+
+    window._placeholder_painted()
+    qapp.processEvents()
+    window._finish_animation(2, window._animation_epoch)
+    assert window._content_size.width() < window._content_size.height()
+
+
+@pytest.fixture
+def windows_parked_preview(qapp, windows_preview, monkeypatch):
+    window, popup, prepared = windows_preview
+    area = popup._video_area
+    area.has_video = Mock(return_value=True)
+    area.stop = Mock()
+    area.adjusted_preview_enabled = Mock(return_value=False)
+    area.has_prepared_preview_frame = Mock(return_value=True)
+    area.allow_prepared_preview_upload = Mock()
+    popup._active_render_profile = "raw"
+    padding = 2 * popup._shadow_padding
+    monkeypatch.setattr(popup, "resize_preview", lambda size: popup.resize(size + QSize(padding, padding)))
+    window._apply_layout_for_anchor()
+    qapp.processEvents()
+    _submit_and_compose(qapp, area, 1, 1)
+    assert window._presented
+
+    window._park_timer = QTimer(window)
+    window._park_timer.setSingleShot(True)
+    window._park_timer.setInterval(2000)
+    window._park_timer.timeout.connect(window._hide_parked_preview)
+    window.close_preview()
+    window._close_current_generation()
+    area.stop.assert_called_once()
+    assert popup.isVisible() and popup.windowOpacity() == 0.0
+    assert window._park_timer.isActive()
+    return window, popup, prepared
+
+
+def test_compatible_parked_preview_submits_only_after_confirmation(qapp, windows_parked_preview):
+    window, popup, prepared = windows_parked_preview
+    area = popup._video_area
+    popup.activate_preview = Mock()
+    popup.prepare_media = Mock()
+    presented = Mock()
+    window.mediaPresented.connect(presented)
+    window.show_placeholder(None, request_generation=2, defer_show=True)
+    window.prepare_preview(prepared, _transaction(prepared, generation=2))
+    qapp.processEvents()
+    assert popup.prepare_media.call_args.kwargs["defer_upload"]
+    area.allow_prepared_preview_upload.assert_not_called()
+
+    window.activate_preview(2)
+    window._placeholder_painted()
+    qapp.processEvents()
+    window._windows_feedback_timer.stop()
+    qapp.processEvents()
+    popup.activate_preview.assert_not_called()
+    area.allow_prepared_preview_upload.assert_called_once_with()
+    _submit_and_compose(qapp, area, 1, 2)
+    assert window._gpu_ready_generation is None
+    _submit_and_compose(qapp, area, 2, 1)
+    assert window._gpu_ready_generation == 2
+    assert popup.windowOpacity() == 0.0
+    presented.assert_not_called()
+
+    window._finish_animation(2, window._animation_epoch)
+    assert popup.windowOpacity() == 1.0 and window._parked_preview is None
+    presented.assert_called_once_with(2)
+
+
+@pytest.mark.parametrize("reason", ["size", "screen", "scale", "profile", "cancel", "expiry"])
+def test_windows_parked_preview_retires_when_incompatible_or_idle(windows_parked_preview, reason, monkeypatch):
+    window, popup, prepared = windows_parked_preview
+    if reason == "cancel":
+        window.close_preview(False)
+    elif reason == "expiry":
+        window._park_timer.timeout.emit()
+    else:
+        if reason == "size":
+            prepared = replace(prepared, metadata=replace(prepared.metadata, raw_width=240, raw_height=320))
+        elif reason == "screen":
+            other_screen = SimpleNamespace(availableGeometry=window.screen().availableGeometry)
+            monkeypatch.setattr(window, "_anchor_screen", lambda: other_screen)
+        elif reason == "scale":
+            window._parked_preview.dpr += 0.25
+        else:
+            prepared = replace(prepared, adjusted_preview=True)
+        window.show_placeholder(None, request_generation=2, defer_show=True)
+        window.prepare_preview(prepared, _transaction(prepared, generation=2))
+    assert window._parked_preview is None and popup.isHidden()
+    assert not window._park_timer.isActive()
 
 
 def test_old_animation_completion_cannot_reveal_new_media(qapp, windows_preview):

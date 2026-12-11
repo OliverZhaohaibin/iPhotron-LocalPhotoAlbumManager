@@ -112,7 +112,8 @@ class PreviewController(QObject):
         request = self._descriptor(index)
         if request is None or self._closed:
             return
-        self.close_preview(False)
+        if self._token is not None:
+            self.close_preview(False)
         self._generation += 1
         self._request = request
         self._pressed_index = QPersistentModelIndex(index)

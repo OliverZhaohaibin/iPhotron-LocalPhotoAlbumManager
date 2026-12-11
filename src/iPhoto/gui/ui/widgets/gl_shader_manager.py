@@ -10,7 +10,12 @@ from ctypes import c_uint
 from typing import Optional
 
 from OpenGL import GL as gl
-from iPhoto.gui.shader_data import shader_bytes, program_shader_source, shader_resource_path
+from iPhoto.gui.shader_data import (
+    ADJUSTED_OPENGL_SHADER_FILES,
+    program_shader_source,
+    shader_bytes,
+    shader_resource_path,
+)
 from iPhoto.gui.preview_policy import cached_programs_enabled
 
 from PySide6.QtCore import QObject
@@ -194,8 +199,7 @@ class ShaderManager:
         self.destroy()
 
         with render_stage(self._parent, "shader_source"):
-            vert_source = _load_shader_source("gl_image_viewer.vert")
-            frag_source = _load_shader_source("gl_image_viewer.frag")
+            vert_source, frag_source = map(_load_shader_source, ADJUSTED_OPENGL_SHADER_FILES)
         program = self._create_program(vert_source, frag_source, "main")
 
         self.program = program

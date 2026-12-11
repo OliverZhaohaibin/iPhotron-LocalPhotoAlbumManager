@@ -8,6 +8,7 @@ import hashlib
 import os
 
 _SHADER_DIR = Path(__file__).parent / "ui" / "widgets"
+ADJUSTED_OPENGL_SHADER_FILES = ("gl_image_viewer.vert", "gl_image_viewer.frag")
 
 
 def shader_resource_path(filename: str) -> Path:
@@ -37,7 +38,7 @@ def warm_preview_shaders(*, adjusted: bool, backend: str) -> None:
     if not adjusted:
         names = ("video_renderer.vert.qsb", "video_renderer.frag.qsb")
     elif backend == "opengl":
-        names = ("gl_image_viewer.vert", "gl_image_viewer.frag")
+        names = ADJUSTED_OPENGL_SHADER_FILES
     else:
         names = (
             "image_viewer_rhi.vert.qsb",

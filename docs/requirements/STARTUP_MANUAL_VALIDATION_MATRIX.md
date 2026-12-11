@@ -80,9 +80,20 @@
   an additional active-surface composition have been submitted. Rapid A/B/A,
   close during the pending reveal, and resource recovery must not expose old
   content. The existing alpha/rounded clipping and GPU stacking flags remain.
+- With the Windows OpenGL warm handoff enabled, repeat the same aspect/profile
+  within two seconds. Check that the zero-opacity tool passes native input and
+  owns no media while parked. Change size, DPR or profile, switch libraries,
+  and cancel a press with a retained frame. Verify the popup retires in each case
+  and also expires naturally while idle. Shader cache warming begins after Gallery
+  readiness and a quiet period. Check first use while the helper is still running
+  and confirm a normal handoff when the shader cache is unavailable.
 - On Windows, hold the left button over the same tile through the thumbnail
   animation and video playback. Release to verify the close delay, then repeat
   and drag to another tile to verify cancellation.
+- At high Windows display scales, verify visible intermediate sizes between the
+  pressed tile and the final preview, including on the first cold GPU preview.
+  Late metadata can prime the decoder while the thumbnail animates. Check that
+  it maintains the thumbnail's motion and that video starts after the animation.
 - Hold partially visible media tiles at both vertical edges of the Gallery.
   The viewport stays in place during the hold. Scrolling the Gallery with the
   wheel or scrollbar cancels the preview.

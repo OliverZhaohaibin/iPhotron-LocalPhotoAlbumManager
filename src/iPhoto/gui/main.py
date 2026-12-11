@@ -22,6 +22,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from iPhoto.bootstrap.qt_shader_cache import configure_shader_cache_environment  # noqa: E402
 from iPhoto.gui.render_backend import (  # noqa: E402
+    desktop_opengl_surface_format as _map_gl_surface_format,
     selected_rhi_backend_name,
     should_configure_global_desktop_opengl,
 )
@@ -356,22 +357,6 @@ def _enable_startup_hang_diagnostics() -> None:
         )
     except Exception:  # noqa: BLE001
         _logger.warning("Failed to enable startup hang diagnostics", exc_info=True)
-
-
-def _map_gl_surface_format(platform: str | None = None) -> QSurfaceFormat:
-    """Return the conservative OpenGL surface format used by map widgets."""
-
-    platform = sys.platform if platform is None else platform
-    surface_format = QSurfaceFormat()
-    surface_format.setRenderableType(QSurfaceFormat.RenderableType.OpenGL)
-    surface_format.setDepthBufferSize(24)
-    surface_format.setStencilBufferSize(8)
-    # The frameless top-level uses WA_TranslucentBackground on macOS and
-    # Windows. OpenGL composition must not proactively request a zero-bit alpha
-    # surface on either platform.
-    surface_format.setAlphaBufferSize(8 if platform in {"darwin", "win32"} else 0)
-    surface_format.setSamples(0)
-    return surface_format
 
 
 def _is_packaged_runtime() -> bool:
@@ -943,6 +928,7 @@ def main(argv: list[str] | None = None) -> int:
     coordinator_runtime = None
     coordinator_started = False
     detail_benchmark_harness = None
+    preview_shader_warmup = None
 
     def _enqueue_startup_job(
         name: str,
@@ -964,8 +950,10 @@ def main(argv: list[str] | None = None) -> int:
         startup.transition(StartupPhase.LIBRARY_READY)
         library_epoch = getattr(context, "library_epoch", None)
         startup_scan_enqueued = False
+        gallery_ready_signaled = False
 
         def _run_idle_startup_jobs() -> None:
+            nonlocal preview_shader_warmup
             if not startup.is_current(generation):
                 return
             startup.transition(StartupPhase.GALLERY_READY)
@@ -983,6 +971,13 @@ def main(argv: list[str] | None = None) -> int:
             )
             if callable(enable_detail_warmup):
                 enable_detail_warmup()
+            if gallery_ready_signaled and qt_backend == "windows" and preview_shader_warmup is None:
+                from .preview_shader_warmup import PreviewShaderWarmup, shader_warmup_enabled
+
+                if shader_warmup_enabled():
+                    preview_shader_warmup = PreviewShaderWarmup(
+                        app, window, window.ui.grid_view, packaged=_is_packaged_runtime(),
+                    )
 
         def _enqueue_idle_startup_jobs() -> None:
             nonlocal startup_scan_enqueued
@@ -993,6 +988,11 @@ def main(argv: list[str] | None = None) -> int:
                 generation,
                 _run_idle_startup_jobs,
             )
+
+        def _gallery_ready() -> None:
+            nonlocal gallery_ready_signaled
+            gallery_ready_signaled = True
+            _enqueue_idle_startup_jobs()
 
         def _arm_startup_gallery_warmup() -> bool:
             gallery = getattr(coordinator_runtime, "gallery", None)
@@ -1007,7 +1007,7 @@ def main(argv: list[str] | None = None) -> int:
             connect = getattr(ready_signal, "connect", None)
             if not callable(begin_warmup) or not callable(connect):
                 return False
-            connect(_enqueue_idle_startup_jobs)
+            connect(_gallery_ready)
             begin_warmup()
             return True
 
@@ -1343,6 +1343,8 @@ def main(argv: list[str] | None = None) -> int:
         # immediately).  Cancel the attempt so its watchdog and registered
         # resources cannot fire against an already torn-down window.
         startup.cancel()
+        if preview_shader_warmup is not None:
+            preview_shader_warmup.shutdown()
         shutdown_probe = getattr(probe_controller, "shutdown", None)
         if callable(shutdown_probe):
             shutdown_probe()

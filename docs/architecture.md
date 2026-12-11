@@ -971,8 +971,8 @@ During a video or Live Photo press, Gallery keeps the tile in place when Qt
 requests delayed alignment. Moving the viewport with the scrollbar or wheel
 cancels the preview.
 
-Confirmation starts a 120 ms cached-thumbnail animation independently of media
-readiness. Windows uses a lightweight thumbnail tool and a stable-size GPU tool.
+Confirmation shows the cached thumbnail with a 120 ms target for its opening
+animation. Windows uses a lightweight thumbnail tool and a stable-size GPU tool.
 Linux shows its separate GPU tool after the thumbnail animation finishes.
 macOS uses one popup shell with its QRhi children hidden during the thumbnail
 animation. If metadata is late, macOS retires any previously bound hidden shell
@@ -987,6 +987,21 @@ matching content submission. Thumbnail paint is never a video presentation.
 On Windows the thumbnail starts at the pressed tile using the tool's logical
 geometry. The native tool opens at zero opacity. The current thumbnail paint
 queues the reveal for the next event-loop turn so Qt can flush its backing store.
+The animation clock starts at that reveal and limits the progress of a delayed
+tick. Each tick waits for the preceding paint and invalidates the combined old
+and new shadow bounds. The shadow cache reuses native-resolution corners when
+the display scale and size allow it.
+Late media preparation may prime the decoder during the animation. The thumbnail
+keeps its layout through the motion, and a cold GPU tool starts after it ends.
+The Windows OpenGL warm handoff can keep one exposed tool at zero
+opacity for up to two seconds after a completed release. Media sources, sink
+frames and source-sized textures are released immediately at close. The layered
+window permits input through it while parked. A matching request primes the
+decoder without uploading during the press. After confirmation it may submit
+the retained frame during the animation if the same native window, renderer,
+screen, DPR and target size are still usable. Geometry or resource changes and
+cancellation retire the parked window. Both handoff paths wait for the full
+reveal barrier and the end of the animation.
 
 The Windows GPU tool also opens at zero window opacity. Current-generation
 content submission arms a reveal only in the next event-loop turn; a further
@@ -1012,8 +1027,13 @@ registration with diagnosed source-compilation fallback; crop-only GL resources
 are lazy. Qt program binaries use QStandardPaths (separate from managed driver,
 Qt3D and QSG RHI paths). Benchmark children use Qt test paths and per-suite
 source namespaces; production does not change global standard-path settings.
-No GPU idle/startup warm-up or cross-thread GL context was added. Preview tracing uses its own workflow prefix
-on the existing async writer. Use the [long-press benchmark runbook](requirements/LONG_PRESS_PREVIEW_BENCHMARK_RUNBOOK.md)
+After the Windows OpenGL Gallery is ready and input settles, a one-shot helper
+uses its own offscreen context to populate Qt's adjusted preview program cache.
+The separate process isolates cold driver linking from Python GUI callbacks.
+The renderer loads through Qt's regular cache validation and can compile through
+its existing path whenever the cache is absent. Preview tracing uses its own
+workflow prefix on the existing async writer. Use the
+[long-press benchmark runbook](requirements/LONG_PRESS_PREVIEW_BENCHMARK_RUNBOOK.md)
 for isolated collection, baseline comparison and native validation gaps.
 
 Non-RAW platform selection is ImageIO on macOS, WIC on Windows, and Qt on Linux,

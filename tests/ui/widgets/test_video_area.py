@@ -3162,6 +3162,28 @@ def test_speculative_first_frame_filters_trim_and_promotes_without_source_reload
     qapp.processEvents()
 
 
+def test_parked_preview_holds_current_frame_until_upload_is_authorized(qapp, mocker):
+    area = VideoArea(profile_scope="long_press_preview")
+    area.begin_load(Path("/fake/parked.mov"), 41)
+    area.commit_presentation(VideoPresentationState(41, {}, None, False, 0, 64, 64, False))
+    area.prepare_preview_frame(defer_upload=True)
+    update = mocker.patch.object(area.renderer, "update_frame")
+    fmt = QVideoFrameFormat(QSize(64, 64), QVideoFrameFormat.PixelFormat.Format_RGBA8888)
+    frame = QVideoFrame(fmt)
+    area._queue_video_frame(frame)
+    qapp.processEvents()
+    assert area.has_prepared_preview_frame()
+    serial = area._retained_video_content_serial
+    update.assert_not_called()
+
+    area.allow_prepared_preview_upload()
+    area.allow_prepared_preview_upload()
+    update.assert_called_once()
+    assert update.call_args.kwargs == {"content_generation": area._media_generation, "content_serial": serial}
+    area.stop()
+    assert not area.has_prepared_preview_frame()
+
+
 def test_speculative_trim_does_not_accept_unknown_timestamps(qapp, mocker):
     va = VideoArea(profile_scope="long_press_preview")
     va.begin_load(Path("/fake/unknown.mov"), 42)

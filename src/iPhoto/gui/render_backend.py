@@ -6,11 +6,24 @@ import logging
 import os
 import sys
 
+from PySide6.QtGui import QSurfaceFormat
 from PySide6.QtWidgets import QRhiWidget
 
 _LOGGER = logging.getLogger(__name__)
 _TRUE_ENV_VALUES = {"1", "true", "yes", "on"}
 _VALID_BACKENDS = {"auto", "metal", "opengl", "d3d11"}
+
+
+def desktop_opengl_surface_format(platform: str | None = None) -> QSurfaceFormat:
+    platform = sys.platform if platform is None else platform
+    surface_format = QSurfaceFormat()
+    surface_format.setRenderableType(QSurfaceFormat.RenderableType.OpenGL)
+    surface_format.setDepthBufferSize(24)
+    surface_format.setStencilBufferSize(8)
+    # Frameless translucent windows need alpha in the top-level composition.
+    surface_format.setAlphaBufferSize(8 if platform in {"darwin", "win32"} else 0)
+    surface_format.setSamples(0)
+    return surface_format
 
 
 def _normalised_backend_override() -> str:

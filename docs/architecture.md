@@ -942,6 +942,8 @@ cached row data; session `media_preparation` resolves motion pairing, versioned
 container facts and the still-associated edit sidecar on workers. Source cache
 keys include file size, mtime/ctime and device/inode identity; edit versions never invalidate neutral source facts.
 Probing prefers the default playable video track and skips attached cover art.
+The opening animation uses cached video dimensions and rotation when available.
+Square Gallery thumbnails supply the placeholder pixels independently of its size.
 The first eligible decoder frame confirms the popup's display size.
 When ffprobe cannot inspect the source, bundled PyAV can read the track and its
 display matrix from the first decoded frame on the same worker. Preview still

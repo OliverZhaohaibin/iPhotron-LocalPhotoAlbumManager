@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -122,6 +123,35 @@ def test_trigger_before_preparation_keeps_placeholder_and_commits_only_current(q
     assert c.transactions.snapshot.state is DetailRenderState.PRESENTED
 
 
+@pytest.mark.parametrize(
+    ("is_live", "width", "rotation", "aspect"),
+    [
+        (False, 3840, 0, 16 / 9),
+        (False, 3840, 90, 9 / 16),
+        (False, 0, 0, None),
+        (False, 3840, None, None),
+        (True, 3840, 0, None),
+    ],
+)
+def test_trigger_uses_indexed_video_aspect_while_preparation_is_pending(
+    qapp, tmp_path, is_live, width, rotation, aspect
+):
+    controller, _, window, _, model, view, _, _ = setup_preview(qapp, tmp_path)
+    request = replace(
+        model.preview_descriptor(0),
+        is_live=is_live,
+        info={"w": width, "h": 2160, "video_rotation_cw": rotation},
+    )
+    model.preview_descriptor = lambda _: request
+
+    index = model.index(0, 0)
+    controller._prepare_press(view, index)
+    controller._handle_request_preview(view, index)
+
+    window.prepare_preview.assert_not_called()
+    assert window.show_placeholder.call_args.kwargs["aspect_ratio_hint"] == aspect
+
+
 def test_release_cancels_pending_delivery_but_retains_activity_until_delayed_close(qapp, tmp_path):
     c, s, w, session, m, v, p, b = setup_preview(qapp, tmp_path)
     c._prepare_press(v, m.index(0, 0))
@@ -211,7 +241,6 @@ def test_metadata_ready_and_trigger_promote_one_media_request(qapp, tmp_path):
 
 
 def test_changed_cached_source_revision_rejects_prepared_media(qapp, tmp_path):
-    from dataclasses import replace
     c, s, w, session, m, v, p, b = setup_preview(qapp, tmp_path)
     c._prepare_press(v, m.index(0, 0))
     token = c._token
@@ -223,7 +252,6 @@ def test_changed_cached_source_revision_rejects_prepared_media(qapp, tmp_path):
 
 
 def test_active_source_revision_change_releases_only_its_current_lease(qapp, tmp_path):
-    from dataclasses import replace
     c, s, w, session, m, v, p, b = setup_preview(qapp, tmp_path)
     c._prepare_press(v, m.index(0, 0))
     s.ready.emit(c._token, p)

@@ -108,6 +108,21 @@ class PreviewController(QObject):
             info,
         )
 
+    @staticmethod
+    def _indexed_video_aspect(request: VideoPreparationRequest | None) -> float | None:
+        # Live Photo rows describe the still image. The worker resolves motion geometry.
+        if request is None or request.is_live:
+            return None
+        width, height = request.info.get("w"), request.info.get("h")
+        rotation = request.info.get("video_rotation_cw")
+        if (
+            not isinstance(width, int) or width <= 0
+            or not isinstance(height, int) or height <= 0
+            or rotation not in (0, 90, 180, 270)
+        ):
+            return None
+        return height / width if rotation in (90, 270) else width / height
+
     def _prepare_press(self, view: AssetGrid, index: QModelIndex) -> None:
         request = self._descriptor(index)
         if request is None or self._closed:
@@ -281,6 +296,7 @@ class PreviewController(QObject):
             window.show_placeholder(
                 self._thumbnail, self._anchor,
                 request_generation=self._generation, defer_show=True,
+                aspect_ratio_hint=self._indexed_video_aspect(self._request),
             )
         return window
 

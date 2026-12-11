@@ -864,6 +864,36 @@ def test_windows_late_metadata_primes_video_without_resizing_the_animation(qapp,
     assert window._content_size.width() < window._content_size.height()
 
 
+@pytest.mark.parametrize("rotation", [0, 90])
+def test_windows_square_thumbnail_animates_to_the_video_aspect(qapp, windows_preview, rotation):
+    window, popup, prepared = windows_preview
+    prepared = replace(prepared, metadata=replace(prepared.metadata, rotation_cw=rotation))
+    width, height = prepared.metadata.display_size
+    thumbnail = QPixmap(512, 512)
+    thumbnail.fill(QColor("green"))
+    anchor = QRect(80, 80, 160, 160)
+    window.show_placeholder(
+        thumbnail, anchor, request_generation=2, defer_show=True,
+        aspect_ratio_hint=width / height,
+    )
+    window.activate_preview(2)
+    expected_size = QSize(640, 360) if rotation == 0 else QSize(360, 640)
+    assert window._content_size == expected_size
+
+    window._placeholder_painted()
+    qapp.processEvents()
+    window._finish_animation(2, window._animation_epoch)
+    feedback_geometry = window.geometry()
+    assert window._placeholder.size() == expected_size
+
+    window.prepare_preview(prepared, _transaction(prepared, generation=2))
+    popup._video_area.prepared_frame_display_size = Mock(return_value=QSizeF(width, height))
+    window._frame_prepared(popup, 2)
+
+    assert window.geometry() == feedback_geometry
+    assert window._placeholder.size() == expected_size
+
+
 @pytest.fixture
 def windows_parked_preview(qapp, windows_preview, monkeypatch):
     window, popup, prepared = windows_preview

@@ -812,7 +812,8 @@ class PreviewWindow(QWidget):
         self.hide()
 
     def show_placeholder(
-        self, pixmap, at=None, *, request_generation: int, defer_show: bool = False
+        self, pixmap, at=None, *, request_generation: int, defer_show: bool = False,
+        aspect_ratio_hint: float | None = None,
     ) -> None:
         self._close_timer.stop()
         self._stop_animation()
@@ -831,11 +832,15 @@ class PreviewWindow(QWidget):
         self._activated = not defer_show
         self._preparation_unavailable = False
         self._current_native_size = QSizeF()
+        # Gallery thumbnails are square center crops, independent of video geometry.
+        self._aspect_ratio_hint = (
+            aspect_ratio_hint
+            if isinstance(aspect_ratio_hint, (int, float)) and 0 < aspect_ratio_hint < float("inf")
+            else None
+        )
         self._anchor_rect = at if isinstance(at, QRect) else None
         self._anchor_point = at if isinstance(at, QPoint) else None
         self._placeholder.pixmap = pixmap
-        if isinstance(pixmap, QPixmap) and not pixmap.isNull():
-            self._current_native_size = QSizeF(pixmap.deviceIndependentSize())
         if self._frame is not None:
             self._frame.hide()
         self._placeholder.show()
@@ -1585,7 +1590,8 @@ class PreviewWindow(QWidget):
         # Normal desktop callers use PreviewController and pass a prepared snapshot.
         service = self._preparation_service_getter() if self._preparation_service_getter else None
         self.show_placeholder(
-            None, at, request_generation=self._request_generation + 1, defer_show=True
+            None, at, request_generation=self._request_generation + 1, defer_show=True,
+            aspect_ratio_hint=aspect_ratio_hint,
         )
         if prepared is None:
             if service is None:

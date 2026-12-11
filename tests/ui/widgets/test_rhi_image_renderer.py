@@ -181,6 +181,28 @@ def test_rhi_tracks_mipmap_availability_per_texture_source() -> None:
     assert renderer._texture_uses_mipmaps is True
 
 
+@pytest.mark.parametrize("planar", [False, True])
+def test_preview_close_releases_media_and_preserves_bindable_placeholders(planar):
+    renderer = RhiImageRenderer()
+    rgba_placeholder = renderer._placeholder_texture = _FakeTexture(QSize(2, 2))
+    y_placeholder = renderer._placeholder_y_texture = _FakeTexture(QSize(2, 2))
+    uv_placeholder = renderer._placeholder_uv_texture = _FakeTexture(QSize(1, 1))
+    # A previous RGBA frame can still own storage when the last frame used planes.
+    rgba = renderer._tex_rgba = _FakeTexture()
+    y = renderer._tex_y = _FakeTexture() if planar else y_placeholder
+    uv = renderer._tex_uv = _FakeTexture() if planar else uv_placeholder
+
+    renderer.delete_texture()  # The viewer clears its frame before closing the source.
+    renderer.release_video_textures()
+    renderer.release_video_textures()
+
+    assert rgba.destroyed
+    assert y.destroyed is planar
+    assert uv.destroyed is planar
+    assert not any(texture.destroyed for texture in (rgba_placeholder, y_placeholder, uv_placeholder))
+    assert renderer._tex_rgba is renderer._tex_y is renderer._tex_uv is None
+
+
 def test_rhi_create_failure_never_replaces_active_still_texture() -> None:
     renderer = RhiImageRenderer()
     active = _FakeTexture(QSize(8, 8))

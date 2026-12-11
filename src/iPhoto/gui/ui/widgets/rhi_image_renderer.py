@@ -544,7 +544,14 @@ class RhiImageRenderer:
         return self._last_video_upload_pre_rotated
 
     def delete_texture(self) -> None:
+        rgba = self._tex_rgba
+        if rgba is self._placeholder_texture or any(
+            texture is rgba for texture, _size in self._still_textures.values()
+        ):
+            rgba = None
         self.clear_still_residency()
+        if rgba is not None:
+            rgba.destroy()
         self._pending_rgba_image = None
         self._pending_video_planes = None
         self._has_rgba_texture = False
@@ -559,15 +566,18 @@ class RhiImageRenderer:
 
     def release_video_textures(self) -> None:
         """Release a closed preview's media allocations, preserving shaders/LUTs."""
-        self.delete_texture()
-        for name in ("_tex_rgba", "_tex_y", "_tex_uv"):
-            texture = getattr(self, name)
-            if texture is not None:
-                texture.destroy()
-                setattr(self, name, None)
+        planes = (
+            (self._tex_y, self._placeholder_y_texture),
+            (self._tex_uv, self._placeholder_uv_texture),
+        )
+        self._tex_y = self._tex_uv = None
         self._tex_y_fmt = self._tex_uv_fmt = None
-        if self._rhi is not None:
-            self._rebuild_srb()
+        # Rebind to the placeholders before retiring the video planes.
+        self.delete_texture()
+        self._tex_rgba = None
+        for texture, placeholder in planes:
+            if texture is not None and texture is not placeholder:
+                texture.destroy()
 
     def upload_curve_lut(self, lut_data: np.ndarray) -> None:
         if lut_data is None or lut_data.shape != (256, 3):

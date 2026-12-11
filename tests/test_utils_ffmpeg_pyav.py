@@ -14,9 +14,13 @@ def test_extract_frame_with_pyav_returns_none_when_av_missing(monkeypatch):
     assert result is None
 
 @patch("iPhoto.utils.ffmpeg.av")
-def test_extract_frame_with_pyav_opens_container(mock_av, tmp_path):
+def test_extract_frame_with_pyav_opens_container(mock_av, tmp_path, monkeypatch):
     """Test that it opens the container and seeks."""
     video_path = tmp_path / "video.mp4"
+    # Metadata probing owns a separate timeout and may reopen the container.
+    monkeypatch.setattr(
+        ffmpeg, "probe_video_rotation_info", lambda _source: (0, 100, 100, False)
+    )
 
     # Mock container and stream
     mock_container = MagicMock()
@@ -38,7 +42,7 @@ def test_extract_frame_with_pyav_opens_container(mock_av, tmp_path):
     result = ffmpeg.extract_frame_with_pyav(video_path, at=1.0)
 
     # Assertions
-    mock_av.open.assert_called_with(
+    mock_av.open.assert_called_once_with(
         str(video_path),
         timeout=(
             ffmpeg._PYAV_FRAME_TIMEOUT_SECONDS,

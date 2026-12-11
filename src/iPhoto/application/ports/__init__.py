@@ -10,6 +10,8 @@ from .media import (
     MetadataReaderPort,
     MetadataWriterPort,
     ThumbnailRendererPort,
+    VideoMetadataPort,
+    VideoPreparationPort,
 )
 from .people import PeopleAssetRepositoryPort, PeopleIndexPort
 from .pets import PetAssetRepositoryPort, PetIndexPort
@@ -60,4 +62,6 @@ __all__ = [
     "PinnedStateRepositoryPort",
     "TaskSchedulerPort",
     "ThumbnailRendererPort",
+    "VideoMetadataPort",
+    "VideoPreparationPort",
 ]

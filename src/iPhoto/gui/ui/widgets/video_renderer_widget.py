@@ -17,6 +17,8 @@ parent-widget background colour.
 
 from __future__ import annotations
 
+from iPhoto.gui.detail_profile import profiled_render_stage, render_stage, record_first_render_event
+
 import logging
 import os
 import struct
@@ -49,12 +51,15 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QRhiWidget, QWidget
 
+from iPhoto.gui.shader_data import shader_bytes
 from iPhoto.gui.detail_profile import emit_detail_event
+from iPhoto.gui.preview_frame import PreviewNv12Frame
 
 QVideoFrame = None  # type: ignore[assignment, misc]
 QVideoFrameFormat = None  # type: ignore[assignment, misc]
 
-from .render_backend import qrhi_api_name, select_qrhi_widget_api
+from .render_backend import is_opengl_api, qrhi_api_name, select_qrhi_widget_api
+from .video_frame_orientation import converted_frame_has_rotation, rotation_degrees
 
 _log = logging.getLogger(__name__)
 
@@ -98,7 +103,7 @@ _UBO_SIZE = 80
 
 def _load_shader(path: Path) -> QShader:
     """Load a pre-compiled QSB shader from *path*."""
-    data = path.read_bytes()
+    data = shader_bytes(path)
     shader = QShader.fromSerialized(data)
     if not shader.isValid():
         raise RuntimeError(f"Failed to load shader: {path}")
@@ -167,16 +172,6 @@ def _should_assume_linux_180_prerotated(container_hint: bool) -> bool:
     return forced.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _rotation_value_to_degrees(rotation: object) -> int:
-    """Convert a Qt rotation enum/value into clockwise degrees."""
-
-    try:
-        numeric = rotation.value if hasattr(rotation, "value") else rotation
-        return int(numeric) % 360
-    except (TypeError, ValueError):
-        return 0
-
-
 def _resolve_frame_rotation_cw(
     fmt: "QVideoFrameFormat",
     *,
@@ -194,12 +189,16 @@ def _resolve_frame_rotation_cw(
 
     frame_w = fmt.frameWidth()
     frame_h = fmt.frameHeight()
-    qt_rotation = _rotation_value_to_degrees(fmt.rotation())
+    qt_rotation = rotation_degrees(fmt.rotation())
 
     if container_rotation_cw != 0:
         pre_rotated = False
 
-        if container_rotation_cw in (90, 270) and container_raw_w > 0 and container_raw_h > 0:
+        if (
+            container_rotation_cw in (90, 270)
+            and container_raw_w > 0 and container_raw_h > 0
+            and container_raw_w != container_raw_h
+        ):
             if frame_w == container_raw_h and frame_h == container_raw_w:
                 pre_rotated = True
             elif frame_w != container_raw_w or frame_h != container_raw_h:
@@ -296,6 +295,13 @@ class VideoRendererWidget(QRhiWidget):
     _ZOOM_MAX = 4.0
     _ZOOM_STEP = 1.1
 
+    def _emit_profile_event(self, stage: str, *, generation: int, **details) -> None:
+        workflow = getattr(self, "_profile_scope", "detail")
+        if workflow != "detail":
+            stage = "preview_" + stage
+            details["workflow"] = workflow
+        emit_detail_event(stage, generation=generation, **details)
+
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -316,7 +322,7 @@ class VideoRendererWidget(QRhiWidget):
 
         # --- state ---
         self._letterbox_color = QColor("#e8e8e8")
-        self._current_frame: Optional["QVideoFrame"] = None
+        self._current_frame: QVideoFrame | PreviewNv12Frame | None = None
         self._frame_dirty = False
         self._native_size = QSizeF()
         self._first_render_done = False
@@ -395,7 +401,7 @@ class VideoRendererWidget(QRhiWidget):
         self._presentation_suppressed_generation = generation
         self._frame_presentation_pending = False
         self._rendered_content_identity = None
-        emit_detail_event(
+        self._emit_profile_event(
             "presentation_suppressed",
             generation=generation,
             renderer="video_renderer",
@@ -407,7 +413,7 @@ class VideoRendererWidget(QRhiWidget):
         if int(generation) != self._presentation_suppressed_generation:
             return False
         self._presentation_suppressed_generation = None
-        emit_detail_event(
+        self._emit_profile_event(
             "presentation_resumed",
             generation=int(generation),
             renderer="video_renderer",
@@ -427,7 +433,7 @@ class VideoRendererWidget(QRhiWidget):
         self._frame_presentation_pending = False
         self._rendered_content_identity = None
         if generation is not None:
-            emit_detail_event(
+            self._emit_profile_event(
                 "presentation_suppression_cancelled",
                 generation=generation,
                 renderer="video_renderer",
@@ -513,14 +519,18 @@ class VideoRendererWidget(QRhiWidget):
 
     def update_frame(
         self,
-        frame: "QVideoFrame",
+        frame: QVideoFrame | PreviewNv12Frame,
         *,
         content_generation: int = 0,
         content_serial: int = 0,
     ) -> None:
         """Accept a new video frame and schedule a repaint."""
         _load_video_frame_types()
-        if frame is None or not frame.isValid():
+        if isinstance(frame, PreviewNv12Frame):
+            fmt = frame.format
+        elif frame is not None and frame.isValid():
+            fmt = frame.surfaceFormat()
+        else:
             return
         self._current_frame = frame
         self._frame_dirty = True
@@ -531,7 +541,6 @@ class VideoRendererWidget(QRhiWidget):
         self._frame_content_revision += 1
 
         # Check for resolution change
-        fmt = frame.surfaceFormat()
         w = fmt.frameWidth()
         h = fmt.frameHeight()
 
@@ -592,6 +601,23 @@ class VideoRendererWidget(QRhiWidget):
         self._tex_uv_fmt = None
         self.update()
 
+    def release_media_textures(self) -> None:
+        """Retire source-sized textures while keeping the reusable GPU pipeline."""
+        rhi = self.rhi()
+        if rhi is None or not self._initialized:
+            return
+        if is_opengl_api(self._rhi_api):
+            rhi.makeThreadLocalNativeContextCurrent()
+        for name, fmt in (("_tex_y", QRhiTexture.Format.R8),
+                          ("_tex_uv", QRhiTexture.Format.RG8),
+                          ("_tex_rgba", QRhiTexture.Format.RGBA8)):
+            previous = getattr(self, name)
+            if previous is not None:
+                previous.destroy()
+            setattr(self, name, self._create_placeholder_texture(rhi, 1, 1, fmt))
+        self._tex_y_fmt = self._tex_uv_fmt = None
+        self._rebuild_srb(rhi)
+
     def _update_display_native_size(self, width: int, height: int) -> None:
         """Refresh the emitted display size using the effective rotation."""
 
@@ -608,13 +634,17 @@ class VideoRendererWidget(QRhiWidget):
     def _refresh_display_rotation(self) -> None:
         """Re-apply user rotation to the currently loaded frame metadata."""
 
-        if self._current_frame is None or not self._current_frame.isValid():
+        frame = self._current_frame
+        if isinstance(frame, PreviewNv12Frame):
+            fmt = frame.format
+        elif frame is not None and frame.isValid():
+            fmt = frame.surfaceFormat()
+        else:
             self._rotate90_steps = (
                 self._base_rotate90_steps + self._user_rotate90_steps
             ) % 4
             self._update_display_native_size(self._last_frame_width, self._last_frame_height)
             return
-        fmt = self._current_frame.surfaceFormat()
         base_rotation_cw = _resolve_frame_rotation_cw(
             fmt,
             container_rotation_cw=self._container_rotation_cw,
@@ -674,6 +704,7 @@ class VideoRendererWidget(QRhiWidget):
     # ------------------------------------------------------------------
     # QRhiWidget overrides
     # ------------------------------------------------------------------
+    @profiled_render_stage("gpu_initialize")
     def initialize(self, cb) -> None:  # type: ignore[override]
         """Create GPU resources the first time the widget is rendered."""
         if self._initialized:
@@ -682,6 +713,7 @@ class VideoRendererWidget(QRhiWidget):
         rhi = self.rhi()
         if rhi is None:
             _log.warning("QRhi not available — video rendering disabled")
+            self.renderFailed.emit()
             return
 
         # --- Load shaders ---
@@ -690,6 +722,7 @@ class VideoRendererWidget(QRhiWidget):
             frag_shader = _load_shader(_FRAG_QSB)
         except Exception:
             _log.exception("Failed to load video renderer shaders")
+            self.renderFailed.emit()
             return
 
         # --- Vertex buffer (full-screen quad) ---
@@ -796,7 +829,10 @@ class VideoRendererWidget(QRhiWidget):
         input_layout_desc.setAttributes([attr_pos, attr_uv])
         self._pipeline.setVertexInputLayout(input_layout_desc)
 
-        self._pipeline.create()
+        with render_stage(self, "qrhi_pipeline_create"):
+            if self._pipeline.create() is False:
+                self.renderFailed.emit()
+                return
 
         # Upload vertex data
         ru = rhi.nextResourceUpdateBatch()
@@ -869,6 +905,7 @@ class VideoRendererWidget(QRhiWidget):
 
         ru = rhi.nextResourceUpdateBatch()
         staged_suppressed_frame = False
+        uploaded_new_frame = False
 
         # Upload frame data if dirty.
         # Only clear the dirty flag *after* the upload succeeds so that a
@@ -882,6 +919,7 @@ class VideoRendererWidget(QRhiWidget):
                     raise
                 upload_succeeded = False
             if upload_succeeded:
+                uploaded_new_frame = True
                 staged_suppressed_frame = suppressed_generation is not None
                 if not staged_suppressed_frame:
                     self._frame_dirty = False
@@ -890,7 +928,7 @@ class VideoRendererWidget(QRhiWidget):
                     # has already been copied into GPU textures.
                     self._current_frame = None
             elif suppressed_generation is not None:
-                emit_detail_event(
+                self._emit_profile_event(
                     "video_gpu_upload_retry",
                     generation=int(suppressed_generation),
                     renderer="video_renderer",
@@ -911,6 +949,8 @@ class VideoRendererWidget(QRhiWidget):
         self._update_uniforms(ru, output_size)
 
         cb.resourceUpdate(ru)
+        if uploaded_new_frame:
+            record_first_render_event(self, "first_gpu_upload")
 
         # Draw
         cb.beginPass(
@@ -1009,6 +1049,7 @@ class VideoRendererWidget(QRhiWidget):
     # ------------------------------------------------------------------
     # Frame upload helpers
     # ------------------------------------------------------------------
+    @profiled_render_stage("video_gpu_upload")
     def _upload_frame(self, rhi: QRhi, ru) -> bool:
         """Upload the current video frame data to GPU textures.
 
@@ -1017,6 +1058,8 @@ class VideoRendererWidget(QRhiWidget):
         """
         _load_video_frame_types()
         frame = self._current_frame
+        if isinstance(frame, PreviewNv12Frame):
+            return self._upload_biplanar_planes(rhi, ru, frame.format, frame.planes, frame.strides)
         if frame is None:
             return False
 
@@ -1068,81 +1111,43 @@ class VideoRendererWidget(QRhiWidget):
                 )
                 return False
 
-            # Y plane
-            y_format = QRhiTexture.Format.R8
-            if pf == QVideoFrameFormat.PixelFormat.Format_P010:
-                y_format = QRhiTexture.Format.R16
-
-            # Recreate Y texture if size or format changed.
-            # Both dimensions AND format must match; switching between an
-            # 8-bit (NV12 → R8) and 10-bit (P010 → R16) stream at the same
-            # resolution would otherwise reuse a texture with the wrong
-            # format, causing garbled frames or GPU crashes.
-            if (self._tex_y is None or
-                    self._tex_y.pixelSize().width() != w or
-                    self._tex_y.pixelSize().height() != h or
-                    self._tex_y_fmt != y_format):
-                if self._tex_y is not None:
-                    self._tex_y.destroy()
-                self._tex_y = rhi.newTexture(y_format, QSize(w, h))
-                self._tex_y.create()
-                self._tex_y_fmt = y_format
-                self._rebuild_srb(rhi)
-
-            # UV plane (half resolution, 2 channels)
-            uv_w = w // 2
-            uv_h = h // 2
-            uv_format = QRhiTexture.Format.RG8
-            if pf == QVideoFrameFormat.PixelFormat.Format_P010:
-                uv_format = QRhiTexture.Format.RG16
-
-            if (self._tex_uv is None or
-                    self._tex_uv.pixelSize().width() != uv_w or
-                    self._tex_uv.pixelSize().height() != uv_h or
-                    self._tex_uv_fmt != uv_format):
-                if self._tex_uv is not None:
-                    self._tex_uv.destroy()
-                self._tex_uv = rhi.newTexture(uv_format, QSize(uv_w, uv_h))
-                self._tex_uv.create()
-                self._tex_uv_fmt = uv_format
-                self._rebuild_srb(rhi)
-
-            # Upload Y plane
-            y_bytes_per_line = frame.bytesPerLine(0)
-            y_data_ptr = frame.bits(0)
-            if y_bytes_per_line <= 0 or y_data_ptr is None:
-                _log.debug("Y plane has invalid stride or null data pointer")
+            strides = (frame.bytesPerLine(0), frame.bytesPerLine(1))
+            y_plane, uv_plane = frame.bits(0), frame.bits(1)
+            if min(strides) <= 0 or y_plane is None or uv_plane is None:
+                _log.debug("Biplanar frame has invalid stride or null data")
                 return False
-            y_data_size = y_bytes_per_line * h
-            y_data = bytes(y_data_ptr[:y_data_size])
-
-            y_sub = QRhiTextureSubresourceUploadDescription(y_data)
-            y_sub.setDataStride(y_bytes_per_line)
-            y_upload = QRhiTextureUploadDescription(
-                QRhiTextureUploadEntry(0, 0, y_sub)
-            )
-            ru.uploadTexture(self._tex_y, y_upload)
-
-            # Upload UV plane
-            uv_bytes_per_line = frame.bytesPerLine(1)
-            uv_data_ptr = frame.bits(1)
-            if uv_bytes_per_line <= 0 or uv_data_ptr is None:
-                _log.debug("UV plane has invalid stride or null data pointer")
-                return False
-            uv_data_size = uv_bytes_per_line * uv_h
-            uv_data = bytes(uv_data_ptr[:uv_data_size])
-
-            uv_sub = QRhiTextureSubresourceUploadDescription(uv_data)
-            uv_sub.setDataStride(uv_bytes_per_line)
-            uv_upload = QRhiTextureUploadDescription(
-                QRhiTextureUploadEntry(0, 0, uv_sub)
-            )
-            ru.uploadTexture(self._tex_uv, uv_upload)
-
-            return True
+            planes = (bytes(y_plane[:strides[0] * h]), bytes(uv_plane[:strides[1] * (h // 2)]))
+            return self._upload_biplanar_planes(rhi, ru, fmt, planes, strides)
 
         finally:
             frame.unmap()
+
+    def _upload_biplanar_planes(self, rhi: QRhi, ru, fmt, planes, strides) -> bool:
+        width, height = fmt.frameWidth(), fmt.frameHeight()
+        ten_bit = fmt.pixelFormat() == QVideoFrameFormat.PixelFormat.Format_P010
+        y_format = QRhiTexture.Format.R16 if ten_bit else QRhiTexture.Format.R8
+        uv_format = QRhiTexture.Format.RG16 if ten_bit else QRhiTexture.Format.RG8
+        textures_changed = False
+        for attr, size, pixel_format in (
+            ("_tex_y", QSize(width, height), y_format),
+            ("_tex_uv", QSize(width // 2, height // 2), uv_format),
+        ):
+            texture = getattr(self, attr)
+            if texture is None or texture.pixelSize() != size or texture.format() != pixel_format:
+                if texture is not None:
+                    texture.destroy()
+                texture = rhi.newTexture(pixel_format, size)
+                texture.create()
+                setattr(self, attr, texture)
+                textures_changed = True
+        self._tex_y_fmt, self._tex_uv_fmt = y_format, uv_format
+        if textures_changed:
+            self._rebuild_srb(rhi)
+        for texture, plane, stride in zip((self._tex_y, self._tex_uv), planes, strides, strict=True):
+            subresource = QRhiTextureSubresourceUploadDescription(plane)
+            subresource.setDataStride(stride)
+            ru.uploadTexture(texture, QRhiTextureUploadDescription(QRhiTextureUploadEntry(0, 0, subresource)))
+        return True
 
     def _upload_rgba_frame(self, rhi: QRhi, ru, frame: "QVideoFrame") -> bool:
         """Convert frame to RGBA QImage and upload as a single texture.
@@ -1158,15 +1163,7 @@ class VideoRendererWidget(QRhiWidget):
         w = img.width()
         h = img.height()
 
-        # On some Qt versions ``toImage()`` applies the frame's rotation
-        # internally, producing an image whose dimensions are the transpose
-        # of the surface format's ``frameWidth``/``frameHeight``.  We always
-        # compare the image size against the surface format, regardless of
-        # the current ``_rotate90_steps`` value.
-        fmt = frame.surfaceFormat()
-        fmt_w = fmt.frameWidth()
-        fmt_h = fmt.frameHeight()
-        if fmt_w > 0 and fmt_h > 0 and w == fmt_h and h == fmt_w:
+        if converted_frame_has_rotation(frame.surfaceFormat(), img):
             self._rotate90_steps = 0
             self._mirror = 0
             # Update the display native size to match the (now pre-rotated)

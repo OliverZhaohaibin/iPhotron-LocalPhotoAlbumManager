@@ -42,6 +42,8 @@ def summarize(paths: list[Path]) -> dict[str, Any]:
             for line in stream:
                 try:
                     event = json.loads(line)
+                    if event.get("details", {}).get("workflow") == "long_press_preview":
+                        continue
                     generation = int(event["generation"])
                     stage = str(event["stage"])
                     monotonic_ms = float(event["monotonic_ms"])

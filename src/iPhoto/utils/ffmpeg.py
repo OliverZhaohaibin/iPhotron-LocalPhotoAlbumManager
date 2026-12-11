@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import struct
 import subprocess
 import time
 from functools import lru_cache
+from threading import Lock, local
+from contextlib import contextmanager
+
+from ..core.video_metadata import video_metadata_from_preview_header, video_metadata_from_probe
+from ..domain.video_metadata import VideoMetadata
 from pathlib import Path
-from typing import Any, Dict, Optional, Sequence, TYPE_CHECKING
+from typing import Any, Callable, Dict, Optional, Sequence, TYPE_CHECKING
 
 from ..errors import ExternalToolError, ExternalToolTimeoutError
 from .media_access import media_access
@@ -20,7 +27,21 @@ _FFMPEG_LOG_LEVEL = "error"
 _FFPROBE_COMMAND_TIMEOUT_SECONDS = 15.0
 _FFMPEG_FRAME_COMMAND_TIMEOUT_SECONDS = 30.0
 _PYAV_FRAME_TIMEOUT_SECONDS = 30.0
-_LINUX_180_HINT_CACHE: dict[str, bool] = {}
+_AV_DISPOSITION_DEFAULT = 1 << 0
+_AV_DISPOSITION_ATTACHED_PICTURE = 1 << 10
+_AV_COLOR_TRANSFERS = {
+    1: "bt709",
+    5: "bt470bg",
+    6: "smpte170m",
+    13: "iec61966-2-1",
+    16: "smpte2084",
+    18: "arib-std-b67",
+}
+_VideoProbeKey = tuple[str, int, int, int, int, int]
+_LINUX_180_HINT_CACHE: dict[str, tuple[_VideoProbeKey, bool]] = {}
+_PROBE_LOCK = Lock()
+_PROBE_CONTEXT = local()
+_PROBE_INFLIGHT: dict[_VideoProbeKey, tuple[Lock, int]] = {}
 _OPTIONAL_MODULE_UNSET = object()
 av: Any = _OPTIONAL_MODULE_UNSET
 cv2: Any = _OPTIONAL_MODULE_UNSET
@@ -60,10 +81,37 @@ def _load_cv2() -> Any | None:
     return imported_cv2
 
 
+def _run_cancellable_command(command, *, timeout_seconds, cancelled, startupinfo, creationflags):
+    if cancelled():
+        raise InterruptedError("Media probe cancelled")
+    process = subprocess.Popen(
+        list(command), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        startupinfo=startupinfo, creationflags=creationflags,
+    )
+    deadline = time.monotonic() + timeout_seconds
+    try:
+        while True:
+            if cancelled():
+                raise InterruptedError("Media probe cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(list(command), timeout_seconds)
+            try:
+                stdout, stderr = process.communicate(timeout=min(.02, remaining))
+                return subprocess.CompletedProcess(list(command), process.returncode, stdout, stderr)
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.communicate()
+
+
 def _run_command(
     command: Sequence[str],
     *,
     timeout_seconds: float,
+    cancelled: Callable[[], bool] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     """Execute *command* and return the completed process."""
 
@@ -75,6 +123,12 @@ def _run_command(
         startupinfo.wShowWindow = subprocess.SW_HIDE
 
     try:
+        if cancelled is not None:
+            return _run_cancellable_command(
+                command, timeout_seconds=timeout_seconds, cancelled=cancelled,
+                startupinfo=startupinfo,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0,
+            )
         process = subprocess.run(
             list(command),
             check=False,
@@ -457,7 +511,7 @@ def _orient_opencv_frame_from_metadata(source: Path, frame: Any) -> Any:
         return frame
 
 
-def _probe_video_rotation_cache_key(source: Path) -> tuple[str, int, int] | None:
+def _probe_video_rotation_cache_key(source: Path) -> _VideoProbeKey | None:
     """Return a cache key that invalidates when the file metadata changes."""
 
     try:
@@ -473,126 +527,242 @@ def _probe_video_rotation_cache_key(source: Path) -> tuple[str, int, int] | None
     mtime_ns = getattr(stat, "st_mtime_ns", None)
     if mtime_ns is None:
         mtime_ns = int(stat.st_mtime * 1_000_000_000)
-    return (str(resolved), int(mtime_ns), int(stat.st_size))
+    return (str(resolved), int(mtime_ns), int(stat.st_size),
+            int(getattr(stat, "st_ctime_ns", 0) or 0), int(getattr(stat, "st_dev", 0) or 0),
+            int(getattr(stat, "st_ino", 0) or 0))
+
+
+@contextmanager
+def _video_probe_lease(key: _VideoProbeKey, cancelled=None):
+    # lru_cache is thread-safe, but concurrent misses still execute twice.
+    # Keep one lock per live key, retiring it after the last subscriber.
+    with _PROBE_LOCK:
+        lock, users = _PROBE_INFLIGHT.get(key, (Lock(), 0))
+        _PROBE_INFLIGHT[key] = (lock, users + 1)
+    acquired = False
+    try:
+        while not acquired:
+            if cancelled is not None and cancelled():
+                raise InterruptedError("Media probe subscriber cancelled")
+            acquired = lock.acquire(timeout=.05)
+        if cancelled is not None and cancelled():
+            raise InterruptedError("Media probe subscriber cancelled")
+        yield
+    finally:
+        if acquired:
+            lock.release()
+        with _PROBE_LOCK:
+            _, users = _PROBE_INFLIGHT[key]
+            if users == 1:
+                _PROBE_INFLIGHT.pop(key)
+            else:
+                _PROBE_INFLIGHT[key] = (lock, users - 1)
+
+
+def _pyav_display_matrix_rotation(frame) -> float | None:
+    for data in frame.side_data:
+        if data.type.name != "DISPLAYMATRIX":
+            continue
+        if hasattr(frame, "rotation"):
+            return frame.rotation
+        # Older PyAV versions expose the libav display matrix as a buffer.
+        a, b, _, c, d, _, _, _, _ = struct.unpack_from("=9i", data)
+        scale_x, scale_y = math.hypot(a, c), math.hypot(b, d)
+        if scale_x == 0 or scale_y == 0:
+            raise ValueError("Invalid PyAV video display matrix")
+        return -math.degrees(math.atan2(b / scale_y, a / scale_x))
+    return None
+
+
+def _probe_video_metadata_pyav(source: Path) -> VideoMetadata:
+    av_module = _load_av()
+    if av_module is None:
+        raise ExternalToolError("PyAV is unavailable")
+
+    cancelled = getattr(_PROBE_CONTEXT, "cancelled", None)
+    if cancelled is not None and cancelled():
+        raise InterruptedError("Media probe subscriber cancelled")
+    timeout = _FFPROBE_COMMAND_TIMEOUT_SECONDS
+    deadline = time.monotonic() + timeout
+    try:
+        with media_access.read(source), av_module.open(str(source), timeout=(timeout, timeout)) as container:
+            candidates = []
+            for stream in container.streams.video:
+                disposition = getattr(stream, "disposition", 0)
+                flags = getattr(disposition, "value", disposition)
+                if not flags & _AV_DISPOSITION_ATTACHED_PICTURE:
+                    candidates.append((bool(flags & _AV_DISPOSITION_DEFAULT), stream))
+            if not candidates:
+                raise ValueError("No playable PyAV video stream")
+            _, stream = max(candidates, key=lambda candidate: candidate[0])
+
+            # PyAV exposes the display matrix on decoded frames. Take one
+            # frame, with the same cancellation and timeout budget as ffprobe.
+            frame = None
+            for packet in container.demux(stream):
+                if cancelled is not None and cancelled():
+                    raise InterruptedError("Media probe subscriber cancelled")
+                if time.monotonic() >= deadline:
+                    raise ExternalToolTimeoutError("PyAV video metadata probe timed out")
+                frame = next(iter(packet.decode()), None)
+                if frame is not None:
+                    break
+            if time.monotonic() >= deadline:
+                raise ExternalToolTimeoutError("PyAV video metadata probe timed out")
+            if frame is None:
+                raise ValueError("No decoded PyAV video frame")
+
+            duration = container.duration / av_module.time_base if container.duration else None
+            if not duration and stream.duration and stream.time_base:
+                duration = float(stream.duration * stream.time_base)
+            rotation = _pyav_display_matrix_rotation(frame)
+            transfer = getattr(stream.codec_context, "color_trc", None)
+            return video_metadata_from_probe({
+                "format": {"duration": duration, "tags": container.metadata},
+                "streams": [{
+                    "codec_type": "video",
+                    "width": frame.width,
+                    "height": frame.height,
+                    "tags": stream.metadata,
+                    "color_transfer": _AV_COLOR_TRANSFERS.get(transfer, "unknown"),
+                    "side_data_list": (
+                        [{"side_data_type": "Display Matrix", "rotation": rotation}]
+                        if rotation is not None else []
+                    ),
+                }],
+            })
+    except av_module.FFmpegError as exc:
+        raise ExternalToolError("PyAV could not inspect video metadata") from exc
+
+
+def _probe_video_metadata_uncached(source: Path) -> VideoMetadata:
+    try:
+        return video_metadata_from_probe(probe_media(source))
+    except (ExternalToolError, ValueError, TypeError) as probe_error:
+        try:
+            return _probe_video_metadata_pyav(source)
+        except InterruptedError:
+            raise
+        except (ExternalToolError, OSError, ValueError, TypeError, struct.error) as fallback_error:
+            raise probe_error from fallback_error
 
 
 @lru_cache(maxsize=512)
 def _probe_video_rotation_info_cached(
-    resolved_path: str,
-    mtime_ns: int,
-    size: int,
-) -> tuple[int, int, int, bool]:
-    del mtime_ns, size
-    return _probe_video_rotation_info_uncached(Path(resolved_path))
+    resolved_path: str, mtime_ns: int, size: int, ctime_ns: int = 0, device: int = 0, inode: int = 0,
+) -> VideoMetadata:
+    del mtime_ns, size, ctime_ns, device, inode
+    # Failures are exceptions and therefore are never retained by lru_cache.
+    return _probe_video_metadata_uncached(Path(resolved_path))
+
+
+def probe_video_metadata(source: Path, *, cancelled: Callable[[], bool] | None = None) -> VideoMetadata:
+    """Probe versioned container facts once, including concurrent Detail/preview requests.
+
+    This API performs stat/probe I/O and belongs exclusively on worker threads.
+    Unknown metadata raises rather than becoming a successful zero-rotation entry.
+    """
+    key, result = _probe_versioned_video(
+        source, _probe_video_metadata_uncached, _probe_video_rotation_info_cached, cancelled,
+    )
+    if key is not None:
+        with _PROBE_LOCK:
+            _LINUX_180_HINT_CACHE[key[0]] = (key, result.linux_180_hint)
+            while len(_LINUX_180_HINT_CACHE) > 512:
+                _LINUX_180_HINT_CACHE.pop(next(iter(_LINUX_180_HINT_CACHE)))
+    return result
+
+
+def _probe_video_header(source: Path) -> VideoMetadata | None:
+    try:
+        return video_metadata_from_preview_header(probe_media(source, find_stream_info=False))
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+@lru_cache(maxsize=512)
+def _probe_video_header_cached(
+    resolved_path: str, mtime_ns: int, size: int, ctime_ns: int, device: int, inode: int,
+) -> VideoMetadata | None:
+    del mtime_ns, size, ctime_ns, device, inode
+    return _probe_video_header(Path(resolved_path))
+
+
+def probe_video_preview_header(
+    source: Path, *, cancelled: Callable[[], bool] | None = None,
+) -> VideoMetadata | None:
+    """Keep header facts and unsupported headers separate from full probe results."""
+    _, facts = _probe_versioned_video(
+        source, _probe_video_header, _probe_video_header_cached, cancelled,
+    )
+    return facts
+
+
+def _probe_versioned_video[T](
+    source: Path,
+    uncached: Callable[[Path], T],
+    cached: Callable[..., T],
+    cancelled: Callable[[], bool] | None,
+) -> tuple[_VideoProbeKey | None, T]:
+    key = _probe_video_rotation_cache_key(source)
+    previous_cancelled = getattr(_PROBE_CONTEXT, "cancelled", None)
+    try:
+        if key is None:
+            _PROBE_CONTEXT.cancelled = cancelled
+            result = uncached(source)
+            if cancelled is not None and cancelled():
+                raise InterruptedError("Media probe subscriber cancelled")
+            return key, result
+        with _video_probe_lease(key, cancelled):
+            def owner_cancelled():
+                if cancelled is None or not cancelled():
+                    return False
+                # A cancelled owner must not kill work still required by a
+                # live Detail/preview subscriber for the same source version.
+                with _PROBE_LOCK:
+                    return _PROBE_INFLIGHT[key][1] == 1
+            _PROBE_CONTEXT.cancelled = owner_cancelled if cancelled is not None else None
+            result = cached(*key)
+            if cancelled is not None and cancelled():
+                raise InterruptedError("Media probe subscriber cancelled")
+            return key, result
+    finally:
+        _PROBE_CONTEXT.cancelled = previous_cancelled
 
 
 def probe_video_rotation_info(source: Path) -> tuple[int, int, int, bool]:
-    """Return rotation/raw dimensions and Linux 180° pre-rotation hint."""
-
-    cache_key = _probe_video_rotation_cache_key(source)
-    if cache_key is None:
-        return _probe_video_rotation_info_uncached(source)
-    return _probe_video_rotation_info_cached(*cache_key)
+    """Compatibility API; new preparation callers retain explicit probe failure."""
+    try:
+        result = probe_video_metadata(source)
+        return result.rotation_cw, result.raw_width, result.raw_height, result.linux_180_hint
+    except (ExternalToolError, ValueError, TypeError, OverflowError):
+        return (0, 0, 0, False)
 
 
 def _probe_video_rotation_info_uncached(source: Path) -> tuple[int, int, int, bool]:
-    """Return rotation/raw dimensions and Linux 180° pre-rotation hint.
-
-    Returns a tuple ``(cw_degrees, raw_width, raw_height, linux_180_hint)`` where
-    *cw_degrees* is the clockwise rotation (0, 90, 180, 270) that must be
-    applied to the raw decoded frame for correct on-screen orientation.
-    *raw_width* and *raw_height* are the coded pixel dimensions **before**
-    rotation. *linux_180_hint* flags sources where Linux multimedia backends
-    are known to often deliver already-upright frames while preserving 180°
-    display-matrix metadata (notably some Apple QuickTime/iPhone files).
-
-    The value is derived from the ``Display Matrix`` side-data entry of the
-    first video stream.  On failure the tuple ``(0, 0, 0, False)`` is returned so
-    callers can safely destructure without error handling.
-    """
-
     try:
-        meta = probe_media(source)
-    except ExternalToolError:
+        result = _probe_video_metadata_uncached(source)
+        return result.rotation_cw, result.raw_width, result.raw_height, result.linux_180_hint
+    except (ExternalToolError, ValueError, TypeError, OverflowError):
         return (0, 0, 0, False)
-
-    streams = meta.get("streams", [])
-    if not isinstance(streams, list):
-        return (0, 0, 0, False)
-
-    for stream in streams:
-        if not isinstance(stream, dict):
-            continue
-        if stream.get("codec_type") != "video":
-            continue
-
-        raw_w = 0
-        raw_h = 0
-        try:
-            raw_w = int(stream.get("width", 0))
-            raw_h = int(stream.get("height", 0))
-        except (TypeError, ValueError):
-            pass
-
-        rotation = 0.0
-
-        # Primary source: Display Matrix in side_data_list.
-        side_data = stream.get("side_data_list", [])
-        if isinstance(side_data, list):
-            for sd in side_data:
-                if not isinstance(sd, dict):
-                    continue
-                if sd.get("side_data_type") == "Display Matrix":
-                    try:
-                        rotation = float(sd.get("rotation", 0))
-                    except (TypeError, ValueError):
-                        rotation = 0.0
-                    break
-
-        # Convert the raw angle (which follows ``av_display_rotation_get``
-        # sign convention — *counter-clockwise*) to *clockwise* degrees
-        # matching Qt's ``QVideoFrameFormat.Rotation`` values.
-        # Snap to the nearest 90° first so non-exact values (e.g. -89.9°)
-        # still map correctly, then **negate** to convert CCW→CW and apply
-        # Python modulo (``-(-90) == 90``, ``-(90) % 360 == 270``).
-        snapped = round(rotation / 90.0) * 90
-        cw = int(-snapped) % 360
-
-        linux_180_hint = False
-        if cw == 180:
-            format_dict = meta.get("format", {})
-            fmt_tags = format_dict.get("tags", {}) if isinstance(format_dict, dict) else {}
-            major_brand = ""
-            if isinstance(fmt_tags, dict):
-                major_brand = str(fmt_tags.get("major_brand", "")).strip().lower()
-
-            stream_tags = stream.get("tags", {})
-            handler_name = ""
-            if isinstance(stream_tags, dict):
-                handler_name = str(stream_tags.get("handler_name", "")).strip().lower()
-
-            linux_180_hint = (major_brand == "qt") or ("core media video" in handler_name)
-
-        _LINUX_180_HINT_CACHE[str(source.resolve())] = linux_180_hint
-        return (cw, raw_w, raw_h, linux_180_hint)
-
-    return (0, 0, 0, False)
 
 
 def probe_video_rotation(source: Path) -> tuple[int, int, int]:
-    """Return ``(cw_degrees, raw_width, raw_height)`` rotation info for *source*."""
-
     cw, raw_w, raw_h, _ = probe_video_rotation_info(source)
     return (cw, raw_w, raw_h)
 
 
 def get_linux_180_prerotate_hint(source: Path) -> bool:
-    """Return the most recently probed Linux 180° hint for *source*."""
+    """Worker-only compatibility lookup, invalidated by source file replacement."""
+    key = _probe_video_rotation_cache_key(source)
+    if key is None:
+        return False
+    with _PROBE_LOCK:
+        entry = _LINUX_180_HINT_CACHE.get(key[0])
+    return bool(entry and entry[0] == key and entry[1])
 
-    return _LINUX_180_HINT_CACHE.get(str(source.resolve()), False)
 
-
-def probe_media(source: Path) -> Dict[str, Any]:
+def probe_media(source: Path, *, find_stream_info: bool = True) -> Dict[str, Any]:
     """Return ffprobe metadata for *source*.
 
     The JSON structure mirrors ffprobe's ``show_format`` and ``show_streams``
@@ -609,13 +779,16 @@ def probe_media(source: Path) -> Dict[str, Any]:
         "json",
         "-show_format",
         "-show_streams",
-        str(source.absolute()),
     ]
+    if not find_stream_info:
+        command.append("-nofind_stream_info")
+    command.append(str(source.absolute()))
 
     with media_access.read(source):
+        cancellation = getattr(_PROBE_CONTEXT, "cancelled", None)
+        options = {"cancelled": cancellation} if cancellation is not None else {}
         process = _run_command(
-            command,
-            timeout_seconds=_FFPROBE_COMMAND_TIMEOUT_SECONDS,
+            command, timeout_seconds=_FFPROBE_COMMAND_TIMEOUT_SECONDS, **options,
         )
     if process.returncode != 0 or not process.stdout:
         stderr = process.stderr.decode("utf-8", "ignore").strip()

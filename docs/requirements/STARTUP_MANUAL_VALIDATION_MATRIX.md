@@ -59,6 +59,62 @@
   People 或 Info 面板。媒体返回后当前画廊应自动刷新；切库、同路径重开及关窗后不应
   遗留旧会话的可用性监听或应用已排队的刷新。
 
+## Long-press preview lifecycle
+
+- First long press after startup does not construct a second Detail player or
+  reparent any existing QRhi surface. The independent popup owns final native
+  parents before its own show. A valid press may complete multimedia and prime
+  a muted frame while the popup remains hidden; it must not initialize a cold
+  GPU renderer, acquire focus or hold a foreground lease on every short click.
+- Alternate raw/edited previews, release then immediately press another asset,
+  double-click into Detail, remove the pressed asset, switch libraries and close
+  during preparation.
+  Reject all old callbacks and release the preview activity lease/source/sink.
+- Verify thumbnail feedback begins at confirmation before media readiness, and
+  hands off only once after animation and current-content presentation. On macOS
+  the same native host carries both phases, including late metadata and raster
+  failure. Verify macOS shows a single popup per gesture; changing an already
+  activated profile creates a fresh owned popup shell. Unexposed speculation may
+  rebind before its first native rendering activation. No old close timer may hide the next request.
+- On Windows, the GPU popup must remain fully transparent until current content and
+  an additional active-surface composition have been submitted. Rapid A/B/A,
+  close during the pending reveal, and resource recovery must not expose old
+  content. The existing alpha/rounded clipping and GPU stacking flags remain.
+- With the Windows OpenGL warm handoff enabled, repeat the same aspect/profile
+  within two seconds. Check that the zero-opacity tool passes native input and
+  owns no media while parked. Change size, DPR or profile, switch libraries,
+  and cancel a press with a retained frame. Verify the popup retires in each case
+  and also expires naturally while idle. Shader cache warming begins after Gallery
+  readiness and a quiet period. Check first use while the helper is still running
+  and confirm a normal handoff when the shader cache is unavailable.
+- On Windows, hold the left button over the same tile through the thumbnail
+  animation and video playback. Release to verify the close delay, then repeat
+  and drag to another tile to verify cancellation.
+- Exercise the Windows limited probe with a verified AVC MOV and force an
+  initial probe failure. The default probe should retry once during the same
+  hold. Release during either attempt and verify that no later frame appears.
+  Run the threaded candidate with its benchmark switch on a 4K NV12 source.
+  Repeat A/B/A and switch libraries while the decoder is retiring. Verify that
+  the old source clears before the next load, incompatible frames fall back
+  to the original-source player, and the window keeps the release delay.
+- At high Windows display scales, verify visible intermediate sizes between the
+  pressed tile and the final preview, including on the first cold GPU preview.
+  Late metadata can prime the decoder while the thumbnail animates. Check that
+  it maintains the thumbnail's motion and that video starts after the animation.
+- Hold partially visible media tiles at both vertical edges of the Gallery.
+  The viewport stays in place during the hold. Scrolling the Gallery with the
+  wheel or scrollbar cancels the preview.
+- Alternate distinct landscape and portrait videos at different Gallery positions
+  on Windows. The thumbnail animation starts at the pressed tile. Reject any
+  opening frame that shows the previous thumbnail or its position and size.
+- Check all four corners on light, dark and colored backgrounds at 100%, 125%,
+  150% and 200% scale, for raw/edited video and Live Photo. Include pending,
+  first reveal, playback, resize and raster fallback. Reject opaque corner
+  blocks, square borders and per-frame shadow generation. Desktop capture must
+  show the background through the rounded cutouts, with only the expected shadow.
+- Use the long-press benchmark runbook for 100-cycle resources and codec/FPS
+  checks. Windows/Linux compositor and packaged checks remain required.
+
 ## macOS Apple Silicon / Intel
 
 Metal 与 OpenGL 分开采集：

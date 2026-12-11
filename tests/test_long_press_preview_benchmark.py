@@ -1,0 +1,210 @@
+import json
+from pathlib import Path
+
+from tools import long_press_preview_benchmark as benchmark
+from tools.long_press_preview_benchmark import compare, summarize, validate, _manifest
+
+
+def _events(path, *, stale=False, cache_group="hot", platform="win32"):
+    sequence = [
+        ("sample_started", 0, {"category": "video-hot", "cache_group": cache_group, "platform": platform}),
+        ("press", 0, {}),
+        ("trigger", 130, {}),
+        ("gui_prepare", 133, {"duration_ms": 3, "io_counts": {}}),
+        ("popup_visible", 133, {}),
+        ("source_set", 134, {}),
+        ("decoded_frame", 150, {}),
+        ("gpu_presented", 160, {}),
+        ("frame_presented", 160, {"serial": 1}),
+        ("frame_presented", 193, {"serial": 2}),
+        ("frame_presented", 226, {"serial": 3}),
+        ("release", 300, {}),
+        ("closed", 450, {}),
+    ]
+    if stale:
+        sequence.append(("gpu_presented", 460, {}))
+    path.write_text(
+        "\n".join(
+            json.dumps(
+                dict(
+                    stage="preview_benchmark_" + stage,
+                    generation=1,
+                    monotonic_ms=t,
+                    details=details,
+                )
+            )
+            for stage, t, details in sequence
+        )
+    )
+
+
+def test_preview_metrics_exclude_hold_threshold_and_separate_stale(tmp_path):
+    path = tmp_path / "events.jsonl"
+    _events(path)
+    summary = summarize([path])
+    assert summary["metrics"]["trigger_to_gpu_presented"]["p95_ms"] == 30
+    assert summary["metrics"]["press_to_trigger"]["p95_ms"] == 130
+    assert summary["diagnostics"]["fps"]["p50"] > 30
+    assert validate(summary, minimum_samples=1)["passed"]
+    assert not validate(summary, {"performance_evidence": False}, minimum_samples=1)["passed"]
+    _events(path, stale=True)
+    assert summarize([path])["diagnostics"]["stale_presented"] == 1
+
+
+def test_comparison_retains_category_and_percentiles(tmp_path):
+    path = tmp_path / "events.jsonl"
+    _events(path)
+    summary = summarize([path])
+    result = compare(summary, summary)
+    assert (
+        result["categories"]["video-hot"]["trigger_to_gpu_presented"]["p95_ms"][
+            "improvement_percent"
+        ]
+        == 0
+    )
+
+
+def test_cancelled_gestures_cannot_satisfy_the_presentation_minimum(tmp_path):
+    path = tmp_path / "events.jsonl"
+    _events(path)
+    with path.open("a") as stream:
+        for generation in range(2, 31):
+            stream.write("\n" + json.dumps(dict(
+                stage="preview_benchmark_sample_started",
+                generation=generation,
+                monotonic_ms=generation * 1000,
+                details={"category": "video-hot", "cache_group": "hot", "platform": "win32",
+                         "scenario": "cancel"},
+            )))
+
+    summary = summarize([path])
+    assert summary["samples"] == 30
+    assert [group["count"] for group in summary["presentation_samples"]] == [1]
+    assert not validate(summary)["checks"]["minimum_samples"]
+
+
+def test_presentation_minimum_is_per_cache_group_and_platform(tmp_path):
+    paths = [tmp_path / f"events-{number}.jsonl" for number in range(3)]
+    _events(paths[0])
+    _events(paths[1], cache_group="cold")
+    _events(paths[2], platform="linux")
+
+    summary = summarize(paths)
+    assert summary["samples"] == 3
+    assert len(summary["presentation_samples"]) == 3
+    assert validate(summary, minimum_samples=1)["passed"]
+    assert not validate(summary, minimum_samples=2)["checks"]["minimum_samples"]
+
+
+def test_packaged_validation_treats_absent_planned_group_as_zero_presentations(tmp_path):
+    hot = tmp_path / "hot.jsonl"
+    cold = tmp_path / "cold.jsonl"
+    _events(hot)
+    _events(cold, cache_group="cold")
+    runtime = {
+        "platform": "win32",
+        "performance_evidence": True,
+        "samples": [
+            {"category": "video-hot", "cache_group": "hot"},
+            {"category": "video-hot", "cache_group": "cold"},
+            {"category": "cancel-only", "scenario": "cancel"},
+        ],
+    }
+
+    result = validate(summarize([hot]), runtime, minimum_samples=1)
+
+    assert not result["passed"]
+    assert result["insufficient_presentation_groups"] == [
+        {"category": "video-hot", "cache_group": "cold", "platform": "win32", "count": 0},
+    ]
+    assert validate(summarize([hot, cold]), runtime, minimum_samples=1)["passed"]
+
+
+def test_collect_preserves_cancel_scenarios_from_the_manifest(tmp_path, monkeypatch):
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "clip.mov").touch()
+    app = tmp_path / "iPhotron"
+    app.touch()
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"samples": [
+        {"path": "clip.mov", "category": "video-hot"},
+        {"path": "clip.mov", "category": "cancel-only", "scenario": "cancel"},
+    ]}))
+    output = tmp_path / "run"
+
+    def run(command, *, env, **_kwargs):
+        _events(Path(env["IPHOTO_DETAIL_PROFILE_PATH"]))
+        Path(env["IPHOTO_PREVIEW_BENCHMARK_METADATA"]).write_text(json.dumps({
+            "result": "complete", "platform": "win32", "performance_evidence": True,
+            "samples": [{"category": "video-hot"}, {"category": "cancel-only"}],
+        }))
+        return benchmark.subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(benchmark.subprocess, "run", run)
+    result = benchmark.main([
+        "collect", "--app", str(app), "--library", str(corpus),
+        "--manifest", str(manifest), "--output-dir", str(output), "--repetitions", "1",
+    ])
+
+    assert result == 0
+    runtime = json.loads((output / "runtime.json").read_text())
+    assert runtime["samples"][1]["scenario"] == "cancel"
+    assert json.loads((output / "validation.json").read_text())["passed"]
+
+
+def test_raster_samples_do_not_pass_packaged_gpu_validation(tmp_path):
+    gpu = tmp_path / "gpu.jsonl"
+    raster = tmp_path / "raster.jsonl"
+    _events(gpu)
+    raster.write_text(gpu.read_text().replace("gpu_presented", "raster_presented"))
+
+    runtime = {"performance_evidence": True}
+    assert validate(summarize([gpu]), runtime, minimum_samples=1)["passed"]
+    assert not validate(summarize([raster]), runtime, minimum_samples=1)["passed"]
+    assert not validate(summarize([gpu, raster]), runtime, minimum_samples=1)["passed"]
+
+
+def test_preview_closed_while_held_fails_even_after_the_first_frame(tmp_path):
+    path = tmp_path / "events.jsonl"
+    _events(path)
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    records.extend([
+        dict(stage="preview_benchmark_request_bound", generation=1, monotonic_ms=1,
+             details={"request_generation": 7}),
+        dict(stage="preview_closed", generation=7, monotonic_ms=250, details={}),
+    ])
+    path.write_text("\n".join(json.dumps(record) for record in records))
+
+    summary = summarize([path])
+    assert summary["diagnostics"]["failed"] == 1
+    assert not validate(summary, minimum_samples=1)["passed"]
+
+
+def test_manifest_rejects_source_escape(tmp_path):
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps({"samples": [{"path": "../production.mov"}]}))
+    import pytest
+
+    with pytest.raises(ValueError):
+        _manifest(path)
+
+
+def test_pretrigger_production_events_are_bound_without_changing_visible_endpoint(tmp_path):
+    path = tmp_path / "events.jsonl"
+    _events(path)
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    records += [
+        dict(stage="preview_benchmark_request_bound", generation=1, monotonic_ms=1,
+             details={"request_generation": 7}),
+        dict(stage="preview_video_source_set", generation=7, monotonic_ms=20, details={}),
+        dict(stage="preview_gpu_initialize_end", generation=7, monotonic_ms=155,
+             details={"duration_ms": 12}),
+        dict(stage="preview_placeholder_visible", generation=7, monotonic_ms=131, details={}),
+    ]
+    path.write_text("\n".join(json.dumps(value) for value in records))
+    result = summarize([path])
+    assert result["metrics"]["trigger_to_source"]["p50_ms"] == -110
+    assert result["metrics"]["trigger_to_gpu_presented"]["p50_ms"] == 30
+    assert result["metrics"]["trigger_to_placeholder"]["p50_ms"] == 1
+    assert result["metrics"]["gpu_initialize"]["p50_ms"] == 12

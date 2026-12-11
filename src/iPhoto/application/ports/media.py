@@ -5,7 +5,37 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, TYPE_CHECKING
+from collections.abc import Mapping
+
+from ...domain.video_metadata import VideoMetadata
+
+if TYPE_CHECKING:
+    from ..services.video_preparation_service import PreparedVideo, VideoPreparationRequest
+
+
+class VideoPreparationPort(Protocol):
+    def prepare(
+        self, request: VideoPreparationRequest, *, cancelled: Callable[[], bool] = lambda: False,
+    ) -> PreparedVideo:
+        """Prepare immutable video state through the bound session on a worker."""
+
+    def close(self) -> None:
+        """Reject preparation after the owning session closes."""
+
+
+class VideoMetadataPort(Protocol):
+    def prepare(
+        self, path: Path, hints: Mapping[str, Any],
+        *, allow_qt_fallback: bool = False,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> tuple[Path, int, int, VideoMetadata]:
+        """Validate file version and return container facts on a worker."""
+
+    def prepare_preview_header(
+        self, path: Path, *, cancelled: Callable[[], bool] | None = None,
+    ) -> tuple[Path, int, int, VideoMetadata] | None:
+        """Return verified header facts when suitable for a raw preview."""
 
 
 class MediaScannerPort(Protocol):
@@ -107,6 +137,8 @@ class EditRenderingState:
     has_visible_edits: bool
     trim_range_ms: tuple[int, int] | None
     effective_duration_sec: float | None
+    sidecar_path: Path | None = None
+    sidecar_revision: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -142,5 +174,6 @@ class EditServicePort(Protocol):
         *,
         duration_hint: float | None = None,
         color_stats: Any | None = None,
+        include_source_revision: bool = False,
     ) -> EditRenderingState:
         """Return resolved edit metadata for *path*."""

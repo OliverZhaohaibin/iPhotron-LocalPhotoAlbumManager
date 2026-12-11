@@ -53,14 +53,17 @@ class MediaController(QObject):
         self._audio = QAudioOutput(self)
         self._player.setAudioOutput(self._audio)
         self._current_source: Optional[Path] = None
+        self._video_output = None
         self._memory_data: Optional[QByteArray] = None
         self._memory_buffer: Optional[QBuffer] = None
+        self._media_generation = 0
+        self._error_handler = None
 
         self._player.positionChanged.connect(self._on_position_changed)
         self._player.durationChanged.connect(self._on_duration_changed)
         self._player.playbackStateChanged.connect(self._on_playback_state_changed)
         self._player.mediaStatusChanged.connect(self._on_media_status_changed)
-        self._player.errorOccurred.connect(self._on_error)
+        self._bind_error_generation()
         self._audio.mutedChanged.connect(self._on_muted_changed)
         self._audio.volumeChanged.connect(self._on_volume_changed)
 
@@ -70,6 +73,7 @@ class MediaController(QObject):
     def set_video_output(self, widget: object) -> None:
         """Display video frames on *widget*."""
 
+        self._video_output = widget
         sink_getter = getattr(widget, "videoSink", None)
         if callable(sink_getter):
             sink = sink_getter()
@@ -79,13 +83,15 @@ class MediaController(QObject):
 
         self._player.setVideoOutput(widget)
 
-    def load(self, path: Path) -> None:
+    def load(self, path: Path, *, allow_memory_cache: bool = True) -> None:
         """Load media from *path* without immediately starting playback."""
 
+        self._media_generation += 1
+        self._bind_error_generation()
         self._current_source = path
         self._release_memory_buffer()
 
-        if VIDEO_MEMORY_CACHE_MAX_BYTES > 0:
+        if allow_memory_cache and VIDEO_MEMORY_CACHE_MAX_BYTES > 0:
             try:
                 file_size = path.stat().st_size
             except OSError:
@@ -137,13 +143,25 @@ class MediaController(QObject):
 
         self._player.stop()
 
-    def unload(self) -> None:
+    def unload(self, *, release_video_output: bool = False) -> None:
         """Stop playback and clear the current source to release file handles."""
 
         # ``QMediaPlayer`` keeps the source file open until it is explicitly
         # replaced.  Clearing the source ensures that the operating system
         # releases any active file handles before the next asset loads.
-        self._player.stop()
+        self._media_generation += 1
+        self._bind_error_generation()
+        if release_video_output:
+            output, self._video_output = self._video_output, None
+            self._player.setVideoOutput(None)
+            sink_getter = getattr(output, "videoSink", None)
+            if callable(sink_getter):
+                from PySide6.QtMultimedia import QVideoFrame
+
+                sink_getter().setVideoFrame(QVideoFrame())
+        else:
+            self._player.stop()
+        self._current_source = None
         self._player.setSource(QUrl())
         self._release_memory_buffer()
         self._current_source = None
@@ -203,6 +221,18 @@ class MediaController(QObject):
 
     def _on_volume_changed(self, volume: float) -> None:
         self.volumeChanged.emit(int(round(volume * 100)))
+
+    def _bind_error_generation(self) -> None:
+        if self._error_handler is not None:
+            self._player.errorOccurred.disconnect(self._error_handler)
+        generation = self._media_generation
+
+        def handle(error, message):
+            if generation == self._media_generation and self._current_source is not None:
+                self._on_error(error, message)
+
+        self._error_handler = handle
+        self._player.errorOccurred.connect(handle)
 
     def _on_error(self, _error: object, message: str) -> None:
         if message:

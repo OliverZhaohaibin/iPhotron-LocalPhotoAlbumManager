@@ -190,6 +190,8 @@ LibrarySession
   maps
   map_interactions
   edit
+  media_preparation
+  foreground_activity
   locations
   shutdown()
 ```
@@ -933,6 +935,132 @@ GPU Maps combinations; follow the
 backend support. OpenGL Maps retain the `QOpenGLWindow + createWindowContainer()`
 surface where required to avoid transparent-window composition issues; native
 OsmAnd widget/helper selection stays in runtime adapters and widget factories.
+
+Long-press video and Live Photo preview uses a separate player/window and the
+same video presentation transaction values as Detail. Gallery snapshots only
+cached row data; session `media_preparation` resolves motion pairing, versioned
+container facts and the still-associated edit sidecar on workers. Source cache
+keys include file size, mtime/ctime and device/inode identity; edit versions never invalidate neutral source facts.
+Probing prefers the default playable video track and skips attached cover art.
+The opening animation uses cached video dimensions and rotation when available.
+Square Gallery thumbnails supply the placeholder pixels independently of its size.
+The first eligible decoder frame confirms the popup's display size.
+When ffprobe cannot inspect the source, bundled PyAV can read the track and its
+display matrix from the first decoded frame on the same worker. Preview still
+requires verified orientation. Detail retains its Qt-frame fallback if both
+probes fail.
+Windows long-press preparation can read only the container header of a standalone
+MOV or MP4 with no edit sidecar. The header must identify a single playable AVC
+track with square pixels, usable geometry and duration, quarter-turn orientation,
+and known SDR transfer. Header results have their own cache with the same full
+file identity as the ordinary probe. Incomplete headers, Live Photos and edited
+assets use the ordinary probe and fallback. If an edit sidecar appears during
+the header probe, preparation resolves its state against the full metadata.
+
+The preview chooses GPU first, with native-video rendering for simple media and
+adjusted rendering where edits require it. macOS retains its single adjusted
+surface and rebuilds an independent popup shell for profile transitions. Each
+popup prepares final QRhi parents before its own native show; MainWindow's
+pre-show contract is unchanged. Mouse press creates the preview transaction and
+starts worker metadata preparation. The prepared snapshot starts one hidden,
+muted Qt Multimedia session without waiting for the 130 ms threshold. LoadedMedia
+marks the point when trim positioning is applied. Frames wholly outside the trim
+range are rejected, and the first eligible frame pauses speculative playback.
+Confirmation promotes that same source/sink generation rather than
+loading it again. The retained frame stays paused through the thumbnail animation
+and resumes when the GPU handoff reveals it. Raster compatibility waits until
+the animation ends to start its playback. Speculative cancellation releases
+the session immediately. Confirmed
+release retains the existing 150 ms close delay. Cached source-revision changes,
+invalidation of the pressed row, model resets, library epochs and session
+replacement retire the request.
+
+On Windows a verified preview header enables a 64 KiB Qt FFmpeg probe. A
+load failure, missing track, or one second without an eligible frame allows one
+retry with the default probe. It belongs to the same gesture and keeps the
+thumbnail visible through the handoff. Release cancels the retry. Muted Windows
+previews disable the audio track before playback, and trace source clear
+independently from the close delay.
+While the left button is held, Windows hover changes from the preview tools
+keep the confirmed gesture active. Dragging off the tile still cancels it.
+During a video or Live Photo press, Gallery keeps the tile in place when Qt
+requests delayed alignment. Moving the viewport with the scrollbar or wheel
+cancels the preview.
+
+Confirmation shows the cached thumbnail with a 120 ms target for its opening
+animation. Windows uses a lightweight thumbnail tool and a stable-size GPU tool.
+Linux shows its separate GPU tool after the thumbnail animation finishes.
+macOS uses one popup shell with its QRhi children hidden during the thumbnail
+animation. If metadata is late, macOS retires any previously bound hidden shell
+before showing a fresh, unbound shell, so later metadata does not replace a
+visible native host. macOS still uses only the adjusted child and isolates raw
+and edited profiles. A speculative shell without an activated GPU surface may
+rebind its prepared profile; once activated its native profile remains isolated.
+Neither animation reparents QRhi widgets or resizes an
+active GPU surface each tick. Video handoff waits for animation completion and
+matching content submission. Thumbnail paint is never a video presentation.
+
+On Windows the thumbnail starts at the pressed tile using the tool's logical
+geometry. The native tool opens at zero opacity. The current thumbnail paint
+queues the reveal for the next event-loop turn so Qt can flush its backing store.
+The animation clock starts at that reveal and limits the progress of a delayed
+tick. Each tick waits for the preceding paint and invalidates the combined old
+and new shadow bounds. The shadow cache reuses native-resolution corners when
+the display scale and size allow it.
+Late media preparation may prime the decoder during the animation. The thumbnail
+keeps its layout through the motion, and a cold GPU tool starts after it ends.
+The Windows OpenGL warm handoff can keep one exposed tool at zero
+opacity for up to two seconds after a completed release. Media sources, sink
+frames and source-sized textures are released immediately at close. The layered
+window permits input through it while parked. A matching request primes the
+decoder without uploading during the press. After confirmation it may submit
+the retained frame during the animation if the same native window, renderer,
+screen, DPR and target size are still usable. Geometry or resource changes and
+cancellation retire the parked window. Both handoff paths wait for the full
+reveal barrier and the end of the animation.
+
+The opt-in Windows OpenGL preview decoder runs in a dedicated Qt thread for
+unedited standalone SDR video at 4K or higher. That thread owns the player and
+sink and copies NV12 at source size and timestamps. A bounded handoff keeps the
+first frame until reveal and coalesces later frames. The widget thread submits
+the owned planes through the existing video renderer. Cancellation invalidates
+delivery immediately. Native window reuse and the next decoder load wait for
+source retirement. An incompatible frame or a failed copy returns to the
+ordinary original-source player after retirement. The threaded path is disabled
+by default pending the native frame cadence and GUI latency gates in the runbook.
+
+The Windows GPU tool also opens at zero window opacity. Current-generation
+content submission arms a reveal only in the next event-loop turn; a further
+active-surface composition must complete before opacity becomes one. Request,
+popup and surface identities and transition epochs reject stale callbacks,
+including resource-loss recovery. Transparent rounded surfaces retain
+`WA_AlwaysStackOnTop`; ordinary QWidget covers do not replace the reveal gate.
+The thumbnail layer remains available while that gate is pending and shares the
+same final geometry, DPR, rounded shape and static shadow parameters.
+Raster compatibility is lazy, file-URL-only and restricted to presentations it
+can preserve. GPU failure never silently drops edits or changes the global QRhi
+API. Close invalidates delivery, drops frame/sink references, clears the source,
+and releases source-sized preview textures while retaining reusable pipelines.
+
+A library-owned foreground lease is acquired only on confirmation and pauses admission of new far speculation and
+background scan/recognition batches. Visible/guard thumbnail leases and running
+transactions remain independent. Release does not activate recognition or bypass
+its People-view/viewport/quiet gate. Preview shadow blur is rasterized once per size/DPR/style version on both
+GPU and raster routes; video paints only blit the cached shadow. Shader bytes
+are warmed on the preparation worker, while QShader/GPU construction remains
+on the widget thread. Raw OpenGL main/overlay programs use Qt cacheable shader
+registration with diagnosed source-compilation fallback; crop-only GL resources
+are lazy. Qt program binaries use QStandardPaths (separate from managed driver,
+Qt3D and QSG RHI paths). Benchmark children use Qt test paths and per-suite
+source namespaces; production does not change global standard-path settings.
+After the Windows OpenGL Gallery is ready and input settles, a one-shot helper
+uses its own offscreen context to populate Qt's adjusted preview program cache.
+The separate process isolates cold driver linking from Python GUI callbacks.
+The renderer loads through Qt's regular cache validation and can compile through
+its existing path whenever the cache is absent. Preview tracing uses its own
+workflow prefix on the existing async writer. Use the
+[long-press benchmark runbook](requirements/LONG_PRESS_PREVIEW_BENCHMARK_RUNBOOK.md)
+for isolated collection, baseline comparison and native validation gaps.
 
 Non-RAW platform selection is ImageIO on macOS, WIC on Windows, and Qt on Linux,
 with Qt fallback inside the same worker lane. WIC/COM declarations must use

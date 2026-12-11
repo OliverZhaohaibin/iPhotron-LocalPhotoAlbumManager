@@ -9,6 +9,8 @@ QSB so Metal/OpenGL/HLSL targets share one calculation path.
 
 from __future__ import annotations
 
+from iPhoto.gui.detail_profile import render_stage, profiled_render_stage, record_first_render_event
+
 import logging
 import math
 import struct
@@ -17,6 +19,8 @@ from pathlib import Path
 from typing import Any, Mapping
 
 import numpy as np
+from iPhoto.gui.shader_data import shader_bytes
+
 from PySide6.QtCore import QPointF, QSize
 from PySide6.QtGui import (
     QColor,
@@ -47,6 +51,7 @@ from ....core.selective_color_resolver import NUM_RANGES, SAT_GATE_HI, SAT_GATE_
 from ....gui.detail_profile import emit_detail_event
 
 from .perspective_math import build_perspective_matrix
+from .video_frame_orientation import converted_frame_has_rotation
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -89,7 +94,7 @@ _RANGE_FULL = 1
 
 
 def _load_shader(path: Path) -> QShader:
-    shader = QShader.fromSerialized(path.read_bytes())
+    shader = QShader.fromSerialized(shader_bytes(path))
     if not shader.isValid():
         raise RuntimeError(f"Failed to load shader: {path}")
     return shader
@@ -200,10 +205,11 @@ class RhiImageRenderer:
         self.destroy_resources()
         self._rhi = rhi
 
-        vert_shader = _load_shader(_IMAGE_VERT_QSB)
-        frag_shader = _load_shader(_IMAGE_FRAG_QSB)
-        overlay_vert_shader = _load_shader(_OVERLAY_VERT_QSB)
-        overlay_frag_shader = _load_shader(_OVERLAY_FRAG_QSB)
+        with render_stage(self, "shader_source_deserialize"):
+            vert_shader = _load_shader(_IMAGE_VERT_QSB)
+            frag_shader = _load_shader(_IMAGE_FRAG_QSB)
+            overlay_vert_shader = _load_shader(_OVERLAY_VERT_QSB)
+            overlay_frag_shader = _load_shader(_OVERLAY_FRAG_QSB)
 
         vertices = [
             -1.0, -1.0, 0.0, 1.0,
@@ -263,8 +269,9 @@ class RhiImageRenderer:
         self._pipeline.setShaderResourceBindings(self._srb)
         self._pipeline.setRenderPassDescriptor(render_pass_descriptor)
         self._pipeline.setVertexInputLayout(self._main_vertex_layout())
-        if self._pipeline.create() is False:
-            raise RuntimeError("Failed to create QRhi image pipeline")
+        with render_stage(self, "qrhi_pipeline_create"):
+            if self._pipeline.create() is False:
+                raise RuntimeError("Failed to create QRhi image pipeline")
 
         self._overlay_pipeline = rhi.newGraphicsPipeline()
         self._overlay_srb = rhi.newShaderResourceBindings()
@@ -480,7 +487,7 @@ class RhiImageRenderer:
             image = frame.toImage()
             if image.isNull():
                 raise ValueError("Unsupported QVideoFrame could not be converted to QImage")
-            self._last_video_upload_pre_rotated = self._is_prerotated_fallback(frame, image)
+            self._last_video_upload_pre_rotated = converted_frame_has_rotation(fmt, image)
             self.upload_texture(image)
             return self._texture_width, self._texture_height
 
@@ -488,7 +495,7 @@ class RhiImageRenderer:
             image = frame.toImage()
             if image.isNull():
                 raise RuntimeError("Failed to map QVideoFrame for reading")
-            self._last_video_upload_pre_rotated = self._is_prerotated_fallback(frame, image)
+            self._last_video_upload_pre_rotated = converted_frame_has_rotation(fmt, image)
             self.upload_texture(image)
             return self._texture_width, self._texture_height
 
@@ -538,7 +545,14 @@ class RhiImageRenderer:
         return self._last_video_upload_pre_rotated
 
     def delete_texture(self) -> None:
+        rgba = self._tex_rgba
+        if rgba is self._placeholder_texture or any(
+            texture is rgba for texture, _size in self._still_textures.values()
+        ):
+            rgba = None
         self.clear_still_residency()
+        if rgba is not None:
+            rgba.destroy()
         self._pending_rgba_image = None
         self._pending_video_planes = None
         self._has_rgba_texture = False
@@ -550,6 +564,21 @@ class RhiImageRenderer:
         self._video_colorspace = _CS_BT709
         self._video_transfer = _TF_SDR
         self._video_range = _RANGE_LIMITED
+
+    def release_video_textures(self) -> None:
+        """Release a closed preview's media allocations, preserving shaders/LUTs."""
+        planes = (
+            (self._tex_y, self._placeholder_y_texture),
+            (self._tex_uv, self._placeholder_uv_texture),
+        )
+        self._tex_y = self._tex_uv = None
+        self._tex_y_fmt = self._tex_uv_fmt = None
+        # Rebind to the placeholders before retiring the video planes.
+        self.delete_texture()
+        self._tex_rgba = None
+        for texture, placeholder in planes:
+            if texture is not None and texture is not placeholder:
+                texture.destroy()
 
     def upload_curve_lut(self, lut_data: np.ndarray) -> None:
         if lut_data is None or lut_data.shape != (256, 3):
@@ -587,6 +616,7 @@ class RhiImageRenderer:
     # ------------------------------------------------------------------
     # Rendering
     # ------------------------------------------------------------------
+    @profiled_render_stage("gpu_draw")
     def render(
         self,
         *,
@@ -616,7 +646,9 @@ class RhiImageRenderer:
             return
 
         ru = self._rhi.nextResourceUpdateBatch()
-        self._flush_pending_texture_uploads(ru)
+        had_upload = self._pending_video_planes is not None or self._pending_rgba_image is not None
+        with render_stage(self, "texture_upload_commands"):
+            self._flush_pending_texture_uploads(ru)
         self._update_uniforms(
             ru,
             view_width=view_width,
@@ -650,6 +682,8 @@ class RhiImageRenderer:
                 else:
                     overlay_vertex_count = 0
         cb.resourceUpdate(ru)
+        if had_upload:
+            record_first_render_event(self, "first_gpu_upload")
 
         cb.beginPass(render_target, clear_color, QRhiDepthStencilClearValue())
         try:
@@ -685,19 +719,6 @@ class RhiImageRenderer:
     # ------------------------------------------------------------------
     # Internals
     # ------------------------------------------------------------------
-    @staticmethod
-    def _is_prerotated_fallback(frame: "QVideoFrame", image: QImage) -> bool:
-        try:
-            fmt = frame.surfaceFormat()
-        except (AttributeError, RuntimeError, TypeError):
-            return False
-        return (
-            int(fmt.frameWidth()) > 0
-            and int(fmt.frameHeight()) > 0
-            and image.width() == int(fmt.frameHeight())
-            and image.height() == int(fmt.frameWidth())
-        )
-
     def _create_texture(
         self,
         fmt: QRhiTexture.Format,

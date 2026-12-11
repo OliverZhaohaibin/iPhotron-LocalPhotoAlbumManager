@@ -14,6 +14,7 @@ from ....config import LONG_PRESS_THRESHOLD_MS
 from .gallery_scroll_controller import AssetScrollController, GalleryScrollController
 
 _IS_DARWIN = sys.platform == "darwin"
+_IS_WINDOWS = sys.platform == "win32"
 
 
 class AssetGrid(QListView):
@@ -24,6 +25,8 @@ class AssetGrid(QListView):
     # it can match the signal signature without falling back to ``object``.
     itemClicked = Signal(QModelIndex)
     requestPreview = Signal(QModelIndex)
+    previewProbeRequested = Signal(QModelIndex)
+    previewPreparationCancelled = Signal()
     previewReleased = Signal()
     previewCancelled = Signal()
     visibleRowsChanged = Signal(int, int)
@@ -76,6 +79,7 @@ class AssetGrid(QListView):
                 self._long_press_active = False
                 self._press_timer.stop()
                 if self._preview_enabled:
+                    self.previewProbeRequested.emit(index)
                     self._press_timer.start(LONG_PRESS_THRESHOLD_MS)
         super().mousePressEvent(event)
 
@@ -120,6 +124,8 @@ class AssetGrid(QListView):
         QTimer.singleShot(0, self._schedule_visible_rows_update)
 
     def hideEvent(self, event) -> None:  # type: ignore[override]
+        self.previewCancelled.emit()
+        self._cancel_pending_long_press()
         self._update_timer.stop()
         self._scroll_controller.suspend()
         self.viewportVisibilityChanged.emit(False)
@@ -136,6 +142,7 @@ class AssetGrid(QListView):
 
         self._preview_enabled = bool(enabled)
         if not self._preview_enabled:
+            self.previewCancelled.emit()
             self._cancel_pending_long_press()
 
     def preview_enabled(self) -> bool:
@@ -181,6 +188,9 @@ class AssetGrid(QListView):
         self._schedule_visible_rows_update()
 
     def scrollContentsBy(self, dx: int, dy: int) -> None:  # type: ignore[override]
+        if dx or dy:
+            self.previewCancelled.emit()
+            self._cancel_pending_long_press()
         super().scrollContentsBy(dx, dy)
         self._schedule_visible_rows_update()
 
@@ -239,6 +249,10 @@ class AssetGrid(QListView):
         self.modelAboutToChange.emit(previous_model)
         if self._model is not None:
             try:
+                self._model.modelAboutToBeReset.disconnect(self._cancel_preview_for_reset)
+            except (RuntimeError, TypeError):
+                pass
+            try:
                 self._model.modelReset.disconnect(self._schedule_visible_rows_update)
             except (RuntimeError, TypeError):
                 pass
@@ -253,6 +267,7 @@ class AssetGrid(QListView):
         super().setModel(model)
         self._model = model
         if model is not None:
+            model.modelAboutToBeReset.connect(self._cancel_preview_for_reset)
             model.modelReset.connect(self._schedule_visible_rows_update)
             model.rowsInserted.connect(self._schedule_visible_rows_update)
             model.rowsRemoved.connect(self._schedule_visible_rows_update)
@@ -262,7 +277,16 @@ class AssetGrid(QListView):
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+    def _cancel_preview_for_reset(self) -> None:
+        self.previewCancelled.emit()
+        self._cancel_pending_long_press()
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        self._cancel_preview_for_reset()
+        super().mouseDoubleClickEvent(event)
+
     def _cancel_pending_long_press(self) -> None:
+        self.previewPreparationCancelled.emit()
         self._press_timer.stop()
         self._reset_state()
 
@@ -282,10 +306,10 @@ class AssetGrid(QListView):
             self.requestPreview.emit(QModelIndex(self._pressed_index))
 
     def _should_suppress_preview_leave(self) -> bool:
-        if not _IS_DARWIN or not self._suppress_next_preview_leave:
-            return False
-        buttons = QApplication.mouseButtons()
-        return bool(buttons & Qt.MouseButton.LeftButton)
+        # Windows preview tools can change the hover target while the grid
+        # still receives the held press's mouse moves and eventual release.
+        suppress_leave = self._suppress_next_preview_leave if _IS_DARWIN else _IS_WINDOWS
+        return suppress_leave and bool(QApplication.mouseButtons() & Qt.MouseButton.LeftButton)
 
     def _schedule_visible_rows_update(self) -> None:
         if self.isVisible() and not self._update_timer.isActive():

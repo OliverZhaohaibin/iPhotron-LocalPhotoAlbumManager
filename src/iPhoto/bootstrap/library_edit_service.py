@@ -83,10 +83,30 @@ class LibraryEditService(EditServicePort):
         *,
         duration_hint: float | None = None,
         color_stats: Any | None = None,
+        include_source_revision: bool = False,
     ) -> EditRenderingState:
         normalized = self._normalize_path(path)
+        sidecar_path = None
+        sidecar_revision = None
+        if include_source_revision:
+            from ..io.sidecar import sidecar_path_for_asset
+
+            sidecar_path = sidecar_path_for_asset(normalized)
+            try:
+                revision = sidecar_path.stat()
+                sidecar_revision = (revision.st_size, revision.st_mtime_ns)
+            except FileNotFoundError:
+                pass
         sidecar_exists = self._sidecar_repository.sidecar_exists(normalized)
         raw_adjustments = self._sidecar_repository.read_adjustments(normalized)
+        if sidecar_path is not None:
+            try:
+                after = sidecar_path.stat()
+                after_revision = (after.st_size, after.st_mtime_ns)
+            except FileNotFoundError:
+                after_revision = None
+            if sidecar_revision != after_revision:
+                raise OSError("Edit sidecar changed during preparation")
         resolved_adjustments = resolve_adjustment_mapping(
             raw_adjustments,
             stats=color_stats,
@@ -111,6 +131,8 @@ class LibraryEditService(EditServicePort):
             has_visible_edits=has_visible_edits,
             trim_range_ms=trim_range_ms,
             effective_duration_sec=effective_duration_sec,
+            sidecar_path=sidecar_path,
+            sidecar_revision=sidecar_revision,
         )
 
     @staticmethod

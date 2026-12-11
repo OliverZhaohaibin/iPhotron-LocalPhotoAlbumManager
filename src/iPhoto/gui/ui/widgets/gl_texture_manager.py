@@ -13,6 +13,8 @@ from PySide6.QtGui import QImage
 
 from iPhoto.gui.detail_profile import emit_detail_event
 
+from .video_frame_orientation import converted_frame_has_rotation
+
 try:
     from PySide6.QtMultimedia import QVideoFrame, QVideoFrameFormat
 except (ModuleNotFoundError, ImportError):  # pragma: no cover
@@ -629,12 +631,7 @@ class TextureManager:
         if image.isNull():
             raise ValueError("Unsupported QVideoFrame could not be converted to QImage")
 
-        fmt_width = int(fmt.frameWidth()) if fmt is not None else 0
-        fmt_height = int(fmt.frameHeight()) if fmt is not None else 0
-        if fmt_width > 0 and fmt_height > 0:
-            self._last_video_upload_pre_rotated = (
-                image.width() == fmt_height and image.height() == fmt_width
-            )
+        self._last_video_upload_pre_rotated = converted_frame_has_rotation(fmt, image)
         self.upload_texture(image)
         return self._texture_width, self._texture_height
 

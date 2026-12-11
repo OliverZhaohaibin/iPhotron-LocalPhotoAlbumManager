@@ -16,6 +16,8 @@ Implementation is split across helper modules:
 
 from __future__ import annotations
 
+from iPhoto.gui.detail_profile import profiled_render_stage
+
 import logging
 import math
 import sys
@@ -125,6 +127,7 @@ class GLRenderer:
     # ------------------------------------------------------------------
     # Resource management
     # ------------------------------------------------------------------
+    @profiled_render_stage("gl_resources")
     def initialize_resources(self) -> None:
         """Compile the shader program and set up immutable GL state."""
 
@@ -261,6 +264,7 @@ class GLRenderer:
                            gl.GL_CULL_FACE, gl.GL_SCISSOR_TEST):
             gf.glDisable(capability)
 
+    @profiled_render_stage("gpu_draw")
     def render(
         self,
         *,
@@ -577,9 +581,6 @@ class GLRenderer:
     ) -> None:
         """Render the semi-transparent crop mask and interactive handles."""
 
-        if self._overlay_program is None or self._overlay_vbo == 0:
-            return
-
         try:
             vw = float(view_width)
             vh = float(view_height)
@@ -610,6 +611,7 @@ class GLRenderer:
         if right <= left or bottom <= top:
             return
 
+        self._shader_mgr.ensure_overlay()
         program = self._overlay_program
         vao = self._overlay_vao
         gf = self._gl_funcs

@@ -23,6 +23,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QImage, QPixmap
 
 from iPhoto.application.dtos import AssetDTO
+from iPhoto.application.services.video_preparation_service import VideoPreparationRequest
 from iPhoto.application.ports import EditServicePort
 from iPhoto.bootstrap.startup_profile import mark
 from iPhoto.domain.models.query import AssetQuery
@@ -398,6 +399,27 @@ class GalleryListModelAdapter(QAbstractListModel):
         if role_int == Roles.IS_PANO:
             return asset.is_pano
         return None
+
+    def preview_descriptor(self, row: int) -> VideoPreparationRequest | None:
+        """Snapshot a playable row without sidecar, filesystem or partner-query I/O."""
+        asset = self._store.asset_at(int(row))
+        if asset is None or not (asset.is_video or asset.is_live):
+            return None
+        metadata = asset.metadata or {}
+        media_path = asset.abs_path if asset.is_video else None
+        partner_rel = metadata.get("live_partner_rel")
+        if asset.is_live and isinstance(partner_rel, str) and partner_rel:
+            partner = Path(partner_rel)
+            root = self._store.library_root()
+            media_path = partner if partner.is_absolute() else root / partner if root else None
+        return VideoPreparationRequest(
+            str(asset.id), asset.abs_path, media_path, asset.is_live,
+            {**{key: metadata[key] for key in (
+                "source_mtime_ns", "index_revision", "video_rotation_cw",
+                "video_linux_180_hint", "color_transfer",
+            ) if key in metadata},
+             "w": asset.width, "h": asset.height, "dur": asset.duration, "bytes": asset.size_bytes},
+        )
 
     def tile_snapshot(self, row: int, surface_id: str = "gallery") -> GalleryTileSnapshot:
         """Return one surface-sized tile snapshot without performing I/O."""

@@ -200,6 +200,7 @@ class ScanCoordinatorMixin:
                 ai_root,
                 self,
                 people_service=getattr(self, "_people_service", None),
+                foreground_activity=getattr(getattr(self, "_library_session", None), "foreground_activity", None),
             )
             set_face_name = getattr(face_worker, "setObjectName", None)
             if callable(set_face_name):
@@ -218,6 +219,7 @@ class ScanCoordinatorMixin:
                 ai_root,
                 self,
                 pet_service=getattr(self, "_pet_service", None),
+                foreground_activity=getattr(getattr(self, "_library_session", None), "foreground_activity", None),
             )
             set_pet_name = getattr(pet_worker, "setObjectName", None)
             if callable(set_pet_name):

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from iPhoto.gui.detail_profile import profiled_render_stage, render_stage
+
 import logging
 import os
 import sys
@@ -12,6 +14,7 @@ from typing import Mapping, Optional
 
 from PySide6.QtCore import (
     QEasingCurve,
+    QCoreApplication,
     QEvent,
     QObject,
     QPointF,
@@ -21,7 +24,9 @@ from PySide6.QtCore import (
     QTimer,
     QUrl,
     Signal,
+    Slot,
 )
+from shiboken6 import isValid
 from PySide6.QtGui import (
     QColor,
     QCursor,
@@ -48,6 +53,7 @@ from ....gui.detail_pipeline import (
     VideoPresentationState,
 )
 from ....gui.detail_profile import emit_detail_event, log_detail_profile
+from ....gui.preview_frame import PreviewNv12Frame
 from ..palette import viewer_surface_color
 from .gl_image_viewer import GLImageViewer
 from .video_renderer_widget import VideoRendererWidget, _resolve_frame_rotation_cw
@@ -65,6 +71,15 @@ video_requires_adjusted_preview = None
 
 _log = logging.getLogger(__name__)
 _TRUE_ENV_VALUES = {"1", "true", "yes", "on"}
+
+
+def _retain_frame(frame: QVideoFrame | PreviewNv12Frame) -> QVideoFrame | PreviewNv12Frame:
+    if isinstance(frame, PreviewNv12Frame) or QVideoFrame is None:
+        return frame
+    try:
+        return QVideoFrame(frame)
+    except (TypeError, RuntimeError):
+        return frame
 
 
 def _startup_hang_diag_enabled() -> bool:
@@ -143,6 +158,21 @@ def get_linux_180_prerotate_hint(*args, **kwargs):
     return _get_linux_180_prerotate_hint(*args, **kwargs)
 
 
+class _VideoFrameDelivery(QObject):
+    """Give queued frames a GUI QObject context that can be retired before unload."""
+
+    def __init__(self, owner, generation: int):
+        super().__init__(owner)
+        self.owner_ref = weakref.ref(owner)
+        self.generation = generation
+
+    @Slot("QVideoFrame")
+    def deliver(self, frame):
+        owner = self.owner_ref() if self.owner_ref is not None else None
+        if owner is not None and isValid(owner):
+            owner._queue_video_frame(frame, generation=self.generation)
+
+
 class VideoArea(QWidget):
     """Present a video surface with auto-hiding playback controls.
 
@@ -173,19 +203,39 @@ class VideoArea(QWidget):
     colorPicked = Signal(float, float, float)
     firstFrameReady = Signal()
     mediaFirstFrameReady = Signal(int)
+    mediaFramePrepared = Signal(int)
     surfaceFrameSubmitted = Signal(int, int)
     surfaceInvalidated = Signal(int, int)
     surfaceCompositionSubmitted = Signal()
     displaySizeChanged = Signal(QSizeF)
     SHORTCUT_VOLUME_STEP = 5
 
+    def _emit_profile_event(self, stage: str, *, generation: int, **details) -> None:
+        workflow = getattr(self, "_profile_scope", "detail")
+        if workflow != "detail":
+            stage = "preview_" + stage
+            details["workflow"] = workflow
+        emit_detail_event(stage, generation=generation, **details)
+
     def __init__(
         self,
         parent: Optional[QWidget] = None,
         *,
         staged: bool = False,
+        profile_scope: str = "detail",
     ) -> None:
         super().__init__(parent)
+        self._profile_scope = profile_scope
+        self._preview_priming_generation = None
+        self._preview_primed = False
+        self._preview_activated = False
+        self._preview_upload_deferred = False
+        self._preview_decoder_started = False
+        self._preview_probe_bytes = 0
+        self._threaded_preview = None
+        self._preview_first_valid_generation = None
+        self._preview_notified_generation = None
+        self._preview_timestamp_error_generation = None
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         # Prevent the WA_TranslucentBackground cascade from the main window
         # from making the video surface transparent.
@@ -208,6 +258,8 @@ class VideoArea(QWidget):
         # without requiring the user to click a non-interactive element.
         self._renderer.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._edit_viewer = GLImageViewer(self._surface_stack, staged=staged)
+        self._renderer._profile_scope = profile_scope
+        self._edit_viewer._profile_scope = profile_scope
         self._edit_viewer.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         # In detail playback, crop framing is disabled but the crop region fills
         # the canvas (strength=1.0) so that crop-edited videos look the same as
@@ -238,7 +290,7 @@ class VideoArea(QWidget):
         self._transparent_preview_enabled = False
         self._pending_video_frame: QVideoFrame | None = None
         self._pending_video_frame_generation: int | None = None
-        self._last_presented_video_frame: QVideoFrame | None = None
+        self._last_presented_video_frame: QVideoFrame | PreviewNv12Frame | None = None
         self._next_video_content_serial = 0
         self._retained_video_content_serial = 0
         self._surface_submitted_content_serial: dict[QWidget, int] = {
@@ -260,6 +312,8 @@ class VideoArea(QWidget):
         self._accept_video_frames = False
         self._video_output_attached = False
         self._video_frame_handler = None
+        self._video_frame_delivery = None
+        self._error_occurred_handler = None
         self._diag_queued_frame_count = 0
         self._diag_presented_frame_count = 0
         self._profile_load_started_at: float | None = None
@@ -301,10 +355,13 @@ class VideoArea(QWidget):
         if not staged:
             self.complete_runtime()
 
-    def complete_runtime(self) -> None:
+    @profiled_render_stage("runtime_completion")
+    def complete_runtime(self, *, local_playback: bool = True) -> None:
         """Create playback services while preserving the prepared surfaces."""
 
         if self._runtime_ready:
+            if local_playback:
+                self._ensure_local_playback()
             return
 
         complete_edit_viewer = getattr(self._edit_viewer, "complete_runtime", None)
@@ -312,29 +369,16 @@ class VideoArea(QWidget):
             complete_edit_viewer()
 
         _load_video_adjustment_helpers()
-        _load_qt_multimedia_runtime()
+        with render_stage(self, "multimedia_imports"):
+            _load_qt_multimedia_runtime()
         player_bar_class = _load_player_bar_class()
         if QMediaPlayer is None or QAudioOutput is None or QVideoSink is None:
             raise RuntimeError(
                 "PySide6.QtMultimedia is required for video playback."
             )
 
-        # --- Media Player Setup ---
-        self._player = QMediaPlayer(self)
-        self._audio_output = QAudioOutput(self)
-        self._player.setAudioOutput(self._audio_output)
-
-        # Route decoded frames through QVideoSink → our custom renderer.
-        self._video_sink = QVideoSink(self)
-        self._player.setVideoOutput(self._video_sink)
-        self._video_output_attached = True
-        self._bind_video_sink_generation(self._media_generation)
-
-        self._player.durationChanged.connect(self._on_duration_changed)
-        self._player.playbackStateChanged.connect(self._on_playback_state_changed)
-        self._player.errorOccurred.connect(self._on_error_occurred)
-        self._bind_end_detection_generation(self._media_generation)
-        # --- End Media Player Setup ---
+        if local_playback:
+            self._ensure_local_playback()
 
         self._player_bar = player_bar_class(self)
         self._player_bar.hide()
@@ -356,6 +400,25 @@ class VideoArea(QWidget):
         self._install_activity_filters()
         self._wire_player_bar()
         self._runtime_ready = True
+        if not self._controls_enabled:
+            self._controls_enabled = True
+            self.set_controls_enabled(False)
+
+    def _ensure_local_playback(self) -> None:
+        if self._player is not None:
+            return
+        with render_stage(self, "multimedia_player_create"):
+            self._player = QMediaPlayer(self)
+        self._audio_output = QAudioOutput(self)
+        self._player.setAudioOutput(self._audio_output)
+
+        self._video_sink = QVideoSink(self)
+        self._attach_video_output()
+        self._bind_video_sink_generation(self._media_generation)
+        self._player.durationChanged.connect(self._on_duration_changed)
+        self._player.playbackStateChanged.connect(self._on_playback_state_changed)
+        self._bind_error_generation(self._media_generation)
+        self._bind_end_detection_generation(self._media_generation)
 
     # ------------------------------------------------------------------
     # Public API
@@ -402,7 +465,7 @@ class VideoArea(QWidget):
         if frame is None:
             return "none"
         try:
-            fmt = frame.surfaceFormat()
+            fmt = frame.format if isinstance(frame, PreviewNv12Frame) else frame.surfaceFormat()
         except Exception:
             return "invalid-format"
         try:
@@ -473,7 +536,7 @@ class VideoArea(QWidget):
         )
         if callable(transition_active) and transition_active(self._media_generation):
             target_surface.update()
-            emit_detail_event(
+            self._emit_profile_event(
                 "video_surface_blank_requested",
                 generation=self._detail_request_generation,
                 media_generation=self._media_generation,
@@ -811,7 +874,8 @@ class VideoArea(QWidget):
 
     def set_muted(self, muted: bool) -> None:
         """Update the audio output mute state."""
-        self._audio_output.setMuted(muted)
+        if self._audio_output is not None:
+            self._audio_output.setMuted(muted)
         self._player_bar.set_muted(muted)
 
     def is_muted(self) -> bool:
@@ -830,6 +894,25 @@ class VideoArea(QWidget):
         """Return the currently loaded video source, if any."""
         return self._current_source
 
+    def prepared_frame_display_size(self) -> QSizeF:
+        """Return the retained frame's size in preview display orientation."""
+        frame = self._last_presented_video_frame
+        if frame is None:
+            return QSizeF()
+        fmt = frame.format if isinstance(frame, PreviewNv12Frame) else frame.surfaceFormat()
+        size = QSizeF(fmt.frameSize())
+        rotation = _resolve_frame_rotation_cw(
+            fmt,
+            container_rotation_cw=self._container_rotation_cw,
+            container_raw_w=self._container_raw_w,
+            container_raw_h=self._container_raw_h,
+            linux_180_hint=self._container_linux_180_hint,
+        )
+        user_steps = int(float(self._current_adjustments.get("Crop_Rotate90", 0)))
+        if (rotation // 90 + user_steps) % 2:
+            size.transpose()
+        return size
+
     def present_video(
         self,
         path: Path,
@@ -837,9 +920,23 @@ class VideoArea(QWidget):
         adjustments: Mapping[str, object] | None = None,
         trim_range_ms: tuple[int, int] | None = None,
         adjusted_preview: bool | None = None,
+        presentation_state: VideoPresentationState | None = None,
+        preview_probe_bytes: int = 0,
+        threaded_preview=None,
     ) -> None:
         """Present a non-Detail video through the shared transaction contract."""
 
+        if presentation_state is not None:
+            options = {"preview_probe_bytes": preview_probe_bytes} if preview_probe_bytes else {}
+            if threaded_preview is not None:
+                options["threaded_preview"] = threaded_preview
+            self.begin_load(
+                path, presentation_state.generation,
+                adjusted_preview=presentation_state.adjusted_preview,
+                **options,
+            )
+            self.commit_presentation(presentation_state)
+            return
         generation = self._detail_request_generation + 1
         transaction = DetailRenderTransaction(
             generation=generation,
@@ -862,9 +959,18 @@ class VideoArea(QWidget):
             )
         )
 
-    def begin_load(self, path: Path, request_generation: int) -> int:
+    def begin_load(
+        self, path: Path, request_generation: int, *, adjusted_preview: bool = False,
+        preview_probe_bytes: int = 0, threaded_preview=None,
+    ) -> int:
         """Set the source on the GUI thread and return its media generation."""
 
+        self._profile_request_generation = int(request_generation)
+        for surface in (self._renderer, self._edit_viewer):
+            surface._profile_request_generation = int(request_generation)
+            render_backend = getattr(surface, "_renderer", None)
+            if render_backend is not None:
+                render_backend._profile_request_generation = int(request_generation)
         load_started = time.perf_counter()
         prev_source = self._current_source
         previous_duration_ms = self._current_duration_ms
@@ -874,13 +980,16 @@ class VideoArea(QWidget):
             if callable(suppress):
                 suppress(next_media_generation)
         media_generation = self._begin_media_generation()
+        self._threaded_preview = threaded_preview
         self._detach_video_output()
         if sys.platform == "darwin" and prev_source is not None:
             # AVFoundation can keep the previous audio session alive unless
             # the source is cleared before loading another clip.
+            self._current_source = None
             self._player.setSource(QUrl())
-        self._bind_video_sink_generation(self._media_generation)
-        self._attach_video_output()
+        if threaded_preview is None:
+            self._bind_video_sink_generation(self._media_generation)
+            self._attach_video_output()
         # Do not accept a frame until rotation/trim/adjustment state is known.
         self._accept_video_frames = False
         self._presentation_committed = False
@@ -894,7 +1003,7 @@ class VideoArea(QWidget):
             previous_duration_ms if prev_source == path else 0
         )
         self._current_adjustments = {}
-        self.set_adjusted_preview_enabled(False)
+        self.set_adjusted_preview_enabled(adjusted_preview)
         self._edit_viewer.set_adjustments({})
         self._edit_viewer.set_video_source_rotation(0)
         self._renderer.set_user_rotate90_steps(0)
@@ -906,6 +1015,16 @@ class VideoArea(QWidget):
         self._end_hold_display_ms = None
 
         set_source_started = time.perf_counter()
+        if threaded_preview is not None:
+            return media_generation  # The worker opens the source after metadata commits.
+        if self._preview_probe_bytes != preview_probe_bytes:
+            options = self._player.playbackOptions()
+            if preview_probe_bytes:
+                options.setProbeSize(preview_probe_bytes)
+            else:
+                options.resetProbeSize()
+            self._player.setPlaybackOptions(options)
+            self._preview_probe_bytes = preview_probe_bytes
         self._player.setSource(QUrl.fromLocalFile(str(path)))
         log_detail_profile(
             "video_area",
@@ -913,11 +1032,12 @@ class VideoArea(QWidget):
             (time.perf_counter() - set_source_started) * 1000.0,
             path=path.name,
         )
-        emit_detail_event(
+        self._emit_profile_event(
             "video_source_set",
             generation=self._detail_request_generation,
             media_type="video",
             suffix=path.suffix.lower(),
+            probe_bytes=preview_probe_bytes,
         )
         return media_generation
 
@@ -957,11 +1077,12 @@ class VideoArea(QWidget):
             self.displaySizeChanged.emit(QSizeF(float(width), float(height)))
         if state.trim_range_ms is not None:
             self.set_trim_range_ms(*state.trim_range_ms)
-        duration_ms = self._pending_previous_duration_ms or self._player.duration()
+        if self._threaded_preview is None:
+            duration_ms = self._pending_previous_duration_ms or self._player.duration()
+            if duration_ms > 0:
+                self._on_duration_changed(duration_ms)
+            self._player.setPosition(self._trim_in_ms if self._trim_in_ms > 0 else 0)
         self._pending_previous_duration_ms = 0
-        if duration_ms > 0:
-            self._on_duration_changed(duration_ms)
-        self._player.setPosition(self._trim_in_ms if self._trim_in_ms > 0 else 0)
         self._accept_video_frames = True
         self._presentation_committed = True
         self._awaiting_first_gpu_frame_generation = self._detail_request_generation
@@ -1007,6 +1128,74 @@ class VideoArea(QWidget):
         """Pause playback."""
         self._player.pause()
 
+    def prepare_preview_frame(self, *, defer_upload: bool = False) -> None:
+        """Prime this committed session without showing a surface or playing sound."""
+        if not self._presentation_committed or self._current_source is None:
+            return
+        self._preview_priming_generation = self._media_generation
+        self._preview_primed = False
+        self._preview_activated = False
+        self._preview_upload_deferred = defer_upload
+        self.set_muted(True)
+        self._start_preview_decoder()
+
+    def has_prepared_preview_frame(self) -> bool:
+        return (self._preview_first_valid_generation == self._media_generation
+                and self._last_presented_video_frame is not None)
+
+    def allow_prepared_preview_upload(self) -> None:
+        """Release the retained frame to the same surface and content serial."""
+        if self._preview_upload_deferred:
+            self._preview_upload_deferred = False
+            self._queue_retained_frame_for_surface(
+                self.video_view(), content_serial=self._retained_video_content_serial,
+            )
+
+    def _start_preview_decoder(self) -> None:
+        if (
+            self._preview_priming_generation != self._media_generation
+            or self._current_source is None or self._preview_primed or self._preview_decoder_started
+            or self._threaded_preview is not None
+        ):
+            return
+        if self._player.mediaStatus() in {
+            QMediaPlayer.MediaStatus.LoadedMedia,
+            QMediaPlayer.MediaStatus.BufferingMedia,
+            QMediaPlayer.MediaStatus.BufferedMedia,
+        }:
+            self._preview_decoder_started = True
+            if sys.platform == "win32" and self._profile_scope == "long_press_preview":
+                if self._preview_probe_bytes and not self._player.hasVideo():
+                    generation = self._media_generation
+
+                    def missing_track() -> None:
+                        if generation == self._media_generation:
+                            self._on_error_occurred(None, "Limited probe did not find a video track.")
+
+                    QTimer.singleShot(0, self, missing_track)
+                    return
+                if self.is_muted():
+                    self._player.setActiveAudioTrack(-1)
+            self._player.setPosition(self._trim_in_ms)
+            self._player.play()
+
+    def activate_preview_playback(self) -> None:
+        """Promote the same decoder; never reset its source or retained frame."""
+        if self._preview_activated:
+            return
+        self._preview_activated = True
+        if self._threaded_preview is not None:
+            self._threaded_preview.resume(self._detail_request_generation)
+            return
+        if self._preview_priming_generation == self._media_generation:
+            if self._preview_primed:
+                self._preview_primed = False
+                self._player.play()
+                self._emit_profile_event("playback_resumed", generation=self._detail_request_generation)
+            # A decoder which is already priming must keep its exact position.
+            return
+        self.play()
+
     def seek(self, position: int) -> None:
         """Seek to a specific position in milliseconds."""
         self._restart_from_trim_in_on_play = False
@@ -1028,6 +1217,7 @@ class VideoArea(QWidget):
         rendered video frame.
         """
         diag_enabled = _startup_hang_diag_enabled()
+        playback, self._threaded_preview = self._threaded_preview, None
         started_at = time.perf_counter()
         if diag_enabled:
             _log.info("VideoArea.stop: begin source=%s", self._current_source)
@@ -1045,8 +1235,22 @@ class VideoArea(QWidget):
         # Windows backend, can deadlock while Python still owns decoded frame
         # wrappers.  All downstream frame references were dropped above.
         phase_started = time.perf_counter()
-        self._player.setSource(QUrl())
-        self._log_stop_phase("source_clear", phase_started, diag_enabled)
+        self._current_source = None
+        if playback is not None:
+            playback.stop()
+        else:
+            self._player.setSource(QUrl())
+            self._log_stop_phase("source_clear", phase_started, diag_enabled)
+
+        if getattr(self, "_profile_scope", "detail") == "long_press_preview":
+            if playback is None:
+                self._emit_profile_event(
+                    "source_clear",
+                    generation=self._detail_request_generation,
+                    duration_ms=(time.perf_counter() - phase_started) * 1000.0,
+                )
+            self._renderer.release_media_textures()
+            self._edit_viewer.release_media_textures()
 
         phase_started = time.perf_counter()
         self._renderer.set_user_rotate90_steps(0)
@@ -1083,6 +1287,16 @@ class VideoArea(QWidget):
         """Invalidate queued frames and release every downstream frame owner."""
 
         self._media_generation += 1
+        self._preview_timestamp_error_generation = None
+        self._retire_video_frame_delivery()
+        self._preview_notified_generation = None
+        self._preview_decoder_started = False
+        self._preview_priming_generation = None
+        self._preview_primed = False
+        self._preview_activated = False
+        self._preview_upload_deferred = False
+        self._preview_first_valid_generation = None
+        self._bind_error_generation(self._media_generation)
         self._end_detection_armed_media_generation = None
         self._bind_end_detection_generation(self._media_generation)
         self._bind_gpu_presentation_generation(self._media_generation)
@@ -1107,6 +1321,8 @@ class VideoArea(QWidget):
     def _bind_end_detection_generation(self, generation: int) -> None:
         """Bind end-producing player callbacks to one media generation."""
 
+        if self._player is None:
+            return
         previous_position_handler = self._position_changed_handler
         if previous_position_handler is not None:
             try:
@@ -1121,15 +1337,21 @@ class VideoArea(QWidget):
             except (RuntimeError, TypeError):
                 pass
 
+        owner_ref = weakref.ref(self)
+
         def _handle_position(position: int, *, bound_generation: int = generation) -> None:
-            self._on_position_changed(position, media_generation=bound_generation)
+            owner = owner_ref()
+            if owner is not None and isValid(owner):
+                owner._on_position_changed(position, media_generation=bound_generation)
 
         def _handle_status(
             status: QMediaPlayer.MediaStatus,
             *,
             bound_generation: int = generation,
         ) -> None:
-            self._on_media_status_changed(status, media_generation=bound_generation)
+            owner = owner_ref()
+            if owner is not None and isValid(owner):
+                owner._on_media_status_changed(status, media_generation=bound_generation)
 
         self._position_changed_handler = _handle_position
         self._media_status_changed_handler = _handle_status
@@ -1190,21 +1412,26 @@ class VideoArea(QWidget):
     def _bind_video_sink_generation(self, generation: int) -> None:
         """Bind sink delivery to one media generation so old queued calls expire."""
 
+        self._retire_video_frame_delivery()
+        delivery = _VideoFrameDelivery(self, generation)
+        self._video_frame_delivery = delivery
+        self._video_frame_handler = delivery.deliver
+        self._video_sink.videoFrameChanged.connect(
+            self._video_frame_handler, Qt.ConnectionType.QueuedConnection)
+
+    def _retire_video_frame_delivery(self) -> None:
         previous = self._video_frame_handler
         if previous is not None:
             try:
                 self._video_sink.videoFrameChanged.disconnect(previous)
             except (RuntimeError, TypeError):
                 pass
-
-        def _handle_frame(frame, *, bound_generation: int = generation) -> None:
-            self._queue_video_frame(frame, generation=bound_generation)
-
-        self._video_frame_handler = _handle_frame
-        self._video_sink.videoFrameChanged.connect(
-            _handle_frame,
-            Qt.ConnectionType.QueuedConnection,
-        )
+        self._video_frame_handler = None
+        delivery, self._video_frame_delivery = self._video_frame_delivery, None
+        if delivery is not None:
+            delivery.owner_ref = None
+            QCoreApplication.removePostedEvents(delivery, QEvent.Type.MetaCall)
+            delivery.deleteLater()
 
     def _attach_video_output(self) -> None:
         if self._video_output_attached:
@@ -1217,6 +1444,11 @@ class VideoArea(QWidget):
             return
         self._player.setVideoOutput(None)
         self._video_output_attached = False
+        # QVideoSink itself caches the last frame independently of our render
+        # owners. Retire that final decoder-buffer reference before source clear.
+        clear_sink = getattr(self._video_sink, "setVideoFrame", None)
+        if callable(clear_sink) and QVideoFrame is not None:
+            clear_sink(QVideoFrame())
 
     @staticmethod
     def _log_stop_phase(name: str, started_at: float, diag_enabled: bool) -> None:
@@ -1239,6 +1471,41 @@ class VideoArea(QWidget):
             return
         if frame is None or not frame.isValid():
             return
+        if self._profile_scope == "long_press_preview":
+            if self._preview_primed and not self._preview_activated:
+                return
+            pts = frame.startTime()
+            if self._trim_in_ms > 0 and pts < 0:
+                self._player.pause()
+                if self._preview_timestamp_error_generation != frame_generation:
+                    self._preview_timestamp_error_generation = frame_generation
+                    owner_ref = weakref.ref(self)
+                    def report():
+                        owner = owner_ref()
+                        if owner is not None and isValid(owner) and owner._media_generation == frame_generation:
+                            owner._on_error_occurred(None, "Cannot verify the trimmed preview frame timestamp.")
+                    # Let the sink callback release its QVideoFrame argument before
+                    # an error consumer unloads the decoder (especially on Windows).
+                    QTimer.singleShot(0, report)
+                return
+            if pts >= 0:
+                trim_in_us = self._trim_in_ms * 1000
+                trim_out_us = self._trim_out_ms * 1000
+                # Seeking can return a frame that started before trim-in and still covers it.
+                ends_before_trim = pts < trim_in_us and frame.endTime() <= trim_in_us
+                starts_after_trim = trim_out_us > trim_in_us and pts >= trim_out_us
+                if ends_before_trim or starts_after_trim:
+                    return
+            if self._preview_first_valid_generation != frame_generation:
+                self._preview_first_valid_generation = frame_generation
+                self._emit_profile_event(
+                    "first_valid_frame_decoded", generation=self._detail_request_generation,
+                    pts_us=pts, media_generation=frame_generation,
+                )
+                if self._preview_priming_generation == frame_generation and not self._preview_activated:
+                    self._preview_primed = True
+                    self._player.pause()
+                    self._emit_profile_event("speculative_frame_paused", generation=self._detail_request_generation)
         queued_frame = frame
         if QVideoFrame is not None:
             try:
@@ -1310,7 +1577,16 @@ class VideoArea(QWidget):
 
         self._present_video_frame(frame)
 
-    def _present_video_frame(self, frame: "QVideoFrame") -> None:
+    def accept_threaded_preview_frame(self, frame: PreviewNv12Frame, generation: int) -> None:
+        if (
+            self._threaded_preview is None or not self._accept_video_frames
+            or generation != self._detail_request_generation
+        ):
+            return
+        self._preview_first_valid_generation = self._media_generation
+        self._present_video_frame(frame)
+
+    def _present_video_frame(self, frame: QVideoFrame | PreviewNv12Frame) -> None:
         """Forward each decoded frame to the active GPU-backed preview surface."""
 
         if (
@@ -1329,13 +1605,7 @@ class VideoArea(QWidget):
                 surface=self._diag_surface_name(),
             )
 
-        if QVideoFrame is not None:
-            try:
-                self._last_presented_video_frame = QVideoFrame(frame)
-            except Exception:
-                self._last_presented_video_frame = frame
-        else:
-            self._last_presented_video_frame = frame
+        self._last_presented_video_frame = _retain_frame(frame)
         self._next_video_content_serial += 1
         self._retained_video_content_serial = self._next_video_content_serial
         self._diag_presented_frame_count += 1
@@ -1360,17 +1630,24 @@ class VideoArea(QWidget):
             active_surface,
             content_serial=self._retained_video_content_serial,
         )
+        if self._preview_notified_generation != self._media_generation:
+            self._preview_notified_generation = self._media_generation
+            self.mediaFramePrepared.emit(self._detail_request_generation)
 
     def _submit_video_frame_to_surface(
         self,
-        frame: "QVideoFrame",
+        frame: QVideoFrame | PreviewNv12Frame,
         surface: QWidget,
         *,
         content_serial: int,
     ) -> None:
         """Queue one identified frame on exactly one QRhi child surface."""
 
+        if self._preview_upload_deferred:
+            return
         if surface is self._edit_viewer:
+            if isinstance(frame, PreviewNv12Frame):
+                return
             resolved_rotation_cw = _resolve_frame_rotation_cw(
                 frame.surfaceFormat(),
                 container_rotation_cw=self._container_rotation_cw,
@@ -1417,11 +1694,8 @@ class VideoArea(QWidget):
         frame = self._last_presented_video_frame
         if frame is None or content_serial <= 0:
             return
-        try:
-            retained_frame = QVideoFrame(frame) if QVideoFrame is not None else frame
-        except Exception:
-            retained_frame = frame
-        if retained_frame is None or not retained_frame.isValid():
+        retained_frame = _retain_frame(frame)
+        if not isinstance(retained_frame, PreviewNv12Frame) and not retained_frame.isValid():
             return
         self._submit_video_frame_to_surface(
             retained_frame,
@@ -1457,9 +1731,11 @@ class VideoArea(QWidget):
             return
         self._awaiting_first_gpu_frame_generation = None
         self._end_detection_armed_media_generation = event_generation
+        self._emit_profile_event("first_gpu_submission", generation=generation,
+                                 content_serial=int(content_serial))
         self.mediaFirstFrameReady.emit(generation)
 
-        if not self._end_detection_is_armed(event_generation):
+        if self._threaded_preview is not None or not self._end_detection_is_armed(event_generation):
             return
         position = self._player.position()
         if self._trim_out_ms > self._trim_in_ms and position >= self._trim_out_ms:
@@ -1549,6 +1825,9 @@ class VideoArea(QWidget):
         )
         if event_generation != self._media_generation:
             return
+        if status == QMediaPlayer.MediaStatus.LoadedMedia:
+            self._emit_profile_event("media_loaded", generation=self._detail_request_generation)
+            self._start_preview_decoder()
         if status == QMediaPlayer.MediaStatus.EndOfMedia:
             if not self._end_detection_is_armed(event_generation):
                 return
@@ -1569,6 +1848,25 @@ class VideoArea(QWidget):
                 hold_pos=max(0, int(duration) - VIDEO_COMPLETE_HOLD_BACKSTEP_MS),
                 media_generation=event_generation,
             )
+
+    def _bind_error_generation(self, generation: int) -> None:
+        if self._player is None:
+            return
+        previous = getattr(self, "_error_occurred_handler", None)
+        if previous is not None:
+            try:
+                self._player.errorOccurred.disconnect(previous)
+            except (RuntimeError, TypeError):
+                pass
+
+        owner_ref = weakref.ref(self)
+        def handle(error, message, *, bound_generation=generation):
+            owner = owner_ref()
+            if owner is not None and isValid(owner) and bound_generation == owner._media_generation:
+                owner._on_error_occurred(error, message)
+
+        self._error_occurred_handler = handle
+        self._player.errorOccurred.connect(handle)
 
     def _on_error_occurred(self, _error: object, message: str) -> None:
         source = self._current_source
@@ -1882,10 +2180,7 @@ class VideoArea(QWidget):
             or not self._accept_video_frames
         ):
             return
-        try:
-            retained_frame = QVideoFrame(frame) if QVideoFrame is not None else frame
-        except Exception:
-            retained_frame = frame
+        retained_frame = _retain_frame(frame)
         media_generation = self._media_generation
         QTimer.singleShot(
             0,
@@ -1899,7 +2194,7 @@ class VideoArea(QWidget):
 
     def _restore_frame_after_resource_loss(
         self,
-        frame: "QVideoFrame",
+        frame: QVideoFrame | PreviewNv12Frame,
         *,
         media_generation: int,
         surface: QWidget,
@@ -1913,7 +2208,7 @@ class VideoArea(QWidget):
             or not self._presentation_committed
             or not self._accept_video_frames
             or frame is None
-            or not frame.isValid()
+            or (not isinstance(frame, PreviewNv12Frame) and not frame.isValid())
         ):
             return
         self._submit_video_frame_to_surface(
@@ -2016,6 +2311,8 @@ class VideoArea(QWidget):
             return
 
         self._controls_enabled = enabled
+        if not self._runtime_ready:
+            return
         self._player_bar.setEnabled(enabled)
         self._hide_timer.stop()
 

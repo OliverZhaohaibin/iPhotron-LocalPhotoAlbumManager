@@ -317,6 +317,21 @@ class GalleryGridView(AssetGrid):
     # ------------------------------------------------------------------
     # Mouse Interaction
     # ------------------------------------------------------------------
+    def scrollTo(
+        self,
+        index: QModelIndex,
+        hint: QAbstractItemView.ScrollHint = QAbstractItemView.ScrollHint.EnsureVisible,
+    ) -> None:
+        if (
+            hint == QAbstractItemView.ScrollHint.EnsureVisible
+            and index == self._pressed_index
+            and (self._long_press_active or self._press_timer.isActive())
+            and (index.data(Roles.IS_VIDEO) or index.data(Roles.IS_LIVE))
+        ):
+            # Qt's delayed reveal of a clipped tile would interrupt its preview.
+            return
+        super().scrollTo(index, hint)
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             self._cancel_detail_prefetch()

@@ -36,6 +36,7 @@ from PySide6.QtWidgets import QRhiWidget
 from iPhoto.gui.detail_profile import emit_detail_event, log_detail_profile
 
 from ..render_backend import is_opengl_api, qrhi_api_name, select_qrhi_widget_api
+from ..video_frame_orientation import converted_frame_has_rotation
 
 QVideoFrame = None  # type: ignore[assignment, misc]
 QVideoFrameFormat = None  # type: ignore[assignment, misc]
@@ -1060,9 +1061,7 @@ class GLImageViewer(QRhiWidget):
                 type(exc).__name__,
             )
             return False
-        width = int(fmt.frameWidth())
-        height = int(fmt.frameHeight())
-        return width > 0 and height > 0 and image.width() == height and image.height() == width
+        return converted_frame_has_rotation(fmt, image)
 
     @profiled_render_stage("video_frame_staging")
     def _stage_pending_video_source(self) -> _PendingVideoUploadState | None:

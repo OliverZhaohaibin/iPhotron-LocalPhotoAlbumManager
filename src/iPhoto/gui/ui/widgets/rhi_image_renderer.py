@@ -51,6 +51,7 @@ from ....core.selective_color_resolver import NUM_RANGES, SAT_GATE_HI, SAT_GATE_
 from ....gui.detail_profile import emit_detail_event
 
 from .perspective_math import build_perspective_matrix
+from .video_frame_orientation import converted_frame_has_rotation
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -486,7 +487,7 @@ class RhiImageRenderer:
             image = frame.toImage()
             if image.isNull():
                 raise ValueError("Unsupported QVideoFrame could not be converted to QImage")
-            self._last_video_upload_pre_rotated = self._is_prerotated_fallback(frame, image)
+            self._last_video_upload_pre_rotated = converted_frame_has_rotation(fmt, image)
             self.upload_texture(image)
             return self._texture_width, self._texture_height
 
@@ -494,7 +495,7 @@ class RhiImageRenderer:
             image = frame.toImage()
             if image.isNull():
                 raise RuntimeError("Failed to map QVideoFrame for reading")
-            self._last_video_upload_pre_rotated = self._is_prerotated_fallback(frame, image)
+            self._last_video_upload_pre_rotated = converted_frame_has_rotation(fmt, image)
             self.upload_texture(image)
             return self._texture_width, self._texture_height
 
@@ -718,19 +719,6 @@ class RhiImageRenderer:
     # ------------------------------------------------------------------
     # Internals
     # ------------------------------------------------------------------
-    @staticmethod
-    def _is_prerotated_fallback(frame: "QVideoFrame", image: QImage) -> bool:
-        try:
-            fmt = frame.surfaceFormat()
-        except (AttributeError, RuntimeError, TypeError):
-            return False
-        return (
-            int(fmt.frameWidth()) > 0
-            and int(fmt.frameHeight()) > 0
-            and image.width() == int(fmt.frameHeight())
-            and image.height() == int(fmt.frameWidth())
-        )
-
     def _create_texture(
         self,
         fmt: QRhiTexture.Format,

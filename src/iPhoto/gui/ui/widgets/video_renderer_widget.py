@@ -58,6 +58,7 @@ QVideoFrame = None  # type: ignore[assignment, misc]
 QVideoFrameFormat = None  # type: ignore[assignment, misc]
 
 from .render_backend import is_opengl_api, qrhi_api_name, select_qrhi_widget_api
+from .video_frame_orientation import converted_frame_has_rotation, rotation_degrees
 
 _log = logging.getLogger(__name__)
 
@@ -170,16 +171,6 @@ def _should_assume_linux_180_prerotated(container_hint: bool) -> bool:
     return forced.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _rotation_value_to_degrees(rotation: object) -> int:
-    """Convert a Qt rotation enum/value into clockwise degrees."""
-
-    try:
-        numeric = rotation.value if hasattr(rotation, "value") else rotation
-        return int(numeric) % 360
-    except (TypeError, ValueError):
-        return 0
-
-
 def _resolve_frame_rotation_cw(
     fmt: "QVideoFrameFormat",
     *,
@@ -197,12 +188,16 @@ def _resolve_frame_rotation_cw(
 
     frame_w = fmt.frameWidth()
     frame_h = fmt.frameHeight()
-    qt_rotation = _rotation_value_to_degrees(fmt.rotation())
+    qt_rotation = rotation_degrees(fmt.rotation())
 
     if container_rotation_cw != 0:
         pre_rotated = False
 
-        if container_rotation_cw in (90, 270) and container_raw_w > 0 and container_raw_h > 0:
+        if (
+            container_rotation_cw in (90, 270)
+            and container_raw_w > 0 and container_raw_h > 0
+            and container_raw_w != container_raw_h
+        ):
             if frame_w == container_raw_h and frame_h == container_raw_w:
                 pre_rotated = True
             elif frame_w != container_raw_w or frame_h != container_raw_h:
@@ -1196,15 +1191,7 @@ class VideoRendererWidget(QRhiWidget):
         w = img.width()
         h = img.height()
 
-        # On some Qt versions ``toImage()`` applies the frame's rotation
-        # internally, producing an image whose dimensions are the transpose
-        # of the surface format's ``frameWidth``/``frameHeight``.  We always
-        # compare the image size against the surface format, regardless of
-        # the current ``_rotate90_steps`` value.
-        fmt = frame.surfaceFormat()
-        fmt_w = fmt.frameWidth()
-        fmt_h = fmt.frameHeight()
-        if fmt_w > 0 and fmt_h > 0 and w == fmt_h and h == fmt_w:
+        if converted_frame_has_rotation(frame.surfaceFormat(), img):
             self._rotate90_steps = 0
             self._mirror = 0
             # Update the display native size to match the (now pre-rotated)

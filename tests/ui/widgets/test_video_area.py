@@ -381,6 +381,17 @@ class TestVideoRendererWidget:
         # Container rotation 90° CW → steps = 1
         assert w._rotate90_steps == 1
 
+    @pytest.mark.parametrize("rotation", [90, 270])
+    def test_square_nv12_frame_keeps_container_rotation(self, qapp, rotation):
+        renderer = VideoRendererWidget()
+        fmt = QVideoFrameFormat(QSize(96, 96), QVideoFrameFormat.PixelFormat.Format_NV12)
+        fmt.setRotation(type(fmt.rotation())(rotation))
+        renderer.set_container_rotation(rotation, 96, 96)
+
+        renderer.update_frame(QVideoFrame(fmt))
+
+        assert renderer._rotate90_steps == rotation // 90
+
     def test_user_rotation_steps_stack_with_container_rotation(self, qapp):
         """User playback rotation should compose with container rotation metadata."""
 
@@ -2519,15 +2530,25 @@ def test_gl_image_viewer_render_declares_external_content_pass(qapp, mocker):
     assert cb.beginPass.call_args.kwargs["flags"] == QRhiCommandBuffer.BeginPassFlag.ExternalContent
 
 
-def test_texture_manager_marks_transposed_toimage_fallback_as_prerotated(qapp, mocker):
+@pytest.mark.parametrize(
+    ("frame_size", "image_size", "qt_rotation", "is_rotated"),
+    [
+        ((192, 144), (144, 192), 0, True),
+        ((96, 96), (96, 96), 0, False),
+        ((96, 96), (96, 96), 270, True),
+    ],
+)
+def test_texture_manager_detects_rotation_in_toimage_fallback(
+    qapp, mocker, frame_size, image_size, qt_rotation, is_rotated,
+):
     """Fallback ``toImage()`` uploads should flag Qt-applied frame rotation."""
 
     manager = TextureManager()
     mocker.patch.object(manager, "upload_texture")
 
     fmt = Mock()
-    fmt.frameWidth.return_value = 1920
-    fmt.frameHeight.return_value = 1440
+    fmt.frameWidth.return_value, fmt.frameHeight.return_value = frame_size
+    fmt.rotation.return_value = qt_rotation
     fmt.pixelFormat.return_value = object()
     fmt.colorSpace.return_value = Mock()
     fmt.colorTransfer.return_value = Mock()
@@ -2536,11 +2557,11 @@ def test_texture_manager_marks_transposed_toimage_fallback_as_prerotated(qapp, m
     frame = Mock()
     frame.isValid.return_value = True
     frame.surfaceFormat.return_value = fmt
-    frame.toImage.return_value = QImage(1440, 1920, QImage.Format.Format_RGBA8888)
+    frame.toImage.return_value = QImage(*image_size, QImage.Format.Format_RGBA8888)
 
     manager.upload_video_frame(frame)
 
-    assert manager.last_video_upload_pre_rotated() is True
+    assert manager.last_video_upload_pre_rotated() is is_rotated
 
 
 def test_video_area_coalesces_queued_frames_onto_gui_loop(qapp, mocker):

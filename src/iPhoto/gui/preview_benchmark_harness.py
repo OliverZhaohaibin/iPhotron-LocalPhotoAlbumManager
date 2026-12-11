@@ -133,6 +133,7 @@ class PreviewBenchmarkHarness(QObject):
                 {
                     "category": str(s.get("category", "unknown")),
                     "cache_group": str(s.get("cache_group", "hot")),
+                    "scenario": str(s.get("scenario", "open")),
                 }
                 for s in samples
             ]

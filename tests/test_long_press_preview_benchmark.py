@@ -1,5 +1,7 @@
 import json
+from pathlib import Path
 
+from tools import long_press_preview_benchmark as benchmark
 from tools.long_press_preview_benchmark import compare, summarize, validate, _manifest
 
 
@@ -92,6 +94,63 @@ def test_presentation_minimum_is_per_cache_group_and_platform(tmp_path):
     assert len(summary["presentation_samples"]) == 3
     assert validate(summary, minimum_samples=1)["passed"]
     assert not validate(summary, minimum_samples=2)["checks"]["minimum_samples"]
+
+
+def test_packaged_validation_treats_absent_planned_group_as_zero_presentations(tmp_path):
+    hot = tmp_path / "hot.jsonl"
+    cold = tmp_path / "cold.jsonl"
+    _events(hot)
+    _events(cold, cache_group="cold")
+    runtime = {
+        "platform": "win32",
+        "performance_evidence": True,
+        "samples": [
+            {"category": "video-hot", "cache_group": "hot"},
+            {"category": "video-hot", "cache_group": "cold"},
+            {"category": "cancel-only", "scenario": "cancel"},
+        ],
+    }
+
+    result = validate(summarize([hot]), runtime, minimum_samples=1)
+
+    assert not result["passed"]
+    assert result["insufficient_presentation_groups"] == [
+        {"category": "video-hot", "cache_group": "cold", "platform": "win32", "count": 0},
+    ]
+    assert validate(summarize([hot, cold]), runtime, minimum_samples=1)["passed"]
+
+
+def test_collect_preserves_cancel_scenarios_from_the_manifest(tmp_path, monkeypatch):
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "clip.mov").touch()
+    app = tmp_path / "iPhotron"
+    app.touch()
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"samples": [
+        {"path": "clip.mov", "category": "video-hot"},
+        {"path": "clip.mov", "category": "cancel-only", "scenario": "cancel"},
+    ]}))
+    output = tmp_path / "run"
+
+    def run(command, *, env, **_kwargs):
+        _events(Path(env["IPHOTO_DETAIL_PROFILE_PATH"]))
+        Path(env["IPHOTO_PREVIEW_BENCHMARK_METADATA"]).write_text(json.dumps({
+            "result": "complete", "platform": "win32", "performance_evidence": True,
+            "samples": [{"category": "video-hot"}, {"category": "cancel-only"}],
+        }))
+        return benchmark.subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(benchmark.subprocess, "run", run)
+    result = benchmark.main([
+        "collect", "--app", str(app), "--library", str(corpus),
+        "--manifest", str(manifest), "--output-dir", str(output), "--repetitions", "1",
+    ])
+
+    assert result == 0
+    runtime = json.loads((output / "runtime.json").read_text())
+    assert runtime["samples"][1]["scenario"] == "cancel"
+    assert json.loads((output / "validation.json").read_text())["passed"]
 
 
 def test_raster_samples_do_not_pass_packaged_gpu_validation(tmp_path):

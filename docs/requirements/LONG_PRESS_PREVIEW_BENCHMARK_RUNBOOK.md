@@ -60,9 +60,10 @@ libraries remain read-only. Choose a new output directory for each run.
 A formal performance result requires a packaged build, a native window system,
 the intended hardware renderer, identical dependency/build configuration, and
 at least 30 completed presentations per media/cache/platform category.
-The validator counts presentations in `presentation_samples` and excludes
-intentional cancellation scenarios. Regenerate older summaries from their traces
-to obtain the sample counts. Source runs are useful
+The validator checks `presentation_samples` against the plan recorded in
+`runtime.json`. Missing planned groups count as zero, and intentional
+cancellation scenarios are excluded. Regenerate older summaries from their
+traces to obtain the sample counts. Source runs are useful
 native diagnostics but always report `performance_evidence=false`. Every
 observed renderer must match the target GPU backend. Raster fallback, CPU
 renderers, offscreen and minimal runs are diagnostic only. Keep raw profiles under ignored

@@ -30,6 +30,14 @@ def metric(values):
     )
 
 
+def _presentation_group(sample, *, platform="unknown"):
+    return (
+        str(sample.get("category", "unknown")),
+        str(sample.get("cache_group", "hot")),
+        str(sample.get("platform", platform)),
+    )
+
+
 def summarize(paths):
     samples = defaultdict(list)
     for path in paths:
@@ -152,11 +160,7 @@ def summarize(paths):
                 else:
                     cancelled += 1
             if sample_details.get("scenario") != "cancel":
-                group = (
-                    category,
-                    str(sample_details.get("cache_group", "hot")),
-                    str(sample_details.get("platform", "unknown")),
-                )
+                group = _presentation_group(sample_details)
                 first_presentation = min(
                     stages.get("gpu_presented", float("inf")),
                     stages.get("raster_presented", float("inf")),
@@ -201,9 +205,24 @@ def summarize(paths):
 
 def validate(summary, runtime=None, minimum_samples=30):
     d = summary["diagnostics"]
-    groups = summary.get("presentation_samples", [])
+    counts = {
+        _presentation_group(group): group["count"]
+        for group in summary.get("presentation_samples", [])
+    }
+    required_groups = set(counts)
+    if runtime is not None:
+        required_groups.update(
+            _presentation_group(sample, platform=runtime.get("platform", "unknown"))
+            for sample in runtime.get("samples", [])
+            if sample.get("scenario") != "cancel"
+        )
+    insufficient_groups = [
+        dict(category=group[0], cache_group=group[1], platform=group[2], count=counts.get(group, 0))
+        for group in sorted(required_groups)
+        if counts.get(group, 0) < minimum_samples
+    ]
     checks = dict(
-        minimum_samples=bool(groups) and all(group["count"] >= minimum_samples for group in groups),
+        minimum_samples=bool(required_groups) and not insufficient_groups,
         gui_ffprobe=d["gui_ffprobe_calls"] == 0,
         gui_video_read=d["gui_io"].get("read_bytes", 0) == 0,
         stale_presented=d["stale_presented"] == 0,
@@ -219,6 +238,7 @@ def validate(summary, runtime=None, minimum_samples=30):
     return dict(
         passed=all(checks.values()),
         checks=checks,
+        insufficient_presentation_groups=insufficient_groups,
         targets=dict(
             gui_prepare_p95_ms=target,
             gui_prepare_target_met=isinstance(target, (int, float)) and target <= 5,
@@ -265,6 +285,7 @@ def collect(args):
     output = args.output_dir.absolute()
     output.mkdir(parents=True, exist_ok=True)
     events = output / "events.jsonl"
+    runtime_path = output / "runtime.json"
     if events.exists():
         raise ValueError("output directory already contains events.jsonl; choose a fresh directory")
     with tempfile.TemporaryDirectory(prefix="iphoto-preview-benchmark-") as temporary:
@@ -296,7 +317,7 @@ def collect(args):
             IPHOTO_DETAIL_PROFILE="1",
             IPHOTO_DETAIL_PROFILE_PATH=str(events),
             IPHOTO_PREVIEW_BENCHMARK_PLAN=str(plan_path),
-            IPHOTO_PREVIEW_BENCHMARK_METADATA=str(output / "runtime.json"),
+            IPHOTO_PREVIEW_BENCHMARK_METADATA=str(runtime_path),
             IPHOTO_PREVIEW_BENCHMARK_COMMIT=args.commit,
             IPHOTO_PREVIEW_BENCHMARK_VARIANT=getattr(args, "variant", "final"),
             IPHOTO_PREVIEW_SHADER_CACHE_NAMESPACE=getattr(args, "shader_cache_namespace", None) or uuid.uuid4().hex,
@@ -319,7 +340,7 @@ def collect(args):
                 timeout=args.timeout_seconds,
                 check=False,
             )
-    if not events.exists() or not (output / "runtime.json").exists():
+    if not events.exists() or not runtime_path.exists():
         print(
             json.dumps(
                 {
@@ -332,7 +353,18 @@ def collect(args):
         )
         return completed.returncode or 2
     summary = summarize([events])
-    runtime = json.loads((output / "runtime.json").read_text())
+    runtime = json.loads(runtime_path.read_text())
+    # Keep the plan available to standalone validation, including for older apps
+    # whose runtime files omit the scenario for intentional cancellations.
+    runtime["samples"] = [
+        dict(
+            category=str(item.get("category", "unknown")),
+            cache_group=str(item.get("cache_group", "hot")),
+            scenario=str(item.get("scenario", "open")),
+        )
+        for item in manifest["samples"]
+    ]
+    _write(runtime_path, runtime)
     validation = validate(summary, runtime, minimum_samples=args.repetitions)
     _write(output / "summary.json", summary)
     _write(output / "validation.json", validation)

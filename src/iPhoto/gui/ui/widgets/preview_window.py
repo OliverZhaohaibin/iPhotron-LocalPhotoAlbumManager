@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from dataclasses import dataclass, replace
+from collections import OrderedDict
 import os
 import logging
 import sys
@@ -24,6 +25,7 @@ from PySide6.QtCore import (
     QTimer,
     QVariantAnimation,
     Signal,
+    qVersion,
 )
 from PySide6.QtGui import (
     QColor,
@@ -56,7 +58,7 @@ from ....config import (
     PREVIEW_WINDOW_DEFAULT_WIDTH,
     PREVIEW_WINDOW_MUTED,
 )
-from ....application.services.video_preparation_service import PreparedVideo
+from ....application.services.video_preparation_service import PreparedVideo, ResolvedVideoSource
 from ....domain.video_metadata import SDR_VIDEO_TRANSFERS
 from ...detail_profile import profiled_render_stage
 from ...detail_pipeline import DetailRenderTransaction, VideoPresentationState
@@ -495,7 +497,7 @@ class _RhiPreviewPopup(QWidget):
         self, source: Path, *, adjustments, trim_range_ms, adjusted_preview,
         presentation_state: VideoPresentationState | None = None, speculative: bool = True,
         defer_upload: bool = False, preview_probe_bytes: int = 0,
-        threaded_preview=None,
+        threaded_preview=None, source_open: bool = False, natural_start: bool = False,
     ) -> None:
         if presentation_state is not None:
             self._profile_request_generation = presentation_state.generation
@@ -512,7 +514,7 @@ class _RhiPreviewPopup(QWidget):
             adjusted_preview=adjusted_preview,
         )
         rebuilt = self._prepare_video_area_for_profile(render_profile)
-        if not rebuilt and self._video_area.has_video():
+        if not rebuilt and not source_open and self._video_area.has_video():
             self._video_area.stop()
         self._set_rounding_mode()
         # macOS/Metal can fail when the same long-press popup alternates
@@ -530,13 +532,19 @@ class _RhiPreviewPopup(QWidget):
                 presentation_state,
                 adjusted_preview=internal_adjusted_preview,
             )
-        self._video_area.present_video(
-            source,
-            adjustments=adjustments,
-            trim_range_ms=trim_range_ms,
-            adjusted_preview=internal_adjusted_preview,
-            **prepared_options,
-        )
+        if source_open:
+            if not self._video_area.commit_presentation(
+                prepared_options["presentation_state"], preview_natural_start=natural_start,
+            ):
+                raise RuntimeError("The opened preview source has already been retired")
+        else:
+            self._video_area.present_video(
+                source,
+                adjustments=adjustments,
+                trim_range_ms=trim_range_ms,
+                adjusted_preview=internal_adjusted_preview,
+                **prepared_options,
+            )
         # Loading/seek is asynchronous even for an already confirmed request.
         self._video_area.prepare_preview_frame(defer_upload=defer_upload)
         if threaded_preview is not None:
@@ -719,6 +727,8 @@ class PreviewWindow(QWidget):
     """Independent, reusable GPU-first preview with lazy raster compatibility."""
 
     previewClosed = Signal(int)
+    previewSourceLoaded = Signal(int)
+    previewRetryNeedsVerification = Signal(int)
     mediaPresented = Signal(int)
     previewUnavailable = Signal(str)
     playbackUnavailable = Signal(int)
@@ -774,6 +784,10 @@ class PreviewWindow(QWidget):
         self._request_generation = 0
         self._closing_generation = None
         self._prepared: PreparedVideo | None = None
+        self._early_source: ResolvedVideoSource | None = None
+        self._request_is_current: Callable[[int], bool] | None = None
+        self._limited_probe_failures: OrderedDict[tuple, None] = OrderedDict()
+        self._limited_retry_pending: tuple[int, str] | None = None
         self._transaction = None
         self._gpu_failed = False
         self._fallback_attempted = False
@@ -838,9 +852,11 @@ class PreviewWindow(QWidget):
     def show_placeholder(
         self, pixmap, at=None, *, request_generation: int, defer_show: bool = False,
         aspect_ratio_hint: float | None = None,
+        request_is_current: Callable[[int], bool] | None = None,
     ) -> None:
         self._close_timer.stop()
         self._cancel_limited_probe()
+        self._limited_retry_pending = None
         self._deferred_player_load = self._deferred_raster_generation = None
         self._resume_after_decoder_retry = False
         self._stop_animation()
@@ -854,6 +870,8 @@ class PreviewWindow(QWidget):
         self._closing_generation = None
         self._request_generation = int(request_generation)
         self._prepared = self._transaction = None
+        self._early_source = None
+        self._request_is_current = request_is_current
         self._fallback_attempted = self._presented = self._unavailable_reported = False
         self._raster_play_pending = False
         self._activated = not defer_show
@@ -912,6 +930,29 @@ class PreviewWindow(QWidget):
         elif self._prepared is not None:
             self._fallback()
 
+    def open_preview_source(self, source: ResolvedVideoSource, generation: int) -> bool:
+        """Start the local player without selecting or exposing a render surface."""
+        if (
+            generation != self._request_generation or self._closing_generation is not None
+            or self._early_source is not None or self._gpu_failed
+            or (self._threaded_playback is not None and self._threaded_playback.busy)
+            or (source.limited_probe and self._limited_probe_key(source) not in self._limited_probe_failures)
+        ):
+            return False
+        self._early_source = source
+        try:
+            self._ensure_rhi_popup(None)
+            area = self._rhi_popup._video_area
+            area.complete_runtime()
+            area.set_muted(PREVIEW_WINDOW_MUTED)
+            self._using_rhi_popup = True
+            area.begin_load(source.media_path, generation, early_preview=True)
+            return True
+        except Exception:  # noqa: BLE001 - optional speculative initialization
+            logging.getLogger(__name__).exception("Could not open the preview source early")
+            self._stop_media()
+            return False
+
     def prepare_preview(
         self, prepared: PreparedVideo, transaction: DetailRenderTransaction,
         *, speculative: bool = True,
@@ -922,6 +963,12 @@ class PreviewWindow(QWidget):
         ):
             return
         self._prepared, self._transaction = prepared, transaction
+        source = self._early_source
+        if source is not None and (
+            source.media_path != prepared.media_path or source.revision != prepared.source_revision
+        ):
+            self.show_unavailable()
+            return
         if (
             prepared.metadata.rotation_cw is None
             or prepared.metadata.raw_width <= 0
@@ -948,7 +995,10 @@ class PreviewWindow(QWidget):
             self._using_rhi_popup = True
             if not keep_feedback_geometry:
                 self._apply_layout_for_anchor()
-            limited_probe = self._requires_gpu_reveal_barrier and prepared.preview_header_verified
+            limited_probe = (
+                self._early_source is None and self._requires_gpu_reveal_barrier and prepared.preview_header_verified
+                and self._limited_probe_key() not in self._limited_probe_failures
+            )
             self._load_prepared_media(speculative=speculative, limited_probe=limited_probe)
             if self._activated and not self._requires_gpu_reveal_barrier:
                 preview_event("popup_visible", transaction.generation)
@@ -980,11 +1030,12 @@ class PreviewWindow(QWidget):
         for surface in (area.renderer, area.edit_viewer):
             surface._profile_request_generation = transaction.generation
         options = {}
-        if allow_threaded and self._can_use_threaded_playback(prepared, transaction):
+        if self._early_source is not None:
+            options.update(source_open=True, natural_start=metadata.natural_zero_start)
+        elif allow_threaded and self._can_use_threaded_playback(prepared, transaction):
             options["threaded_preview"] = self._resolve_threaded_playback()
         if limited_probe:
             self._limited_probe_generation = transaction.generation
-            self._limited_probe_timer.start()
             options["preview_probe_bytes"] = _LIMITED_PROBE_BYTES
         preview_event("media_prepare_start", transaction.generation)
         popup.prepare_media(
@@ -997,7 +1048,10 @@ class PreviewWindow(QWidget):
             defer_upload=self._parked_preview is not None,
             **options,
         )
-        preview_event("source_set", transaction.generation, backend="gpu")
+        if self._early_source is None:
+            preview_event("source_set", transaction.generation, backend="gpu")
+        if limited_probe and self._limited_probe_generation == transaction.generation:
+            self._limited_probe_timer.start()
         if self._activated:
             self._maybe_start_gpu()
 
@@ -1338,6 +1392,9 @@ class PreviewWindow(QWidget):
             prepared_signal = getattr(popup._video_area, "mediaFramePrepared", None)
             if prepared_signal is not None:
                 prepared_signal.connect(self._popup_callback(popup, "_frame_prepared"))
+            open_signal = getattr(popup._video_area, "previewSourceLoaded", None)
+            if open_signal is not None:
+                open_signal.connect(self._popup_callback(popup, "_early_source_loaded", False))
             if self._requires_gpu_reveal_barrier:
                 popup._video_area.surfaceFrameSubmitted.connect(
                     self._popup_callback(popup, "_on_gpu_content_submitted"))
@@ -1391,6 +1448,13 @@ class PreviewWindow(QWidget):
             if not self._windows_feedback_in_progress():
                 self._apply_layout_for_anchor()
         self._maybe_start_gpu()
+
+    def _early_source_loaded(self, generation: int) -> None:
+        if (
+            generation == self._request_generation and self._early_source is not None
+            and self._closing_generation is None
+        ):
+            self.previewSourceLoaded.emit(generation)
 
     def eventFilter(self, watched, event):
         if watched is self._rhi_popup:
@@ -1512,6 +1576,8 @@ class PreviewWindow(QWidget):
             self._gpu_ready_generation = generation
         if self._feedback_started and not self._animation_complete:
             return
+        if self._request_is_current is not None and not self._request_is_current(generation):
+            return
         first_presentation = not self._presented
         used_parked_popup = self._parked_preview is not None
         self._clear_parked_preview()
@@ -1565,6 +1631,17 @@ class PreviewWindow(QWidget):
         self._fallback()
 
     def _media_failed(self, _path, _message) -> None:
+        if (self._early_source is not None and self._prepared is None and _path == self._early_source.media_path
+                and self._closing_generation is None):
+            source = self._early_source
+            generation = self._request_generation
+
+            def unavailable() -> None:
+                if self._early_source is source and self._request_generation == generation:
+                    self.show_unavailable()
+
+            QTimer.singleShot(0, self, unavailable)
+            return
         if (self._prepared is not None and _path == self._prepared.media_path
                 and self._closing_generation is None):
             generation = self._request_generation
@@ -1581,6 +1658,15 @@ class PreviewWindow(QWidget):
     def _limited_probe_timeout(self) -> None:
         self._retry_limited_probe(self._request_generation, "first_valid_frame_timeout")
 
+    def _limited_probe_key(self, source: ResolvedVideoSource | None = None) -> tuple | None:
+        backend = os.environ.get("QT_MEDIA_BACKEND")
+        if source is not None:
+            return source.media_path, source.revision, qVersion(), backend
+        prepared = self._prepared
+        if prepared is None or prepared.source_revision is None:
+            return None
+        return prepared.media_path, prepared.source_revision, qVersion(), backend
+
     def _retry_limited_probe(self, generation: int, reason: str) -> None:
         if (
             generation != self._limited_probe_generation
@@ -1589,7 +1675,31 @@ class PreviewWindow(QWidget):
             or not self._using_rhi_popup
         ):
             return
+        if self._request_is_current is not None and not self._request_is_current(generation):
+            self._cancel_limited_probe()
+            return
+        key = self._limited_probe_key()
+        if key is not None:
+            self._limited_probe_failures[key] = None
+            self._limited_probe_failures.move_to_end(key)
+            if len(self._limited_probe_failures) > 128:
+                self._limited_probe_failures.popitem(last=False)
+            if self._request_is_current is not None:
+                self._cancel_limited_probe()
+                self._limited_retry_pending = (generation, reason)
+                self._rhi_popup._video_area.stop()
+                self.previewRetryNeedsVerification.emit(generation)
+                return
         self._retry_on_local_player(generation, reason, threaded=False)
+
+    def resume_verified_retry(self, generation: int, prepared: PreparedVideo) -> bool:
+        pending = self._limited_retry_pending
+        if (pending is None or pending[0] != generation or generation != self._request_generation
+                or self._closing_generation is not None or prepared != self._prepared):
+            return False
+        self._limited_retry_pending = None
+        self._retry_on_local_player(generation, pending[1], threaded=False)
+        return True
 
     def _retry_on_local_player(self, generation: int, reason: str, *, threaded: bool) -> None:
         self._cancel_limited_probe()
@@ -1695,6 +1805,8 @@ class PreviewWindow(QWidget):
                 or self._closing_generation is not None
                 or (generation is not None and generation != self._request_generation)):
             return
+        if self._request_is_current is not None and not self._request_is_current(self._request_generation):
+            return
         self._presented = True
         self._first_frame_timer.stop()
         self._placeholder.hide()
@@ -1712,6 +1824,7 @@ class PreviewWindow(QWidget):
         self._using_rhi_popup = False
         self._preparation_unavailable = True
         if not self._activated:
+            self.playbackUnavailable.emit(self._request_generation)
             return
         if self._frame is not None:
             self._frame.hide()
@@ -1809,6 +1922,8 @@ class PreviewWindow(QWidget):
         self._deferred_player_load = self._deferred_raster_generation = None
         if self._threaded_playback is not None:
             self._threaded_playback.stop()
+        if delayed and self._early_source is not None and not self._presented:
+            self._stop_media()
         scheduler = getattr(self, "_legacy_scheduler", None)
         if scheduler is not None:
             scheduler.cancel()
@@ -1913,8 +2028,10 @@ class PreviewWindow(QWidget):
 
     def _stop_media(self, *, keep_popup: bool = False) -> None:
         self._cancel_limited_probe()
+        self._limited_retry_pending = None
         self._invalidate_gpu_reveal()
         self._using_rhi_popup = False
+        self._early_source = None
         self._raster_play_pending = False
         if not keep_popup:
             self._clear_parked_preview()

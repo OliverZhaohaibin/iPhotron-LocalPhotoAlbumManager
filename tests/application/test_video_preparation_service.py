@@ -17,7 +17,7 @@ from iPhoto.application.services.video_preparation_service import (
 )
 from iPhoto.application.services.foreground_activity import ForegroundActivity
 from iPhoto.core.video_metadata import video_metadata_from_probe
-from iPhoto.domain.video_metadata import VideoMetadata
+from iPhoto.domain.video_metadata import FileRevision, VideoMetadata
 from iPhoto.errors import ExternalToolError
 from iPhoto.infrastructure.services.video_metadata_service import FileVideoMetadataService
 from iPhoto.bootstrap.library_edit_service import LibraryEditService
@@ -141,6 +141,71 @@ def test_live_uses_motion_facts_still_sidecar_and_motion_duration(tmp_path):
     assert not prepared.raster_safe
     with pytest.raises(TypeError):
         prepared.adjustments["Crop_Rotate90"] = 0
+
+
+def test_resolved_live_source_precedes_probe_and_rechecks_authoritative_pair(tmp_path, monkeypatch):
+    still, motion = tmp_path / "still.heic", tmp_path / "motion.mov"
+    motion.write_bytes(b"video")
+    paired = {"rel": motion.name}
+    observed = []
+
+    def probe(path):
+        assert path == motion and observed[-1].media_path == motion
+        return _avc_header()
+
+    monkeypatch.setattr(ffmpeg, "probe_media", probe)
+    service = VideoPreparationService(
+        edit=None, metadata=FileVideoMetadataService(), live_partner=lambda _: paired, library_root=tmp_path,
+    )
+    request = VideoPreparationRequest("live", still, tmp_path / "stale.mov", is_live=True)
+    prepared = service.prepare(request, on_source_resolved=observed.append)
+    assert observed[0].adjustment_path == still
+    assert prepared.source_revision == observed[0].revision
+    paired.clear()
+    with pytest.raises(FileNotFoundError):
+        service.verify_source(request, prepared, cancelled=lambda: False)
+
+
+def test_post_open_verification_rejects_replaced_source_and_new_sidecar(tmp_path, monkeypatch):
+    path = tmp_path / "clip.mov"
+    path.write_bytes(b"video")
+    sidecar_path = path.with_suffix(".ipo")
+    edit = Mock()
+    edit.describe_adjustments.return_value = _edit_state(sidecar_path=sidecar_path, sidecar_exists=False)
+    monkeypatch.setattr(ffmpeg, "probe_media", lambda _: _avc_header())
+    service = VideoPreparationService(edit=edit, metadata=FileVideoMetadataService())
+    request = VideoPreparationRequest("clip", path, path)
+    prepared = service.prepare(request, on_source_resolved=lambda _: None)
+    sidecar_path.write_text("{}")
+    with pytest.raises(OSError, match="sidecar changed"):
+        service.verify_source(request, prepared, cancelled=lambda: False)
+    replacement = tmp_path / "replacement.mov"
+    replacement.write_bytes(b"video")
+    import os
+    os.utime(replacement, ns=(path.stat().st_atime_ns, path.stat().st_mtime_ns))
+    replacement.replace(path)
+    with pytest.raises(OSError, match="source changed"):
+        service.verify_source(request, prepared, cancelled=lambda: False)
+
+
+def test_limited_probe_requires_versioned_index_facts_and_front_moov(tmp_path):
+    path = tmp_path / "clip.mov"
+    facts = _avc_header(start_pts=0, start_time="0", pix_fmt="yuv420p", profile="High")
+    facts["format"]["start_time"] = "0"
+    ftyp = pack(">I4s", 8, b"ftyp")
+    moov = pack(">I4s", 8, b"moov")
+    mdat = pack(">I4s", 8, b"mdat")
+    path.write_bytes(ftyp + moov + mdat)
+    adapter = FileVideoMetadataService()
+    original = FileRevision.from_stat(path.stat())
+    assert not adapter.supports_limited_preview_probe(path, original)
+    ffmpeg.remember_indexed_video_facts(path, original, facts)
+    assert adapter.supports_limited_preview_probe(path, original)
+    path.write_bytes(ftyp + mdat + moov + b"changed")
+    changed = FileRevision.from_stat(path.stat())
+    assert not adapter.supports_limited_preview_probe(path, changed)
+    ffmpeg.remember_indexed_video_facts(path, changed, facts)
+    assert not adapter.supports_limited_preview_probe(path, changed)
 
 
 @pytest.mark.parametrize("rotation", [0, 90, 180, 270])

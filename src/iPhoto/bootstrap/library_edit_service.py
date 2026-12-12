@@ -20,6 +20,7 @@ from ..core.adjustment_mapping import (
     video_has_visible_edits,
     video_requires_adjusted_preview,
 )
+from ..domain.video_metadata import FileRevision
 from ..infrastructure.repositories.edit_sidecar_repository import (
     FileSystemEditSidecarRepository,
 )
@@ -93,16 +94,14 @@ class LibraryEditService(EditServicePort):
 
             sidecar_path = sidecar_path_for_asset(normalized)
             try:
-                revision = sidecar_path.stat()
-                sidecar_revision = (revision.st_size, revision.st_mtime_ns)
+                sidecar_revision = FileRevision.from_stat(sidecar_path.stat())
             except FileNotFoundError:
                 pass
         sidecar_exists = self._sidecar_repository.sidecar_exists(normalized)
         raw_adjustments = self._sidecar_repository.read_adjustments(normalized)
         if sidecar_path is not None:
             try:
-                after = sidecar_path.stat()
-                after_revision = (after.st_size, after.st_mtime_ns)
+                after_revision = FileRevision.from_stat(sidecar_path.stat())
             except FileNotFoundError:
                 after_revision = None
             if sidecar_revision != after_revision:

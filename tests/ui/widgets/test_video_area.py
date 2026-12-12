@@ -3190,6 +3190,30 @@ def test_preview_probe_size_is_applied_before_set_source_and_reset_on_retry(qapp
     qapp.processEvents()
 
 
+@pytest.mark.parametrize("trim,natural,expected", [
+    (None, True, []), (None, False, [0]), ((1000, 2500), True, [1000]),
+])
+def test_early_preview_loads_same_source_and_seeks_only_when_priming(qapp, mocker, trim, natural, expected):
+    area = VideoArea(profile_scope="long_press_preview")
+    seeks = mocker.patch.object(area._player, "setPosition", wraps=area._player.setPosition)
+    opened = []
+    area.previewSourceLoaded.connect(opened.append)
+    area.begin_load(Path("clip.mov"), 17, early_preview=True)
+    area._player._media_status = QMediaPlayer.MediaStatus.LoadedMedia
+    area._on_media_status_changed(QMediaPlayer.MediaStatus.LoadedMedia)
+    assert opened == [17]
+    assert not area.is_playing() and not area._accept_video_frames
+    area.commit_presentation(
+        VideoPresentationState(17, {}, trim, False, 0, 64, 64, False), preview_natural_start=natural,
+    )
+    seeks.assert_not_called()
+    area.prepare_preview_frame()
+    assert [call.args[0] for call in seeks.call_args_list] == expected
+    assert area.is_playing()
+    assert len(area._player.source_probe_sizes) == 1
+    area.stop()
+
+
 def test_parked_preview_holds_current_frame_until_upload_is_authorized(qapp, mocker):
     area = VideoArea(profile_scope="long_press_preview")
     area.begin_load(Path("/fake/parked.mov"), 41)

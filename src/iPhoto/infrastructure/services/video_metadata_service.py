@@ -4,14 +4,79 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Callable
 from pathlib import Path
+import stat
+import struct
+import sys
 from typing import Any
 
-from ...domain.video_metadata import VideoMetadata
+from ...domain.video_metadata import FileRevision, VideoMetadata
 from ...errors import ExternalToolError
-from ...utils.ffmpeg import probe_video_metadata, probe_video_preview_header
+from ...utils.ffmpeg import indexed_video_facts, probe_video_metadata, probe_video_preview_header
+
+
+_WINDOWS_RECALL_ON_OPEN = 0x00040000
+_WINDOWS_RECALL_ON_DATA_ACCESS = 0x00400000
 
 
 class FileVideoMetadataService:
+    @staticmethod
+    def identify_source(path: Path) -> tuple[Path, FileRevision, bool]:
+        resolved = path.expanduser().resolve(strict=True)
+        info = resolved.stat()
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("Video source is not a regular file")
+        recall = stat.FILE_ATTRIBUTE_OFFLINE | _WINDOWS_RECALL_ON_OPEN | _WINDOWS_RECALL_ON_DATA_ACCESS
+        can_open = bool(info.st_ino) and not (
+            resolved.drive.startswith("\\\\") or getattr(info, "st_file_attributes", 0) & recall
+        )
+        return resolved, FileRevision.from_stat(info), can_open
+
+    @staticmethod
+    def prepare_resolved(
+        path: Path,
+        revision: FileRevision,
+        hints: Mapping[str, Any],
+        *, cancelled: Callable[[], bool] | None = None,
+    ) -> VideoMetadata:
+        if cancelled is not None and cancelled():
+            raise InterruptedError("Video preparation cancelled")
+        # A legacy Gallery row can disqualify an indexed hint. Only the
+        # scan's full file identity can qualify it.
+        if (
+            sys.platform == "win32"
+            and hints.get("source_mtime_ns", revision.mtime_ns) == revision.mtime_ns
+            and hints.get("bytes", revision.size_bytes) == revision.size_bytes
+        ):
+            facts = indexed_video_facts(path, revision)
+            if (facts is not None and facts.codec and facts.pixel_format
+                    and facts.duration_sec and facts.transfer != "unknown"):
+                return facts
+        return probe_video_metadata(path, revision=revision, cancelled=cancelled)
+
+    @staticmethod
+    def supports_limited_preview_probe(path: Path, revision: FileRevision) -> bool:
+        facts = indexed_video_facts(path, revision)
+        if facts is None or not facts.limited_probe_metadata or path.suffix.lower() not in {".mov", ".mp4"}:
+            return False
+        try:
+            with path.open("rb", buffering=0) as source:
+                for _ in range(16):
+                    offset = source.tell()
+                    header = source.read(8)
+                    if len(header) != 8:
+                        break
+                    size, kind = struct.unpack(">I4s", header)
+                    if size < 8 or kind in {b"mdat", b"moof"}:
+                        break
+                    if kind == b"moov":
+                        return offset + size <= 64 * 1024
+                    if offset + size > 4096:
+                        break
+                    source.seek(offset + size)
+        except OSError:
+            pass
+        return False
+
     def prepare(
         self,
         path: Path,
@@ -20,9 +85,9 @@ class FileVideoMetadataService:
         allow_qt_fallback: bool = False,
         cancelled: Callable[[], bool] | None = None,
     ) -> tuple[Path, int, int, VideoMetadata]:
-        def probe(resolved: Path) -> VideoMetadata:
+        def probe(resolved: Path, revision: FileRevision) -> VideoMetadata:
             try:
-                return probe_video_metadata(resolved, cancelled=cancelled)
+                return self.prepare_resolved(resolved, revision, hints, cancelled=cancelled)
             except (ExternalToolError, ValueError, TypeError):
                 if not allow_qt_fallback:
                     raise
@@ -36,7 +101,7 @@ class FileVideoMetadataService:
         if path.suffix.lower() not in {".mov", ".mp4"}:
             return None
 
-        def probe(resolved: Path) -> VideoMetadata | None:
+        def probe(resolved: Path, _revision: FileRevision) -> VideoMetadata | None:
             try:
                 return probe_video_preview_header(resolved, cancelled=cancelled)
             except ExternalToolError:
@@ -49,29 +114,15 @@ class FileVideoMetadataService:
 
     @staticmethod
     def _prepare_versioned[T](
-        path: Path, probe: Callable[[Path], T],
+        path: Path, probe: Callable[[Path, FileRevision], T],
     ) -> tuple[Path, int, int, T]:
         path = path.expanduser().resolve()
         for _attempt in range(2):
-            before = path.stat()
-            version = (
-                before.st_size,
-                before.st_mtime_ns,
-                before.st_ctime_ns,
-                before.st_dev,
-                before.st_ino,
-            )
+            revision = FileRevision.from_stat(path.stat())
             # Index size/mtime alone cannot prove that a same-size, copy2-style
             # replacement retained the indexed orientation. Probe once per full
             # file identity; the shared cache handles subsequent presses.
-            facts = probe(path)
-            after = path.stat()
-            if version == (
-                after.st_size,
-                after.st_mtime_ns,
-                after.st_ctime_ns,
-                after.st_dev,
-                after.st_ino,
-            ):
-                return path, version[0], version[1], facts
+            facts = probe(path, revision)
+            if revision == FileRevision.from_stat(path.stat()):
+                return path, revision.size_bytes, revision.mtime_ns, facts
         raise OSError("Video changed during metadata preparation")

@@ -5,16 +5,19 @@
 #include <wrl/client.h>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 using Microsoft::WRL::ComPtr;
 
 int main(int argc, char **argv)
 {
-    if (argc < 3 || argc > 4) return 2;
+    if (argc < 3 || argc > 5) return 2;
+    const bool rgb_signature = argc == 5 && std::strcmp(argv[4], "--pixels") == 0;
+    if (argc == 5 && !rgb_signature) return 2;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     const LONG x = std::strtol(argv[1], nullptr, 10);
     const LONG y = std::strtol(argv[2], nullptr, 10);
-    const LONG width = argc == 4 ? std::strtol(argv[3], nullptr, 10) : 1;
+    const LONG width = argc >= 4 ? std::strtol(argv[3], nullptr, 10) : 1;
     if (width <= 0) return 2;
     ComPtr<IDXGIFactory1> factory;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return 3;
@@ -71,7 +74,15 @@ int main(int argc, char **argv)
                 const auto *pixels = static_cast<const unsigned char *>(mapped.pData);
                 const auto *center = pixels + (width / 2) * 4;
                 const double time = double(frame_info.LastPresentTime.QuadPart) / double(frequency.QuadPart);
-                std::printf("%.9f %d %d %d", time, int(center[2]), int(center[1]), int(center[0]));
+                if (rgb_signature) {
+                    std::printf("%.9f %u", time, frame_info.AccumulatedFrames);
+                    for (int i = 0; i < 5; ++i) {
+                        const auto *p = pixels + ((width - 1) * i / 4) * 4;
+                        std::printf(" %d %d %d", int(p[2]), int(p[1]), int(p[0]));
+                    }
+                } else {
+                    std::printf("%.9f %d %d %d", time, int(center[2]), int(center[1]), int(center[0]));
+                }
                 if (argc == 4) {
                     // Track the three synthetic thumbnails through their colored centerline.
                     LONG first[] = {-1, -1, -1}, last[] = {-1, -1, -1};

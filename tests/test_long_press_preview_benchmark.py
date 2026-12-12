@@ -51,6 +51,24 @@ def test_preview_metrics_exclude_hold_threshold_and_separate_stale(tmp_path):
     assert summarize([path])["diagnostics"]["stale_presented"] == 1
 
 
+def test_desktop_latency_uses_verified_present_timestamp_instead_of_writer_time(tmp_path):
+    path = tmp_path / "events.jsonl"
+    _events(path)
+    with path.open("a") as stream:
+        for stage, stamp, details in (
+            ("animation_end", 250, {}),
+            ("video_visible", 260, {}),
+            ("desktop_video_visible", 350, {"present_ms": 272, "clock": "dxgi_last_present"}),
+        ):
+            stream.write("\n" + json.dumps({
+                "stage": "preview_benchmark_" + stage, "generation": 1, "monotonic_ms": stamp, "details": details,
+            }))
+    summary = summarize([path])
+    assert summary["metrics"]["app_extra_wait"]["p95_ms"] == 10
+    assert summary["metrics"]["extra_wait"]["p95_ms"] == 22
+    assert summary["groups"][0]["metrics"]["trigger_to_desktop_video_visible"]["p95_ms"] == 142
+
+
 def test_comparison_retains_category_and_percentiles(tmp_path):
     path = tmp_path / "events.jsonl"
     _events(path)

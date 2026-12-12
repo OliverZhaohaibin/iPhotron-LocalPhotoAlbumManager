@@ -67,6 +67,7 @@ def summarize(paths):
                 })
     values = defaultdict(list)
     categories = defaultdict(lambda: defaultdict(list))
+    groups = defaultdict(lambda: defaultdict(list))
     presentation_samples = defaultdict(int)
     io = defaultdict(int)
     resources = defaultdict(list)
@@ -75,6 +76,8 @@ def summarize(paths):
     fps = []
     playback_fps = defaultdict(list)
     failures = cancelled = decoded_before_trigger = invalid_trim = 0
+    desktop_statuses = defaultdict(int)
+    desktop_early = 0
     for events in samples.values():
         stages = {}
         frames = []
@@ -84,6 +87,8 @@ def summarize(paths):
         is_presented = False
         sample_details = None
         trim_verified = True
+        desktop_visible_ms = None
+        interval_details = defaultdict(list)
         for value in sorted(events, key=lambda v: float(v["monotonic_ms"])):
             stage = value["stage"][len(PREFIX) :]
             stamp = float(value["monotonic_ms"])
@@ -101,13 +106,17 @@ def summarize(paths):
             if stage == "release":
                 released = stamp
             if stage == "gui_prepare":
-                values["gui_prepare"].append(float(details["duration_ms"]))
+                duration = float(details["duration_ms"])
+                values["gui_prepare"].append(duration)
+                interval_details["gui_prepare"].append(duration)
                 for name, count in details.get("io_counts", {}).items():
                     io[name] += int(count)
             if stage == "gui_task":
                 values["gui_event_loop_task"].append(float(details["duration_ms"]))
             if stage == "gui_press":
-                values["gui_press"].append(float(details["duration_ms"]))
+                duration = float(details["duration_ms"])
+                values["gui_press"].append(duration)
+                interval_details["gui_press"].append(duration)
             if stage == "gui_delay":
                 delay = float(details["duration_ms"])
                 values["gui_event_loop_delay"].append(delay)
@@ -118,6 +127,12 @@ def summarize(paths):
                 categories[category]["source_clear"].append(duration)
             if stage.endswith("_end") and isinstance(details.get("duration_ms"), (int, float)):
                 values[stage[:-4]].append(float(details["duration_ms"]))
+                interval_details[stage[:-4]].append(float(details["duration_ms"]))
+            if stage == "desktop_validation":
+                desktop_statuses[str(details.get("status", "unknown"))] += 1
+            if (stage == "desktop_video_visible" and details.get("clock") == "dxgi_last_present"
+                    and isinstance(details.get("present_ms"), (int, float)) and desktop_visible_ms is None):
+                desktop_visible_ms = float(details["present_ms"])
             if stage == "probe":
                 probe_count += 1
                 gui_probes += int(bool(details.get("gui")))
@@ -143,6 +158,7 @@ def summarize(paths):
             ("media_load", "source_set", "media_loaded"),
             ("metadata_prepare", "metadata_prepare_start", "metadata_ready"),
             ("trigger_to_video_visible", "trigger", "video_visible"),
+            ("app_extra_wait", "animation_end", "video_visible"),
             ("release_to_resources_released", "release", "resources_released"),
             ("release_to_media_resources_released", "release", "media_resources_released"),
         ):
@@ -150,6 +166,16 @@ def summarize(paths):
                 elapsed = stages[end] - stages[start]
                 values[name].append(elapsed)
                 categories[category][name].append(elapsed)
+                interval_details[name].append(elapsed)
+        if (desktop_visible_ms is not None and stages.get("press", float("inf")) <= desktop_visible_ms
+                <= stages.get("release", -float("inf")) and "animation_end" in stages and "trigger" in stages):
+            elapsed = desktop_visible_ms - stages["animation_end"]
+            desktop_early += int(elapsed < 0)
+            for name, duration in (("extra_wait", max(0, elapsed)),
+                                   ("trigger_to_desktop_video_visible", desktop_visible_ms - stages["trigger"])):
+                values[name].append(duration)
+                categories[category][name].append(duration)
+                interval_details[name].append(duration)
         if "source_set" in stages and "trigger" in stages and "decoded_frame" in stages:
             overlap = max(0, min(stages["trigger"], stages["decoded_frame"]) - stages["source_set"])
             values["pretrigger_media_preparation"].append(overlap)
@@ -170,6 +196,8 @@ def summarize(paths):
                     cancelled += 1
             if sample_details.get("scenario") != "cancel":
                 group = _presentation_group(sample_details)
+                for name, timings in interval_details.items():
+                    groups[group][name].extend(timings)
                 first_presentation = min(
                     stages.get("gpu_presented", float("inf")),
                     stages.get("raster_presented", float("inf")),
@@ -205,6 +233,11 @@ def summarize(paths):
             dict(category=category, cache_group=cache_group, platform=platform, count=count)
             for (category, cache_group, platform), count in sorted(presentation_samples.items())
         ],
+        groups=[
+            dict(category=category, cache_group=cache_group, platform=platform,
+                 metrics={name: metric(samples) for name, samples in sorted(timings.items())})
+            for (category, cache_group, platform), timings in sorted(groups.items())
+        ],
         diagnostics=dict(
             gui_io=dict(io),
             ffprobe_calls=probe_count,
@@ -216,6 +249,8 @@ def summarize(paths):
             cancelled=cancelled,
             decoded_before_trigger=decoded_before_trigger,
             invalid_trim_presentations=invalid_trim,
+            desktop_validation=dict(desktop_statuses),
+            desktop_early_presentations=desktop_early,
             fps=dict(count=len(fps), p50=_percentile(fps, 0.5), p95=_percentile(fps, 0.95)),
             playback_fps={
                 k: dict(count=len(v), p50=_percentile(v, 0.5), p95=_percentile(v, 0.95))
@@ -251,6 +286,7 @@ def validate(summary, runtime=None, minimum_samples=30):
         stale_presented=d["stale_presented"] == 0,
         failed=d["failed"] == 0,
         trim_verified=d.get("invalid_trim_presentations", 0) == 0,
+        desktop_reveal_order=d.get("desktop_early_presentations", 0) == 0,
     )
     if runtime is not None:
         checks["native_packaged_evidence"] = bool(runtime.get("performance_evidence"))
@@ -277,7 +313,7 @@ def compare(baseline, candidate):
         for name, current in metrics.items():
             previous = baseline.get("categories", {}).get(category, {}).get(name, {})
             result[category][name] = {}
-            for field in ("p50_ms", "p95_ms", "p99_ms"):
+            for field in ("p50_ms", "p95_ms", "p99_ms", "max_ms"):
                 before, after = previous.get(field), current.get(field)
                 result[category][name][field] = dict(
                     baseline=before,
@@ -292,7 +328,7 @@ def compare(baseline, candidate):
 
 
 def _manifest(path):
-    data = json.loads(path.read_text())
+    data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data.get("samples"), list) or not data["samples"]:
         raise ValueError("manifest requires samples")
     for item in data["samples"]:
@@ -300,6 +336,18 @@ def _manifest(path):
             relative = Path(str(value))
             if relative.is_absolute() or ".." in relative.parts:
                 raise ValueError("sample paths must remain inside the corpus")
+        probe = item.get("desktop_probe")
+        if probe is not None:
+            region = probe.get("region") if isinstance(probe, dict) else None
+            if (not isinstance(region, list) or len(region) != 3
+                    or not all(type(value) is int for value in region) or not 5 <= region[2] <= 4096):
+                raise ValueError("desktop_probe.region requires physical x, y, and scanline width")
+            signature = probe.get("video_rgb")
+            if signature is not None and (
+                not isinstance(signature, list) or len(signature) != 15
+                or not all(type(value) is int and 0 <= value <= 255 for value in signature)
+            ):
+                raise ValueError("desktop_probe.video_rgb requires five RGB pixel triples")
     return data
 
 
@@ -332,10 +380,13 @@ def collect(args):
                     "repetitions": args.repetitions,
                     "hold_ms": args.hold_ms,
                     "capture_frames": args.capture_frames,
+                    "desktop_timestamp_exe": str(args.desktop_timestamp_exe.resolve(strict=True))
+                    if getattr(args, "desktop_timestamp_exe", None) is not None else None,
                 }
             )
         )
         env = os.environ.copy()
+        env.setdefault("IPHOTO_LOG_DIR", str(output / "application-logs"))
         env.update(
             IPHOTO_DETAIL_PROFILE="1",
             IPHOTO_DETAIL_PROFILE_PATH=str(events),
@@ -434,6 +485,7 @@ def main(argv=None):
     run.add_argument("--repetitions", type=int, default=30)
     run.add_argument("--hold-ms", type=int, default=2500)
     run.add_argument("--capture-frames", action="store_true", help="functional visual checks only; invalidates formal performance evidence")
+    run.add_argument("--desktop-timestamp-exe", type=Path, help="optional DXGI helper for manifest desktop_probe samples")
     run.add_argument("--timeout-seconds", type=int, default=1800)
     run.add_argument("--commit", default="unknown")
     run.add_argument("--variant", choices=("baseline", "a", "b", "c", "final"), default="final")

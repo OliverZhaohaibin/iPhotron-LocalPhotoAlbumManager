@@ -1,11 +1,13 @@
 import logging
 import mimetypes
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
 
 from iPhoto.application.interfaces import IMetadataProvider
 from iPhoto.core.raw_processor import RAW_EXTENSIONS
+from iPhoto.domain.video_metadata import FileRevision
 from iPhoto.io.metadata import read_image_meta_with_exiftool, read_video_meta
 from iPhoto.people import initial_face_status
 from iPhoto.utils.exiftool import get_metadata_batch
@@ -74,7 +76,10 @@ class ExifToolMetadataProvider(IMetadataProvider):
             # We pass raw_metadata as override to avoid calling exiftool again
             processed_meta = read_image_meta_with_exiftool(file_path, raw_metadata)
         elif suffix in self._VIDEO_EXTENSIONS:
-            processed_meta = read_video_meta(file_path, raw_metadata)
+            processed_meta = read_video_meta(
+                file_path, raw_metadata,
+                index_revision=FileRevision.from_stat(stat) if sys.platform == "win32" else None,
+            )
 
         # Merge processed metadata into row
         for key, value in processed_meta.items():

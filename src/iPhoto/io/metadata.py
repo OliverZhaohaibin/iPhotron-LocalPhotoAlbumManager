@@ -7,10 +7,11 @@ from typing import Any, Dict, Optional
 
 from iPhoto.core.raw_processor import is_raw_extension
 
+from ..domain.video_metadata import FileRevision
 from ..errors import ExternalToolError
 from ..utils.deps import load_pillow
 from ..utils.exiftool import get_metadata_batch
-from ..utils.ffmpeg import probe_media
+from ..utils.ffmpeg import probe_media, remember_indexed_video_facts
 from ..utils.logging import get_logger
 from .metadata_extractors import (
     _coerce_decimal,
@@ -279,7 +280,9 @@ def read_image_meta(path: Path) -> Dict[str, Any]:
     return read_image_meta_with_exiftool(path, metadata_block)
 
 
-def read_video_meta(path: Path, metadata: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def read_video_meta(
+    path: Path, metadata: Optional[Dict[str, Any]] = None, *, index_revision: FileRevision | None = None,
+) -> Dict[str, Any]:
     """Return metadata for a video file, enriching it with ExifTool payloads."""
 
     info = _empty_media_info()
@@ -404,6 +407,8 @@ def read_video_meta(path: Path, metadata: Optional[Dict[str, Any]] = None) -> Di
         ffprobe_meta = probe_media(path)
     except ExternalToolError:
         return info
+    if index_revision is not None:
+        remember_indexed_video_facts(path, index_revision, ffprobe_meta)
 
     fmt = ffprobe_meta.get("format", {}) if isinstance(ffprobe_meta, dict) else {}
     duration = fmt.get("duration") if isinstance(fmt, dict) else None

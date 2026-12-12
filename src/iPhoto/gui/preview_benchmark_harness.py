@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import os
 import platform
+import subprocess
 import sys
 import threading
 import time
 import weakref
+from collections import deque
 from pathlib import Path
 
 from PySide6.QtCore import QStandardPaths, QAbstractEventDispatcher, QEvent, QObject, QPointF, QTimer, Qt, qVersion
@@ -83,6 +85,112 @@ def _weak_method(method):
     return lambda: method
 
 
+def match_desktop_video(frames, signature, *, reveal_ms: float, tolerance: int = 8):
+    """Verify a distinguishable first desktop frame, or explain the missing observation."""
+    def matches(rgb):
+        return all(abs(value - expected) <= tolerance for value, expected in zip(rgb, signature, strict=True))
+
+    before = [rgb for stamp, _, rgb in frames if stamp < reveal_ms - 1]
+    if not before:
+        return "no_pre_reveal_pixels", None
+    if any(matches(rgb) for rgb in before):
+        return "no_distinct_pre_reveal_pixels", None
+    observed_before = set(before)
+    for stamp, accumulated, rgb in frames:
+        if stamp < reveal_ms - 1:
+            continue
+        if matches(rgb):
+            return ("verified", stamp) if accumulated == 1 else ("coalesced_frames", None)
+        if rgb not in observed_before:
+            return "different_frame_seen_first", None
+    return "video_signature_missing", None
+
+
+class _DesktopScanline:
+    def __init__(self, executable: str, region: tuple[int, int, int], diagnostics: Path):
+        self.frames = deque(maxlen=256)
+        self._lock = threading.Lock()
+        self.ready = threading.Event()
+        with diagnostics.open("wb") as diagnostics_file:
+            self.process = subprocess.Popen(
+                [executable, *map(str, region), "--pixels"], stdout=subprocess.PIPE,
+                stderr=diagnostics_file, creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        self.reader = threading.Thread(target=self._read, name="preview-benchmark-desktop", daemon=True)
+        self.reader.start()
+
+    def _read(self):
+        for line in self.process.stdout:
+            parts = line.split()
+            if len(parts) != 17:
+                continue
+            try:
+                frame = float(parts[0]) * 1000, int(parts[1]), tuple(map(int, parts[2:]))
+            except ValueError:
+                continue
+            with self._lock:
+                self.frames.append(frame)
+            self.ready.set()
+
+    def between(self, start_ms, end_ms):
+        with self._lock:
+            return [frame for frame in self.frames if start_ms <= frame[0] <= end_ms]
+
+    def close(self):
+        if self.process.poll() is None:
+            self.process.kill()
+        self.process.wait(timeout=3)
+        self.reader.join(timeout=1)
+        self.process.stdout.close()
+
+
+def _native_window_rect(window):
+    from ctypes import byref, windll
+    from ctypes.wintypes import HWND, RECT
+
+    handle = window.windowHandle()
+    rect = RECT()
+    if handle is not None and windll.user32.GetWindowRect(HWND(int(handle.winId())), byref(rect)):
+        return rect.left, rect.top, rect.right, rect.bottom
+    return None
+
+
+def _windows_process_sampler():
+    import ctypes
+    from ctypes import wintypes
+
+    class MemoryCounters(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("faults", wintypes.DWORD)] + [
+            (name, ctypes.c_size_t) for name in (
+                "peak_working_set", "working_set", "peak_paged_pool", "paged_pool",
+                "peak_nonpaged_pool", "nonpaged_pool", "pagefile", "peak_pagefile",
+            )
+        ]
+
+    kernel = ctypes.windll.kernel32
+    handle = wintypes.HANDLE(-1)
+    memory = MemoryCounters()
+    memory.size = ctypes.sizeof(memory)
+    counts = (ctypes.c_ulonglong * 6)()
+    handles = wintypes.DWORD()
+    previous_cpu, previous_time = time.process_time(), time.monotonic()
+
+    def sample():
+        nonlocal previous_cpu, previous_time
+        cpu, wall = time.process_time(), time.monotonic()
+        values = {"cpu_percent": 100 * (cpu - previous_cpu) / max(wall - previous_time, 1e-6)}
+        previous_cpu, previous_time = cpu, wall
+        if kernel.K32GetProcessMemoryInfo(handle, ctypes.byref(memory), memory.size):
+            values["rss_bytes"] = memory.working_set
+        if kernel.GetProcessHandleCount(handle, ctypes.byref(handles)):
+            values["handles"] = handles.value
+        if kernel.GetProcessIoCounters(handle, ctypes.byref(counts)):
+            values["io_read_bytes"], values["io_write_bytes"] = counts[3], counts[4]
+        return values
+
+    return sample
+
+
 class PreviewBenchmarkHarness(QObject):
     def __init__(self, app, runtime, plan_path, metadata_path):
         super().__init__(runtime)
@@ -123,6 +231,10 @@ class PreviewBenchmarkHarness(QObject):
         self._press_attempts = 0
         self._input_started = False
         self._cursor_ready_target = None
+        self._desktop = None
+        self._press_ms = self._reveal_ms = None
+        self._opacity_request_ms = None
+        self._desktop_rect = None
         self.app.aboutToQuit.connect(self._unexpected_quit)
 
     def start(self):
@@ -198,14 +310,25 @@ class PreviewBenchmarkHarness(QObject):
         original_probe = ffmpeg.probe_media
 
         def probe(*args, **kwargs):
-            event(
-                "probe", self.generation, gui=threading.current_thread() is threading.main_thread(),
-                header_only=not kwargs.get("find_stream_info", True),
-            )
-            return original_probe(*args, **kwargs)
+            generation = self.generation
+            header_only = not kwargs.get("find_stream_info", True)
+            event("probe", generation, gui=threading.current_thread() is threading.main_thread(), header_only=header_only)
+            started = time.perf_counter()
+            try:
+                return original_probe(*args, **kwargs)
+            finally:
+                stage = "ffprobe_header_end" if header_only else "ffprobe_full_end"
+                event(stage, generation, duration_ms=(time.perf_counter() - started) * 1000)
 
         ffmpeg.probe_media = probe
         self.restores.append(lambda: setattr(ffmpeg, "probe_media", original_probe))
+        from iPhoto.bootstrap.library_edit_service import LibraryEditService
+
+        for owner, name, stage in (
+            (ffmpeg, "_probe_video_metadata_pyav", "pyav_probe_end"),
+            (LibraryEditService, "describe_adjustments", "sidecar_end"),
+        ):
+            self._time_observed_call(owner, name, stage)
         resolver_ref = _weak_method(self.controller._resolve_preview_window)
         owner_ref = weakref.ref(self)
 
@@ -259,6 +382,20 @@ class PreviewBenchmarkHarness(QObject):
         dispatcher.awake.connect(self._awake)
         dispatcher.aboutToBlock.connect(self._blocked)
 
+    def _time_observed_call(self, owner, name, stage):
+        original = getattr(owner, name)
+
+        def timed(*args, **kwargs):
+            generation = self.generation
+            started = time.perf_counter()
+            try:
+                return original(*args, **kwargs)
+            finally:
+                event(stage, generation, duration_ms=(time.perf_counter() - started) * 1000)
+
+        setattr(owner, name, timed)
+        self.restores.append(lambda: setattr(owner, name, original))
+
     def _gesture_cancelled(self):
         if self.active is None or not self._input_started:
             return
@@ -280,6 +417,18 @@ class PreviewBenchmarkHarness(QObject):
             return
         self.connected_areas.add(area)
         owner_ref, area_ref = _weak(self), _weak(area)
+        if getattr(self, "plan", {}).get("desktop_timestamp_exe"):
+            opacity_ref = _weak_method(popup.setWindowOpacity)
+
+            def set_opacity(value):
+                owner, callback = owner_ref(), opacity_ref()
+                if callback is None:
+                    return
+                if value == 1.0 and owner is not None and owner._desktop is not None and owner._input_started:
+                    owner._opacity_request_ms = time.perf_counter() * 1000
+                return callback(value)
+
+            popup.setWindowOpacity = set_opacity
         begin_ref = _weak_method(area.begin_load)
 
         def load(*args, **kwargs):
@@ -382,6 +531,10 @@ class PreviewBenchmarkHarness(QObject):
         if generation != window._request_generation:
             return
         if getattr(window, "_using_rhi_popup", False):
+            if self._desktop is not None or (sys.platform == "win32" and self.plan.get("capture_frames")):
+                self._reveal_ms = self._opacity_request_ms or time.perf_counter() * 1000
+                self._desktop_rect = _native_window_rect(window._rhi_popup)
+                event("desktop_popup_rect", self.generation, rect=self._desktop_rect)
             area = window._rhi_popup._video_area
             frame = getattr(area, "_last_presented_video_frame", None)
             if isinstance(frame, PreviewNv12Frame) or (frame is not None and frame.isValid()):
@@ -502,6 +655,9 @@ class PreviewBenchmarkHarness(QObject):
         self._intermediate = bool(self._switch_queue)
         self._press_attempts = 0
         self._input_started = False
+        self._press_ms = self._reveal_ms = None
+        self._opacity_request_ms = None
+        self._desktop_rect = None
         self._current_path = path
         self._cursor_ready_target = None
         self.index = self.grid.model().index(int(row), 0)
@@ -511,11 +667,33 @@ class PreviewBenchmarkHarness(QObject):
 
             ffmpeg._probe_video_rotation_info_cached.cache_clear()
             ffmpeg._probe_video_header_cached.cache_clear()
+            clear_indexed = getattr(ffmpeg, "clear_indexed_video_facts", None)
+            if clear_indexed is not None:
+                clear_indexed()
+        self._start_desktop(item)
         self.timeout.start(15000 + self.hold_ms)
         QTimer.singleShot(50, self._press)
 
+    def _start_desktop(self, item):
+        config = item.get("desktop_probe")
+        executable = self.plan.get("desktop_timestamp_exe")
+        if sys.platform != "win32" or not executable or config is None:
+            return
+        try:
+            self._desktop = _DesktopScanline(
+                executable, tuple(config["region"]), self.metadata_path.parent / f"dxgi-{self.generation:04d}.log",
+            )
+        except OSError:
+            event("desktop_validation", self.generation, status="helper_unavailable")
+
     def _press(self):
         if self.active is None:
+            return
+        probe = self._desktop
+        if (probe is not None and not probe.ready.is_set() and probe.process.poll() is None
+                and self._press_attempts < 20):
+            self._press_attempts += 1
+            QTimer.singleShot(50, self._press)
             return
         rect = self.grid.visualRect(self.index)
         actual = self.index.data(Roles.ABS) if self.index.isValid() else None
@@ -557,6 +735,7 @@ class PreviewBenchmarkHarness(QObject):
             event("rapid_press", self.generation)
         self._input_started = True
         started = time.perf_counter()
+        self._press_ms = started * 1000
         self.in_trigger = True
         try:
             self._mouse(QEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton)
@@ -662,9 +841,41 @@ class PreviewBenchmarkHarness(QObject):
                 image.save(str(self.metadata_path.parent / f"frame-{self.generation:04d}.png"))
         if not self.presented:
             event("cancellation", self.generation)
+        released_ms = time.perf_counter() * 1000
         event("release", self.generation)
         self._mouse(QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton)
+        self._finish_desktop(released_ms)
         QTimer.singleShot(200, self._after_close)
+
+    def _finish_desktop(self, released_ms: float):
+        probe, self._desktop = self._desktop, None
+        if probe is None:
+            return
+        try:
+            if not probe.ready.is_set():
+                event("desktop_validation", self.generation, status="helper_no_frames", exit_code=probe.process.poll())
+                return
+            if self._reveal_ms is None or self._press_ms is None or self._desktop_rect is None:
+                event("desktop_validation", self.generation, status="no_gpu_reveal")
+                return
+            config = self.active["desktop_probe"]
+            left, y, width = config["region"]
+            window_left, top, right, bottom = self._desktop_rect
+            if not (window_left <= left and left + width <= right and top <= y < bottom):
+                event("desktop_validation", self.generation, status="region_outside_preview")
+                return
+            frames = probe.between(self._press_ms, released_ms)
+            if "video_rgb" not in config:
+                around_reveal = [(round(stamp - self._reveal_ms, 3), accumulated, rgb)
+                                 for stamp, accumulated, rgb in frames if abs(stamp - self._reveal_ms) < 120]
+                event("desktop_calibration", self.generation, samples=around_reveal)
+                return
+            status, stamp = match_desktop_video(frames, config["video_rgb"], reveal_ms=self._reveal_ms)
+            event("desktop_validation", self.generation, status=status)
+            if stamp is not None:
+                event("desktop_video_visible", self.generation, present_ms=stamp, clock="dxgi_last_present")
+        finally:
+            probe.close()
 
     def _after_close(self):
         if self._finishing or self.active is None:
@@ -772,29 +983,30 @@ class PreviewBenchmarkHarness(QObject):
         try:
             import psutil
         except ImportError:
-            self.resource_support = False
+            sample = _windows_process_sampler() if sys.platform == "win32" else None
+        else:
+            process = psutil.Process()
+            process.cpu_percent(None)
+
+            def sample():
+                try:
+                    return dict(
+                        rss_bytes=process.memory_info().rss,
+                        cpu_percent=process.cpu_percent(None),
+                        threads=process.num_threads(),
+                        handles=process.num_handles() if hasattr(process, "num_handles") else process.num_fds(),
+                    )
+                except (psutil.Error, OSError):
+                    return {}
+        self.resource_support = sample is not None
+        if sample is None:
             return
-        self.resource_support = True
-        process = psutil.Process()
-        process.cpu_percent(None)
 
         def collect():
             while not self._stop.wait(0.25):
                 generation = self.generation
                 if self.active is not None:
-                    try:
-                        event(
-                            "resource",
-                            generation,
-                            rss_bytes=process.memory_info().rss,
-                            cpu_percent=process.cpu_percent(None),
-                            threads=process.num_threads(),
-                            handles=process.num_handles()
-                            if hasattr(process, "num_handles")
-                            else process.num_fds(),
-                        )
-                    except (psutil.Error, OSError):
-                        pass
+                    event("resource", generation, **sample())
 
         self.resource_thread = threading.Thread(
             target=collect, name="preview-benchmark-resources", daemon=True
@@ -808,6 +1020,9 @@ class PreviewBenchmarkHarness(QObject):
         self._stop.set()
         self._heartbeat.stop()
         self.timeout.stop()
+        if self._desktop is not None:
+            self._desktop.close()
+            self._desktop = None
         self.controller.close_preview(False)
         for restore in reversed(self.restores):
             restore()
@@ -823,6 +1038,7 @@ class PreviewBenchmarkHarness(QObject):
             commit=os.environ.get("IPHOTO_PREVIEW_BENCHMARK_COMMIT", "unknown"),
             platform=sys.platform,
             machine=platform.machine(),
+            os_version=platform.version(),
             python=platform.python_version(),
             qt=qVersion(),
             graphics_backend=self.backend,
@@ -833,6 +1049,7 @@ class PreviewBenchmarkHarness(QObject):
             packaged=packaged,
             performance_evidence=(
                 result == "complete" and native and packaged and not self.plan.get("capture_frames", False)
+                and not self.plan.get("desktop_timestamp_exe")
             ),
             qt_program_cache_test_mode=QStandardPaths.isTestModeEnabled(),
             qt_program_cache_root=QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericCacheLocation),
@@ -840,6 +1057,7 @@ class PreviewBenchmarkHarness(QObject):
             threaded_preview=os.environ.get("IPHOTO_WINDOWS_THREADED_PREVIEW") == "1",
             variant=os.environ.get("IPHOTO_PREVIEW_BENCHMARK_VARIANT", "final"),
             frame_captures=bool(self.plan.get("capture_frames", False)),
+            desktop_timestamp=bool(self.plan.get("desktop_timestamp_exe")),
             resource_metrics=getattr(self, "resource_support", False),
             gpu_utilization="not_collected",
             samples=getattr(self, "samples", []),

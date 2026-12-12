@@ -16,6 +16,7 @@ from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QRect, QSi
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QWheelEvent
 from PySide6.QtWidgets import QApplication, QWidget
 
+from iPhoto.domain.video_metadata import FileRevision
 from iPhoto.gui.ui.widgets.preview_window import (
     PreviewWindow,
     _RHI_PREVIEW_SHADOW_PADDING,
@@ -579,6 +580,26 @@ def test_limited_preview_probe_retries_once_for_the_current_press(qapp, windows_
         assert "preview_probe_bytes" not in popup.prepare_media.call_args.kwargs
 
 
+def test_versioned_limited_probe_retires_before_revalidation_and_retry(windows_preview):
+    window, popup, prepared = windows_preview
+    popup.prepare_media = Mock()
+    popup._video_area.stop = Mock()
+    requested = Mock()
+    window.previewRetryNeedsVerification.connect(requested)
+    window._request_is_current = lambda generation: generation == 1
+    prepared = replace(prepared, preview_header_verified=True, source_revision=FileRevision(42, 99, 100, 1, 2))
+    window.prepare_preview(prepared, _transaction(prepared))
+    window._limited_probe_timeout()
+    popup._video_area.stop.assert_called_once()
+    requested.assert_called_once_with(1)
+    assert popup.prepare_media.call_count == 1
+    assert not window.resume_verified_retry(2, prepared)
+    assert window.resume_verified_retry(1, prepared)
+    assert popup.prepare_media.call_count == 2
+    assert "preview_probe_bytes" not in popup.prepare_media.call_args.kwargs
+    assert not window.resume_verified_retry(1, prepared)
+
+
 def test_next_preview_waits_for_the_threaded_source_to_clear(qapp, windows_preview):
     window, popup, prepared = windows_preview
     popup.prepare_media = Mock()
@@ -665,6 +686,16 @@ def test_windows_reveal_waits_for_current_content_and_later_composition(qapp, wi
     presented.assert_called_once_with(1)
     _submit_and_compose(qapp, area, 1, 9)
     presented.assert_called_once_with(1)
+
+
+def test_windows_composition_cannot_reveal_an_invalidated_library_request(qapp, windows_preview):
+    window, popup, _prepared = windows_preview
+    presented = Mock()
+    window.mediaPresented.connect(presented)
+    window._request_is_current = lambda _generation: False
+    _submit_and_compose(qapp, popup._video_area, 1, 7)
+    assert popup.windowOpacity() == 0.0
+    presented.assert_not_called()
 
 
 def test_windows_new_request_expires_queued_old_reveal(qapp, windows_preview):

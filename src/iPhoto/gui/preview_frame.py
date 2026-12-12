@@ -11,6 +11,19 @@ if TYPE_CHECKING:
     from PySide6.QtMultimedia import QVideoFrame, QVideoFrameFormat
 
 
+def copy_video_plane(source: memoryview, byte_count: int) -> QByteArray:
+    """Copy a mapped plane into upload-owned storage before the frame is unmapped."""
+    owned = QByteArray()
+    owned.resize(byte_count)
+    try:
+        with memoryview(owned) as destination:
+            destination[:] = source[:byte_count]
+    except (BufferError, TypeError, ValueError):
+        # Older bindings may expose QByteArray's buffer as read-only.
+        return QByteArray(bytes(source[:byte_count]))
+    return owned
+
+
 @dataclass(frozen=True, slots=True)
 class PreviewNv12Frame:
     format: QVideoFrameFormat

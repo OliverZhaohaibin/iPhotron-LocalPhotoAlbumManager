@@ -204,6 +204,7 @@ class VideoArea(QWidget):
     firstFrameReady = Signal()
     mediaFirstFrameReady = Signal(int)
     mediaFramePrepared = Signal(int)
+    previewSourceLoaded = Signal(int)
     surfaceFrameSubmitted = Signal(int, int)
     surfaceInvalidated = Signal(int, int)
     surfaceCompositionSubmitted = Signal()
@@ -231,6 +232,8 @@ class VideoArea(QWidget):
         self._preview_activated = False
         self._preview_upload_deferred = False
         self._preview_decoder_started = False
+        self._early_preview_source = False
+        self._preview_natural_start = False
         self._preview_probe_bytes = 0
         self._threaded_preview = None
         self._preview_first_valid_generation = None
@@ -626,7 +629,7 @@ class VideoArea(QWidget):
         self._renderer.update()
         self.update()
 
-    def set_trim_range_ms(self, trim_in_ms: int, trim_out_ms: int) -> None:
+    def set_trim_range_ms(self, trim_in_ms: int, trim_out_ms: int, *, seek: bool = True) -> None:
         """Update the active in/out points in milliseconds."""
 
         self._restart_from_trim_in_on_play = False
@@ -645,6 +648,8 @@ class VideoArea(QWidget):
         else:
             self._trim_in_ms = max(int(trim_in_ms), 0)
             self._trim_out_ms = max(int(trim_out_ms), self._trim_in_ms)
+        if not seek:
+            return
         current_pos = self._player.position()
         clamped_pos = current_pos
         if current_pos < self._trim_in_ms:
@@ -961,7 +966,7 @@ class VideoArea(QWidget):
 
     def begin_load(
         self, path: Path, request_generation: int, *, adjusted_preview: bool = False,
-        preview_probe_bytes: int = 0, threaded_preview=None,
+        preview_probe_bytes: int = 0, threaded_preview=None, early_preview: bool = False,
     ) -> int:
         """Set the source on the GUI thread and return its media generation."""
 
@@ -980,6 +985,7 @@ class VideoArea(QWidget):
             if callable(suppress):
                 suppress(next_media_generation)
         media_generation = self._begin_media_generation()
+        self._early_preview_source = early_preview
         self._threaded_preview = threaded_preview
         self._detach_video_output()
         if sys.platform == "darwin" and prev_source is not None:
@@ -1003,7 +1009,8 @@ class VideoArea(QWidget):
             previous_duration_ms if prev_source == path else 0
         )
         self._current_adjustments = {}
-        self.set_adjusted_preview_enabled(adjusted_preview)
+        if not early_preview:
+            self.set_adjusted_preview_enabled(adjusted_preview)
         self._edit_viewer.set_adjustments({})
         self._edit_viewer.set_video_source_rotation(0)
         self._renderer.set_user_rotate90_steps(0)
@@ -1038,10 +1045,13 @@ class VideoArea(QWidget):
             media_type="video",
             suffix=path.suffix.lower(),
             probe_bytes=preview_probe_bytes,
+            media_generation=media_generation,
+            early=early_preview,
+            duration_ms=(time.perf_counter() - set_source_started) * 1000,
         )
         return media_generation
 
-    def commit_presentation(self, state: VideoPresentationState) -> bool:
+    def commit_presentation(self, state: VideoPresentationState, *, preview_natural_start: bool = False) -> bool:
         """Apply prepared metadata and begin accepting current video frames."""
 
         if int(state.generation) != self._detail_request_generation:
@@ -1075,13 +1085,19 @@ class VideoArea(QWidget):
             if self._container_rotation_cw in (90, 270):
                 width, height = height, width
             self.displaySizeChanged.emit(QSizeF(float(width), float(height)))
+        if self._early_preview_source:
+            self._preview_natural_start = preview_natural_start and state.trim_range_ms is None
         if state.trim_range_ms is not None:
-            self.set_trim_range_ms(*state.trim_range_ms)
+            if self._early_preview_source:
+                self.set_trim_range_ms(*state.trim_range_ms, seek=False)
+            else:
+                self.set_trim_range_ms(*state.trim_range_ms)
         if self._threaded_preview is None:
             duration_ms = self._pending_previous_duration_ms or self._player.duration()
             if duration_ms > 0:
                 self._on_duration_changed(duration_ms)
-            self._player.setPosition(self._trim_in_ms if self._trim_in_ms > 0 else 0)
+            if not self._early_preview_source:
+                self._player.setPosition(self._trim_in_ms if self._trim_in_ms > 0 else 0)
         self._pending_previous_duration_ms = 0
         self._accept_video_frames = True
         self._presentation_committed = True
@@ -1176,7 +1192,14 @@ class VideoArea(QWidget):
                     return
                 if self.is_muted():
                     self._player.setActiveAudioTrack(-1)
-            self._player.setPosition(self._trim_in_ms)
+            natural_start = self._preview_natural_start and self._player.position() == 0
+            if not natural_start:
+                self._player.setPosition(self._trim_in_ms)
+            if self._early_preview_source:
+                self._emit_profile_event(
+                    "initial_seek", generation=self._detail_request_generation,
+                    media_generation=self._media_generation, skipped=natural_start, position_ms=self._trim_in_ms,
+                )
             self._player.play()
 
     def activate_preview_playback(self) -> None:
@@ -1291,6 +1314,8 @@ class VideoArea(QWidget):
         self._retire_video_frame_delivery()
         self._preview_notified_generation = None
         self._preview_decoder_started = False
+        self._early_preview_source = False
+        self._preview_natural_start = False
         self._preview_priming_generation = None
         self._preview_primed = False
         self._preview_activated = False
@@ -1793,7 +1818,7 @@ class VideoArea(QWidget):
                 self._trim_in_ms = clamped_in
                 self._trim_out_ms = clamped_out
                 current_pos = self._player.position()
-                if current_pos > self._trim_out_ms:
+                if current_pos > self._trim_out_ms and (not self._early_preview_source or self._preview_decoder_started):
                     self._player.setPosition(self._trim_out_ms)
         self._player_bar.set_duration(duration)
         self.durationChanged.emit(duration)
@@ -1825,8 +1850,12 @@ class VideoArea(QWidget):
         )
         if event_generation != self._media_generation:
             return
-        if status == QMediaPlayer.MediaStatus.LoadedMedia:
-            self._emit_profile_event("media_loaded", generation=self._detail_request_generation)
+        if status == QMediaPlayer.MediaStatus.LoadedMedia and self._current_source is not None:
+            self._emit_profile_event(
+                "media_loaded", generation=self._detail_request_generation, media_generation=event_generation,
+            )
+            if self._early_preview_source and self._player.mediaStatus() == status:
+                self.previewSourceLoaded.emit(self._detail_request_generation)
             self._start_preview_decoder()
         if status == QMediaPlayer.MediaStatus.EndOfMedia:
             if not self._end_detection_is_armed(event_generation):

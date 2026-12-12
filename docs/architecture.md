@@ -949,23 +949,25 @@ When ffprobe cannot inspect the source, bundled PyAV can read the track and its
 display matrix from the first decoded frame on the same worker. Preview still
 requires verified orientation. Detail retains its Qt-frame fallback if both
 probes fail.
-Windows long-press preparation can read only the container header of a standalone
-MOV or MP4 with no edit sidecar. The header must identify a single playable AVC
-track with square pixels, usable geometry and duration, quarter-turn orientation,
-and known SDR transfer. Header results have their own cache with the same full
-file identity as the ordinary probe. Incomplete headers, Live Photos and edited
-assets use the ordinary probe and fallback. If an edit sidecar appears during
-the header probe, preparation resolves its state against the full metadata.
+Windows scan workers can publish facts from their existing FFprobe result into a
+bounded process-local cache. The normal preview probe consumes these facts only
+after matching the canonical path and full file identity. Older index rows still
+provide layout hints and receive on-demand metadata preparation. The scan does
+not publish new media payloads or widen Gallery projections.
 
 The preview chooses GPU first, with native-video rendering for simple media and
 adjusted rendering where edits require it. macOS retains its single adjusted
 surface and rebuilds an independent popup shell for profile transitions. Each
 popup prepares final QRhi parents before its own native show; MainWindow's
 pre-show contract is unchanged. Mouse press creates the preview transaction and
-starts worker metadata preparation. The prepared snapshot starts one hidden,
-muted Qt Multimedia session without waiting for the 130 ms threshold. LoadedMedia
-marks the point when trim positioning is applied. Frames wholly outside the trim
-range are rejected, and the first eligible frame pauses speculative playback.
+starts worker metadata preparation. On native Windows OpenGL, a resolved local
+file identity can open the same hidden Qt Multimedia session while the worker
+continues probing and loading edits. Live Photo resolves the motion asset through
+the session and keeps the still's edit sidecar. Both `LoadedMedia` and prepared
+state must arrive before a worker rechecks the file, pairing and sidecar versions.
+The widget commits state after this recheck and positions a trimmed source once.
+A verified natural zero start can omit the initial seek. Frames wholly outside
+the trim range are rejected, and the first eligible frame pauses speculative playback.
 Confirmation promotes that same source/sink generation rather than
 loading it again. The retained frame stays paused through the thumbnail animation
 and resumes when the GPU handoff reveals it. Raster compatibility waits until
@@ -975,12 +977,13 @@ release retains the existing 150 ms close delay. Cached source-revision changes,
 invalidation of the pressed row, model resets, library epochs and session
 replacement retire the request.
 
-On Windows a verified preview header enables a 64 KiB Qt FFmpeg probe. A
-load failure, missing track, or one second without an eligible frame allows one
-retry with the default probe. It belongs to the same gesture and keeps the
-thumbnail visible through the handoff. Release cancels the retry. Muted Windows
-previews disable the audio track before playback, and trace source clear
-independently from the close delay.
+Windows uses the normal Qt probe by default. The limited-probe experiment is
+restricted to unedited standalone MP4/MOV with versioned, validated SDR AVC facts
+and a bounded check for a front-loaded index. Its 64 KiB probe may retry once with
+normal settings after load failure, a missing track, or one second without an
+eligible frame. The old source retires first. A bounded, process-local record
+keeps that version on the normal route for subsequent presses. Release cancels
+the retry. Muted Windows previews disable the audio track before playback.
 While the left button is held, Windows hover changes from the preview tools
 keep the confirmed gesture active. Dragging off the tile still cancels it.
 During a video or Live Photo press, Gallery keeps the tile in place when Qt

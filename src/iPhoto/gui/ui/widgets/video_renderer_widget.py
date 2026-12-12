@@ -53,7 +53,7 @@ from PySide6.QtWidgets import QRhiWidget, QWidget
 
 from iPhoto.gui.shader_data import shader_bytes
 from iPhoto.gui.detail_profile import emit_detail_event
-from iPhoto.gui.preview_frame import PreviewNv12Frame
+from iPhoto.gui.preview_frame import PreviewNv12Frame, copy_video_plane
 
 QVideoFrame = None  # type: ignore[assignment, misc]
 QVideoFrameFormat = None  # type: ignore[assignment, misc]
@@ -1090,7 +1090,9 @@ class VideoRendererWidget(QRhiWidget):
 
         Returns ``True`` on success.
         """
-        if not frame.map(QVideoFrame.MapMode.ReadOnly):
+        with render_stage(self, "video_frame_map"):
+            mapped = frame.map(QVideoFrame.MapMode.ReadOnly)
+        if not mapped:
             _log.debug("Failed to map video frame for reading")
             return False
 
@@ -1116,7 +1118,14 @@ class VideoRendererWidget(QRhiWidget):
             if min(strides) <= 0 or y_plane is None or uv_plane is None:
                 _log.debug("Biplanar frame has invalid stride or null data")
                 return False
-            planes = (bytes(y_plane[:strides[0] * h]), bytes(uv_plane[:strides[1] * (h // 2)]))
+            y_size, uv_size = strides[0] * h, strides[1] * (h // 2)
+            if len(y_plane) < y_size or len(uv_plane) < uv_size:
+                return False
+            with render_stage(self, "video_plane_copy"):
+                if sys.platform == "win32" and getattr(self, "_profile_scope", None) == "long_press_preview":
+                    planes = (copy_video_plane(y_plane, y_size), copy_video_plane(uv_plane, uv_size))
+                else:
+                    planes = (bytes(y_plane[:y_size]), bytes(uv_plane[:uv_size]))
             return self._upload_biplanar_planes(rhi, ru, fmt, planes, strides)
 
         finally:
@@ -1136,8 +1145,9 @@ class VideoRendererWidget(QRhiWidget):
             if texture is None or texture.pixelSize() != size or texture.format() != pixel_format:
                 if texture is not None:
                     texture.destroy()
-                texture = rhi.newTexture(pixel_format, size)
-                texture.create()
+                with render_stage(self, "video_plane_texture_allocate"):
+                    texture = rhi.newTexture(pixel_format, size)
+                    texture.create()
                 setattr(self, attr, texture)
                 textures_changed = True
         self._tex_y_fmt, self._tex_uv_fmt = y_format, uv_format

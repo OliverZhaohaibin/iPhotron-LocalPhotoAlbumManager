@@ -10,7 +10,7 @@ from types import MappingProxyType
 from typing import Any
 
 from ..ports.media import EditServicePort, VideoMetadataPort
-from ...domain.video_metadata import SDR_VIDEO_TRANSFERS, VideoMetadata
+from ...domain.video_metadata import FileRevision, SDR_VIDEO_TRANSFERS, VideoMetadata
 
 
 def _frozen(values: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -46,10 +46,20 @@ class VideoPreparationRequest:
     allow_qt_metadata_fallback: bool = False
     duration_hint: float | None = None
     prefer_preview_header: bool = False
+    try_limited_preview_probe: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "info", _frozen(self.info))
         object.__setattr__(self, "adjustments", _frozen(self.adjustments))
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedVideoSource:
+    asset_id: str
+    media_path: Path
+    adjustment_path: Path
+    revision: FileRevision
+    limited_probe: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,8 +75,9 @@ class PreparedVideo:
     adjusted_preview: bool
     has_visible_edits: bool
     sidecar_path: Path | None = None
-    sidecar_revision: tuple[int, int] | None = None
+    sidecar_revision: FileRevision | None = None
     preview_header_verified: bool = False
+    source_revision: FileRevision | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "adjustments", _frozen(self.adjustments))
@@ -106,24 +117,50 @@ class VideoPreparationService:
     def close(self) -> None:
         self._closed.set()
 
+    def _media_path(self, request: VideoPreparationRequest, *, verify_pair: bool) -> Path:
+        path = request.media_path
+        if request.is_live and (path is None or verify_pair) and self._live_partner is not None:
+            row = self._live_partner(request.asset_id)
+            path = None
+            if row and row.get("rel") and self._library_root is not None:
+                path = self._library_root / str(row["rel"])
+        if path is None:
+            raise FileNotFoundError("Live Photo motion is unavailable")
+        return path
+
+    def verify_source(
+        self, request: VideoPreparationRequest, prepared: PreparedVideo, *, cancelled: Callable[[], bool],
+    ) -> None:
+        """Revalidate the file and sidecar after Qt has opened the speculative source."""
+        if self._closed.is_set() or cancelled():
+            raise InterruptedError("Video preparation cancelled")
+        path = self._media_path(request, verify_pair=True)
+        resolved, revision, _ = self._metadata.identify_source(path)
+        if resolved != prepared.media_path or revision != prepared.source_revision:
+            raise OSError("Video source changed during preview preparation")
+        if prepared.sidecar_path is not None:
+            try:
+                _, sidecar_revision, _ = self._metadata.identify_source(prepared.sidecar_path)
+            except FileNotFoundError:
+                sidecar_revision = None
+            if sidecar_revision != prepared.sidecar_revision:
+                raise OSError("Edit sidecar changed during preview preparation")
+        if self._closed.is_set() or cancelled():
+            raise InterruptedError("Video preparation cancelled")
+
     def prepare(
         self,
         request: VideoPreparationRequest,
         *,
         cancelled: Callable[[], bool] = lambda: False,
+        on_source_resolved: Callable[[ResolvedVideoSource], None] | None = None,
     ) -> PreparedVideo:
         def check() -> None:
             if self._closed.is_set() or cancelled():
                 raise InterruptedError("Video preparation cancelled")
 
         check()
-        path = request.media_path
-        if path is None and request.is_live and self._live_partner is not None:
-            row = self._live_partner(request.asset_id)
-            if row and row.get("rel") and self._library_root is not None:
-                path = self._library_root / str(row["rel"])
-        if path is None:
-            raise FileNotFoundError("Live Photo motion is unavailable")
+        path = self._media_path(request, verify_pair=on_source_resolved is not None)
         # A Live Photo's Gallery row describes HEIC/JPEG geometry, not its MOV.
         hints = {} if request.is_live else request.info
         options = {"allow_qt_fallback": True} if request.allow_qt_metadata_fallback else {}
@@ -136,15 +173,35 @@ class VideoPreparationService:
         visible = bool(adjustments) or trim is not None
         persisted_edits = self._edit if request.use_persisted_edits else None
         header = None
+        limited_verified = False
+        source_revision = None
         if (
-            request.prefer_preview_header
+            on_source_resolved is None
+            and request.prefer_preview_header
             and not request.is_live
             and not request.allow_qt_metadata_fallback
             and not (visible or adjusted)
             and (persisted_edits is None or not persisted_edits.sidecar_exists(request.adjustment_path))
         ):
             header = self._metadata.prepare_preview_header(path, cancelled=is_cancelled)
-        resolved_path, size, mtime_ns, metadata = header or self._metadata.prepare(path, hints, **options)
+        if on_source_resolved is None:
+            resolved_path, size, mtime_ns, metadata = header or self._metadata.prepare(path, hints, **options)
+        else:
+            resolved_path, source_revision, can_open = self._metadata.identify_source(path)
+            check()
+            limited_verified = (
+                can_open and request.try_limited_preview_probe and not request.is_live
+                and not (visible or adjusted)
+                and self._metadata.supports_limited_preview_probe(resolved_path, source_revision)
+                and (persisted_edits is None or not persisted_edits.sidecar_exists(request.adjustment_path))
+            )
+            check()
+            if can_open:
+                on_source_resolved(ResolvedVideoSource(
+                    request.asset_id, resolved_path, request.adjustment_path, source_revision, limited_verified,
+                ))
+            metadata = self._metadata.prepare_resolved(resolved_path, source_revision, hints, cancelled=is_cancelled)
+            size, mtime_ns = source_revision.size_bytes, source_revision.mtime_ns
         check()
         sidecar_path = sidecar_revision = None
         if persisted_edits is not None:
@@ -158,6 +215,8 @@ class VideoPreparationService:
                 )
 
             state = describe_edits()
+            if state.sidecar_exists:
+                limited_verified = False
             if header is not None and state.sidecar_exists:
                 # The sidecar appeared while the container header was being read.
                 header = None
@@ -172,7 +231,7 @@ class VideoPreparationService:
             adjustments = state.resolved_adjustments if adjusted else state.raw_adjustments
             sidecar_path, sidecar_revision = state.sidecar_path, state.sidecar_revision
         check()
-        return PreparedVideo(
+        result = PreparedVideo(
             request.asset_id,
             resolved_path,
             request.adjustment_path,
@@ -185,5 +244,10 @@ class VideoPreparationService:
             visible,
             sidecar_path,
             sidecar_revision,
-            preview_header_verified=header is not None,
+            preview_header_verified=header is not None or limited_verified,
+            source_revision=source_revision,
         )
+        if source_revision is not None:
+            # Also cover a resolved notification whose playback route was declined.
+            self.verify_source(request, result, cancelled=is_cancelled)
+        return result

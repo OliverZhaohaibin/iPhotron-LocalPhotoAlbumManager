@@ -69,6 +69,23 @@ def video_metadata_from_probe(meta: Mapping, *, header_only: bool = False) -> Vi
         duration = duration if math.isfinite(duration) and duration > 0 else None
     except (TypeError, ValueError):
         duration = None
+    codec = stream.get("codec_name")
+    try:
+        # Leave edit-list offsets, missing timestamps, and other containers on
+        # the explicit seek path. Qt positions alone cannot prove this origin.
+        natural_zero_start = (
+            "mov" in str(format_info.get("format_name", "")).split(",")
+            and codec == "h264" and stream.get("codec_tag_string") == "avc1"
+            and sum(
+                isinstance(track, Mapping) and track.get("codec_type") == "video"
+                and not (track.get("disposition") or {}).get("attached_pic")
+                for track in meta["streams"]
+            ) == 1
+            and float(format_info["start_time"]) == float(stream["start_time"]) == 0
+            and int(stream["start_pts"]) == 0
+        )
+    except (KeyError, TypeError, ValueError, OverflowError):
+        natural_zero_start = False
     return VideoMetadata(
         clockwise,
         width,
@@ -76,6 +93,10 @@ def video_metadata_from_probe(meta: Mapping, *, header_only: bool = False) -> Vi
         clockwise == 180 and apple,
         duration,
         str(stream.get("color_transfer") or "unknown").lower(),
+        codec,
+        stream.get("profile"),
+        stream.get("pix_fmt"),
+        natural_zero_start,
     )
 
 

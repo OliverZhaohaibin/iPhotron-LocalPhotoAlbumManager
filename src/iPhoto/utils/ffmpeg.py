@@ -8,12 +8,14 @@ import os
 import struct
 import subprocess
 import time
+from collections import OrderedDict
+from dataclasses import replace
 from functools import lru_cache
 from threading import Lock, local
 from contextlib import contextmanager
 
 from ..core.video_metadata import video_metadata_from_preview_header, video_metadata_from_probe
-from ..domain.video_metadata import VideoMetadata
+from ..domain.video_metadata import FileRevision, VideoMetadata
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Sequence, TYPE_CHECKING
 
@@ -42,6 +44,7 @@ _LINUX_180_HINT_CACHE: dict[str, tuple[_VideoProbeKey, bool]] = {}
 _PROBE_LOCK = Lock()
 _PROBE_CONTEXT = local()
 _PROBE_INFLIGHT: dict[_VideoProbeKey, tuple[Lock, int]] = {}
+_INDEXED_VIDEO_FACTS: OrderedDict[_VideoProbeKey, VideoMetadata] = OrderedDict()
 _OPTIONAL_MODULE_UNSET = object()
 av: Any = _OPTIONAL_MODULE_UNSET
 cv2: Any = _OPTIONAL_MODULE_UNSET
@@ -524,12 +527,49 @@ def _probe_video_rotation_cache_key(source: Path) -> _VideoProbeKey | None:
     except OSError:
         return None
 
-    mtime_ns = getattr(stat, "st_mtime_ns", None)
-    if mtime_ns is None:
-        mtime_ns = int(stat.st_mtime * 1_000_000_000)
-    return (str(resolved), int(mtime_ns), int(stat.st_size),
-            int(getattr(stat, "st_ctime_ns", 0) or 0), int(getattr(stat, "st_dev", 0) or 0),
-            int(getattr(stat, "st_ino", 0) or 0))
+    return _video_probe_key(resolved, FileRevision.from_stat(stat))
+
+
+def _video_probe_key(path: Path, revision: FileRevision) -> _VideoProbeKey:
+    return (str(path), revision.mtime_ns, revision.size_bytes, revision.ctime_ns, revision.device, revision.inode)
+
+
+def remember_indexed_video_facts(source: Path, revision: FileRevision, ffprobe_result: dict) -> None:
+    """Publish facts from a scan's existing probe, only for the version it inspected."""
+    try:
+        path = source.resolve(strict=True)
+        if not revision.inode or FileRevision.from_stat(path.stat()) != revision:
+            return
+        facts = video_metadata_from_probe(ffprobe_result)
+    except (OSError, ValueError, TypeError, OverflowError):
+        return
+    if facts.natural_zero_start and facts.pixel_format in {"yuv420p", "nv12"}:
+        try:
+            if video_metadata_from_preview_header(ffprobe_result) is not None:
+                facts = replace(facts, limited_probe_metadata=True)
+        except (ValueError, TypeError, OverflowError):
+            pass
+    key = _video_probe_key(path, revision)
+    with _PROBE_LOCK:
+        _INDEXED_VIDEO_FACTS[key] = facts
+        _INDEXED_VIDEO_FACTS.move_to_end(key)
+        if len(_INDEXED_VIDEO_FACTS) > 512:
+            _INDEXED_VIDEO_FACTS.popitem(last=False)
+
+
+def indexed_video_facts(path: Path, revision: FileRevision) -> VideoMetadata | None:
+    key = _video_probe_key(path, revision)
+    with _PROBE_LOCK:
+        facts = _INDEXED_VIDEO_FACTS.get(key)
+        if facts is not None:
+            _INDEXED_VIDEO_FACTS.move_to_end(key)
+        return facts
+
+
+def clear_indexed_video_facts() -> None:
+    """Reset the process-local facts for a benchmarked metadata miss."""
+    with _PROBE_LOCK:
+        _INDEXED_VIDEO_FACTS.clear()
 
 
 @contextmanager
@@ -656,7 +696,9 @@ def _probe_video_rotation_info_cached(
     return _probe_video_metadata_uncached(Path(resolved_path))
 
 
-def probe_video_metadata(source: Path, *, cancelled: Callable[[], bool] | None = None) -> VideoMetadata:
+def probe_video_metadata(
+    source: Path, *, cancelled: Callable[[], bool] | None = None, revision: FileRevision | None = None,
+) -> VideoMetadata:
     """Probe versioned container facts once, including concurrent Detail/preview requests.
 
     This API performs stat/probe I/O and belongs exclusively on worker threads.
@@ -664,6 +706,7 @@ def probe_video_metadata(source: Path, *, cancelled: Callable[[], bool] | None =
     """
     key, result = _probe_versioned_video(
         source, _probe_video_metadata_uncached, _probe_video_rotation_info_cached, cancelled,
+        key=_video_probe_key(source, revision) if revision is not None else None,
     )
     if key is not None:
         with _PROBE_LOCK:
@@ -703,8 +746,10 @@ def _probe_versioned_video[T](
     uncached: Callable[[Path], T],
     cached: Callable[..., T],
     cancelled: Callable[[], bool] | None,
+    *, key: _VideoProbeKey | None = None,
 ) -> tuple[_VideoProbeKey | None, T]:
-    key = _probe_video_rotation_cache_key(source)
+    if key is None:
+        key = _probe_video_rotation_cache_key(source)
     previous_cancelled = getattr(_PROBE_CONTEXT, "cancelled", None)
     try:
         if key is None:

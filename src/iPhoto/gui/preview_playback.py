@@ -77,8 +77,10 @@ class _Decoder(QObject):
         self._serial, self._generation = serial, generation
         self._started = self._primed = self._playing = self._failed = False
         try:
+            started = time.perf_counter()
             self._player = player = QMediaPlayer(self)
             self._sink = sink = QVideoSink(self)
+            preview_event("threaded_runtime_create_end", generation, duration_ms=(time.perf_counter() - started) * 1000)
             sink.videoFrameChanged.connect(
                 lambda frame: self._accept_frame(serial, frame), Qt.ConnectionType.DirectConnection,
             )
@@ -147,6 +149,7 @@ class _Decoder(QObject):
             preview_event(
                 "first_frame_copy", self._generation,
                 duration_ms=(time.perf_counter() - started) * 1000.0,
+                staged_bytes=sum(plane.size() for plane in copied.planes),
             )
         if self._outgoing.offer(serial, copied, replace=not first):
             self.frame_ready.emit()

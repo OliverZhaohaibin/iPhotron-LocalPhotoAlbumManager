@@ -1,6 +1,7 @@
 """Private benchmark ablations; normal desktop use always enables the final path."""
 
 import os
+import sys
 
 
 def preview_variant() -> str:
@@ -22,3 +23,18 @@ def immediate_feedback_enabled() -> bool:
 
 def cached_programs_enabled() -> bool:
     return preview_variant() in {"b", "final"}
+
+
+def windows_early_source_enabled() -> bool:
+    if (
+        sys.platform != "win32"
+        or os.environ.get("IPHOTO_WINDOWS_PREVIEW_EARLY_SOURCE", "1") == "0"
+        or os.environ.get("IPHOTO_WINDOWS_THREADED_PREVIEW", "0") == "1"
+        or os.environ.get("IPHOTO_PREVIEW_BACKEND", "auto").lower() == "raster"
+        or not speculative_media_enabled()
+    ):
+        return False
+    from PySide6.QtGui import QGuiApplication
+    from .render_backend import selected_rhi_backend_name
+
+    return QGuiApplication.platformName() == "windows" and selected_rhi_backend_name() == "opengl"

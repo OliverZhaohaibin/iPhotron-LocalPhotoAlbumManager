@@ -4,7 +4,7 @@ from unittest.mock import Mock
 import pytest
 from PySide6.QtCore import QObject, Signal
 
-from iPhoto.gui.preview_benchmark_harness import PreviewBenchmarkHarness, _native_gpu_preview_run
+from iPhoto.gui.preview_benchmark_harness import PreviewBenchmarkHarness, _native_gpu_preview_run, match_desktop_video
 
 
 class _Area(QObject):
@@ -30,6 +30,8 @@ def test_current_harness_waits_for_window_reveal_instead_of_content_submission()
         connected_areas=set(),
         _first_frame=Mock(),
         _frame=Mock(),
+        _desktop=None,
+        plan={},
     )
     PreviewBenchmarkHarness._observe_area(harness, window)
     area.mediaFirstFrameReady.emit(4)
@@ -40,6 +42,19 @@ def test_current_harness_waits_for_window_reveal_instead_of_content_submission()
     harness._first_frame.assert_called_once_with(area)
     area.surfaceFrameSubmitted.emit(4, 7)
     harness._frame.assert_called_once_with(area, 7)
+
+
+def test_desktop_video_requires_distinguishable_pixels_and_an_uncoalesced_sample():
+    thumbnail, first, unknown = (24,) * 15, (125,) * 15, (60,) * 15
+    thumbnail_frame = (110.0, 1, thumbnail)
+    assert match_desktop_video([thumbnail_frame, (130, 1, first)], first, reveal_ms=120) == ("verified", 130)
+    assert match_desktop_video([thumbnail_frame, (130, 2, first)], first, reveal_ms=120) == ("coalesced_frames", None)
+    assert match_desktop_video([(110, 1, first), (130, 1, first)], first, reveal_ms=120) == (
+        "no_distinct_pre_reveal_pixels", None,
+    )
+    assert match_desktop_video([thumbnail_frame, (130, 1, unknown), (140, 1, first)], first, reveal_ms=120) == (
+        "different_frame_seen_first", None,
+    )
 
 
 def test_harness_keeps_older_baseline_first_frame_observation():

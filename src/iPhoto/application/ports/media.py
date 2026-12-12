@@ -8,23 +8,41 @@ from pathlib import Path
 from typing import Any, Protocol, TYPE_CHECKING
 from collections.abc import Mapping
 
-from ...domain.video_metadata import VideoMetadata
+from ...domain.video_metadata import FileRevision, VideoMetadata
 
 if TYPE_CHECKING:
-    from ..services.video_preparation_service import PreparedVideo, VideoPreparationRequest
+    from ..services.video_preparation_service import PreparedVideo, ResolvedVideoSource, VideoPreparationRequest
 
 
 class VideoPreparationPort(Protocol):
     def prepare(
         self, request: VideoPreparationRequest, *, cancelled: Callable[[], bool] = lambda: False,
+        on_source_resolved: Callable[[ResolvedVideoSource], None] | None = None,
     ) -> PreparedVideo:
         """Prepare immutable video state through the bound session on a worker."""
+
+    def verify_source(
+        self, request: VideoPreparationRequest, prepared: PreparedVideo, *, cancelled: Callable[[], bool],
+    ) -> None:
+        """Recheck an opened preview source and its edit version on a worker."""
 
     def close(self) -> None:
         """Reject preparation after the owning session closes."""
 
 
 class VideoMetadataPort(Protocol):
+    def identify_source(self, path: Path) -> tuple[Path, FileRevision, bool]:
+        """Return canonical file identity and whether it is safe to open speculatively."""
+
+    def prepare_resolved(
+        self, path: Path, revision: FileRevision, hints: Mapping[str, Any],
+        *, cancelled: Callable[[], bool] | None = None,
+    ) -> VideoMetadata:
+        """Read facts for the already resolved source version."""
+
+    def supports_limited_preview_probe(self, path: Path, revision: FileRevision) -> bool:
+        """Check known format facts and the bounded front of a local MP4/MOV."""
+
     def prepare(
         self, path: Path, hints: Mapping[str, Any],
         *, allow_qt_fallback: bool = False,
@@ -138,7 +156,7 @@ class EditRenderingState:
     trim_range_ms: tuple[int, int] | None
     effective_duration_sec: float | None
     sidecar_path: Path | None = None
-    sidecar_revision: tuple[int, int] | None = None
+    sidecar_revision: FileRevision | None = None
 
 
 @dataclass(frozen=True)

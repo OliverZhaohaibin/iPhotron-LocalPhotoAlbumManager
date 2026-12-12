@@ -6,6 +6,7 @@ from functools import partial
 from pathlib import Path
 import time
 from typing import TYPE_CHECKING, Callable
+from weakref import WeakMethod
 
 from PySide6.QtCore import QMetaObject, QModelIndex, QPersistentModelIndex, QObject, QRect, Signal, Slot
 from PySide6.QtGui import QImage, QPixmap
@@ -13,11 +14,12 @@ from PySide6.QtGui import QImage, QPixmap
 from ....application.ports import EditServicePort
 from ....application.services.video_preparation_service import (
     PreparedVideo,
+    ResolvedVideoSource,
     VideoPreparationRequest,
 )
 from ...detail_pipeline import AssetSourceIdentity, DetailRenderTransaction
 from ...detail_render_coordinator import DetailRenderCoordinator
-from ...preview_policy import speculative_media_enabled
+from ...preview_policy import speculative_media_enabled, windows_early_source_enabled
 from ...preview_preparation import PreviewPreparationScheduler, PreviewToken, preview_event
 from ..models.proxy_mapping import map_to_root_source
 from ..models.roles import Roles
@@ -51,11 +53,16 @@ class PreviewController(QObject):
         self._scheduler = scheduler or PreviewPreparationScheduler(self)
         self._scheduler.ready.connect(self._prepared_ready)
         self._scheduler.failed.connect(self._preparation_failed)
+        self._scheduler.source_resolved.connect(self._source_resolved)
+        self._scheduler.verified.connect(self._verified_ready)
         self.transactions = DetailRenderCoordinator(self)
         self._generation = 0
         self._token: PreviewToken | None = None
         self._request: VideoPreparationRequest | None = None
         self._prepared: PreparedVideo | None = None
+        self._early_source: ResolvedVideoSource | None = None
+        self._early_loaded = False
+        self._awaiting_verification: PreparedVideo | None = None
         self._preparation_error = None
         self._session = None
         self._triggered = False
@@ -141,6 +148,8 @@ class PreviewController(QObject):
         self._token = PreviewToken(self._library_epoch_getter(), self._generation, request.asset_id)
         self._session = self._session_getter() if self._session_getter else None
         self._prepared = None
+        self._early_source = self._awaiting_verification = None
+        self._early_loaded = False
         self._preparation_error = None
         self._triggered = self._released = False
         self._window_generation = self._media_prepared_generation = None
@@ -159,7 +168,10 @@ class PreviewController(QObject):
         self.transactions.mark_preparing(self._generation)
         preview_event("press", self._generation)
         if self._session is not None:
-            self._scheduler.request(self._token, request, self._session.media_preparation, foreground=False)
+            self._scheduler.request(
+                self._token, request, self._session.media_preparation, foreground=False,
+                early_source=windows_early_source_enabled(),
+            )
 
     @staticmethod
     def _cached_thumbnail(index: QModelIndex) -> QPixmap | None:
@@ -254,8 +266,48 @@ class PreviewController(QObject):
             duration_ms=(time.perf_counter() - started) * 1000,
         )
 
+    def _source_resolved(self, token: PreviewToken, source: ResolvedVideoSource) -> None:
+        if not self._is_current(token) or self._early_source is not None or self._prepared is not None:
+            return
+        if source.asset_id != token.asset_id or source.adjustment_path != self._request.adjustment_path:
+            return
+        window = self._begin_window_request()
+        self._early_source = source
+        if not window.open_preview_source(source, token.request_generation):
+            self._early_source = None
+
+    def _source_loaded(self, generation: int) -> None:
+        token = self._token
+        if (token is not None and token.request_generation == generation
+                and self._early_source is not None and self._is_current(token)):
+            self._early_loaded = True
+            self._verify_open_source(token)
+
+    def _verify_open_source(self, token: PreviewToken) -> None:
+        if self._early_loaded and self._awaiting_verification is not None:
+            prepared, self._awaiting_verification = self._awaiting_verification, None
+            self._scheduler.verify(
+                token, self._request, self._session.media_preparation, prepared, foreground=self._triggered,
+            )
+
     def _prepared_ready(self, token: PreviewToken, prepared: PreparedVideo) -> None:
         if not self._is_current(token):
+            return
+        source = self._early_source
+        if source is not None:
+            if source.media_path != prepared.media_path or source.revision != prepared.source_revision:
+                self._preparation_failed(token, OSError("Video source changed while opening"))
+                return
+            self._awaiting_verification = prepared
+            self._verify_open_source(token)
+            return
+        self._verified_ready(token, prepared)
+
+    def _verified_ready(self, token: PreviewToken, prepared: PreparedVideo) -> None:
+        if not self._is_current(token):
+            return
+        if (self._media_prepared_generation == token.request_generation and self._preview_window is not None
+                and self._preview_window.resume_verified_retry(token.request_generation, prepared)):
             return
         self._prepared = prepared
         if self._triggered or speculative_media_enabled():
@@ -293,12 +345,23 @@ class PreviewController(QObject):
         window = self._resolve_preview_window()
         if self._window_generation != self._generation:
             self._window_generation = self._generation
+            validate = WeakMethod(self._window_request_is_current)
+
+            def request_is_current(generation: int) -> bool:
+                check = validate()
+                return check is not None and check(generation)
+
             window.show_placeholder(
                 self._thumbnail, self._anchor,
                 request_generation=self._generation, defer_show=True,
                 aspect_ratio_hint=self._indexed_video_aspect(self._request),
+                request_is_current=request_is_current,
             )
         return window
+
+    def _window_request_is_current(self, generation: int) -> bool:
+        token = self._token
+        return token is not None and token.request_generation == generation and self._is_current(token)
 
     def _preparation_failed(self, token, error) -> None:
         if not self._is_current(token):
@@ -306,6 +369,8 @@ class PreviewController(QObject):
         if not self._triggered:
             self._prepared = None
             self._preparation_error = error
+            if self._early_source is not None:
+                self._preview_window.show_unavailable()
             return
         self.transactions.mark_failed(token.request_generation, message=type(error).__name__)
         self._resolve_preview_window().show_unavailable()
@@ -320,10 +385,22 @@ class PreviewController(QObject):
             self._preview_window.destroyed.connect(self._window_destroyed)
             self._preview_window.previewClosed.connect(self._window_closed)
             self._preview_window.mediaPresented.connect(self._media_presented)
+            if hasattr(self._preview_window, "previewSourceLoaded"):
+                self._preview_window.previewSourceLoaded.connect(self._source_loaded)
+            if hasattr(self._preview_window, "previewRetryNeedsVerification"):
+                self._preview_window.previewRetryNeedsVerification.connect(self._verify_retry_source)
             self._preview_window.previewUnavailable.connect(self.previewUnavailable.emit)
             self._preview_window.playbackUnavailable.connect(self._playback_failed)
             self._window_bound = True
         return self._preview_window
+
+    def _verify_retry_source(self, generation: int) -> None:
+        token = self._token
+        if (token is not None and generation == token.request_generation
+                and self._prepared is not None and self._is_current(token)):
+            self._scheduler.verify(
+                token, self._request, self._session.media_preparation, self._prepared, foreground=self._triggered,
+            )
 
     def _window_destroyed(self, *_args) -> None:
         self._scheduler.cancel()
@@ -341,6 +418,9 @@ class PreviewController(QObject):
     def _playback_failed(self, generation: int) -> None:
         if self._token is not None and generation == self._token.request_generation:
             self._scheduler.cancel()
+            if not self._triggered:
+                self._prepared = self._awaiting_verification = None
+                return
             self._released = True
             preview_event("playback_unavailable", generation)
             self.transactions.mark_failed(generation, message="preview_playback_unavailable")
@@ -374,6 +454,8 @@ class PreviewController(QObject):
         self._model_connections = ()
         self._token = None
         self._prepared = None
+        self._early_source = self._awaiting_verification = None
+        self._early_loaded = False
         self._pressed_index = None
         self._triggered = False
         self._release_activity()

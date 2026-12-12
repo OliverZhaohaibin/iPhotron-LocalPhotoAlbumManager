@@ -4,6 +4,33 @@ This protocol measures the production Gallery gesture, not a second media player
 The supported graphics contract remains Metal on macOS and OpenGL QRhi on
 Windows/Linux; D3D11 remains the existing Detail-only experiment.
 
+## V4 Windows original-source validation
+
+Use `3909ccf3` as the implementation baseline and backport the same benchmark
+observer to both arms. Record the observer patch and retain the current V3
+milestones. `app_extra_wait` uses the application's reveal event. `extra_wait`
+uses a verified desktop timestamp, paired with the animation end for the same
+gesture. The `groups` summary keeps each category, cache state and platform
+together with its own percentiles. Use a fresh output directory for each arm.
+
+For source diagnostics, run `collect --source-tree` on an interactive Windows
+desktop. In an independent desktop batch, specify `--desktop-timestamp-exe` and
+give each eligible manifest sample a `desktop_probe` with `region` set to the
+physical desktop x, y and width of a horizontal scanline inside the preview.
+Omit `video_rgb` on a calibration pass. Check the first distinguishable desktop
+frame against the actual video and use its 15 channel values for `video_rgb` on
+the matched pass. The helper samples five pixels and uses DXGI `LastPresentTime`.
+Coalesced captures, ambiguous pixels and unavailable duplication produce an
+explicit diagnostic status. Run with desktop sampling inactive for uninstrumented
+latency and resource comparisons. Source and desktop-capture runs retain
+`performance_evidence=false`.
+
+`IPHOTO_WINDOWS_PREVIEW_EARLY_SOURCE=0` isolates the serialized source route.
+`IPHOTO_WINDOWS_PREVIEW_LIMITED_PROBE=1` opts into the verified AVC experiment.
+Use fresh processes and keep all other settings equal. The existing
+threaded decoder has its own opt-in and must satisfy its cadence and latency gates.
+Confirm packaged results manually with the same manifest and `collect --app`.
+
 ## V3 stages and ablations
 
 The V3 implementation report is

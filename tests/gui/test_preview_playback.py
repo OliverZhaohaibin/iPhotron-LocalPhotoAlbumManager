@@ -5,9 +5,10 @@ import pytest
 pytest.importorskip("PySide6", exc_type=ImportError)
 
 from PySide6.QtCore import QSize
+from PySide6.QtGui import QRhiTextureSubresourceUploadDescription
 from PySide6.QtMultimedia import QVideoFrame, QVideoFrameFormat
 
-from iPhoto.gui.preview_frame import PreviewNv12Frame
+from iPhoto.gui.preview_frame import PreviewNv12Frame, copy_video_plane
 from iPhoto.gui.preview_playback import _LatestFrame
 
 
@@ -39,6 +40,10 @@ def test_nv12_frame_copies_both_planes_and_retains_format_and_timestamps():
     assert (copied.pts_us, copied.end_pts_us) == (1234, 5678)
     assert bytes(copied.planes[0]) == b"Y" * (4 * copied.strides[0])
     assert bytes(copied.planes[1]) == b"C" * (2 * copied.strides[1])
+    upload = QRhiTextureSubresourceUploadDescription(copied.planes[0])
+    expected = b"Y" * (4 * copied.strides[0])
+    del copied
+    assert bytes(upload.data()) == expected
 
 
 def test_frame_mailbox_pins_first_frame_and_replaces_the_pending_playback_frame():
@@ -55,6 +60,13 @@ def test_frame_mailbox_pins_first_frame_and_replaces_the_pending_playback_frame(
     assert not slot.offer(1, "late")
     assert not slot.offer(2, "next")
     assert slot.take() == (2, "next")
+
+
+def test_owned_video_plane_upload_has_an_independent_buffer():
+    mapped = bytearray(b"\x05\x80\x20\xc0padding")
+    upload = QRhiTextureSubresourceUploadDescription(copy_video_plane(memoryview(mapped), 4))
+    mapped[:4] = b"\x00" * 4
+    assert bytes(upload.data()) == b"\x05\x80\x20\xc0"
 
 
 def test_p010_frame_stays_on_compatibility_path():

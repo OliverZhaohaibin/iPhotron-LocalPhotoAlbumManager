@@ -12,9 +12,10 @@ from PySide6.QtGui import QStandardItemModel, QStandardItem
 from iPhoto.application.services.foreground_activity import ForegroundActivity
 from iPhoto.application.services.video_preparation_service import (
     PreparedVideo,
+    ResolvedVideoSource,
     VideoPreparationRequest,
 )
-from iPhoto.domain.video_metadata import VideoMetadata
+from iPhoto.domain.video_metadata import FileRevision, VideoMetadata
 from iPhoto.gui.detail_render_coordinator import DetailRenderState
 from iPhoto.gui.ui.controllers.preview_controller import PreviewController
 from iPhoto.gui.ui.models.roles import Roles
@@ -22,11 +23,14 @@ from iPhoto.gui.ui.models.roles import Roles
 
 class Scheduler(QObject):
     ready = Signal(object, object)
+    source_resolved = Signal(object, object)
+    verified = Signal(object, object)
     failed = Signal(object, object)
 
     def __init__(self):
         super().__init__()
         self.requests = []
+        self.verify = Mock()
 
     def request(self, *args, **kwargs):
         self.requests.append(args)
@@ -46,6 +50,7 @@ class Window(QObject):
     mediaPresented = Signal(int)
     previewUnavailable = Signal(str)
     playbackUnavailable = Signal(int)
+    previewSourceLoaded = Signal(int)
 
     def __init__(self):
         super().__init__()
@@ -56,6 +61,8 @@ class Window(QObject):
         self.activate_preview = Mock()
         self.close_preview = Mock()
         self.show_unavailable = Mock()
+        self.open_preview_source = Mock(return_value=True)
+        self.resume_verified_retry = Mock(return_value=False)
 
 
 def setup_preview(qapp, tmp_path):
@@ -109,6 +116,46 @@ def test_press_prepares_but_never_constructs_window_or_player(qapp, tmp_path):
     assert tx.source_identity.path == p.media_path
     assert c.transactions.snapshot.transaction == tx
     assert session.foreground_activity.active
+
+
+@pytest.mark.parametrize("loaded_first", [False, True])
+def test_early_source_waits_for_loaded_metadata_and_post_open_verification(qapp, tmp_path, loaded_first):
+    controller, scheduler, window, session, model, view, prepared, _ = setup_preview(qapp, tmp_path)
+    index = model.index(0, 0)
+    controller._prepare_press(view, index)
+    token = controller._token
+    prepared = replace(prepared, source_revision=FileRevision(42, 99, 100, 1, 2))
+    source = ResolvedVideoSource("a", prepared.media_path, prepared.adjustment_path, prepared.source_revision)
+    scheduler.source_resolved.emit(token, source)
+    window.open_preview_source.assert_called_once_with(source, token.request_generation)
+    assert not session.foreground_activity.active
+    loaded = lambda: window.previewSourceLoaded.emit(token.request_generation)
+    ready = lambda: scheduler.ready.emit(token, prepared)
+    first, second = (loaded, ready) if loaded_first else (ready, loaded)
+    first()
+    scheduler.verify.assert_not_called()
+    controller._handle_request_preview(view, index)
+    second()
+    scheduler.verify.assert_called_once()
+    window.prepare_preview.assert_not_called()
+    scheduler.verified.emit(token, prepared)
+    window.prepare_preview.assert_called_once()
+    window.open_preview_source.assert_called_once()
+
+
+def test_cancelled_early_source_cannot_request_verification_or_present(qapp, tmp_path):
+    controller, scheduler, window, _, model, view, prepared, _ = setup_preview(qapp, tmp_path)
+    controller._prepare_press(view, model.index(0, 0))
+    token = controller._token
+    prepared = replace(prepared, source_revision=FileRevision(42, 99, 100, 1, 2))
+    source = ResolvedVideoSource("a", prepared.media_path, prepared.adjustment_path, prepared.source_revision)
+    scheduler.source_resolved.emit(token, source)
+    scheduler.ready.emit(token, prepared)
+    controller.cancel_preview()
+    window.previewSourceLoaded.emit(token.request_generation)
+    scheduler.verified.emit(token, prepared)
+    scheduler.verify.assert_not_called()
+    window.prepare_preview.assert_not_called()
 
 
 def test_trigger_before_preparation_keeps_placeholder_and_commits_only_current(qapp, tmp_path):

@@ -33,7 +33,8 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QRhiWidget
 
-from iPhoto.gui.detail_profile import emit_detail_event, log_detail_profile
+from iPhoto.gui.detail_profile import detail_profile_enabled, emit_detail_event, log_detail_profile
+from iPhoto.gui.preview_diagnostics import profile_render_target, profile_video_frame
 
 from ..render_backend import is_opengl_api, qrhi_api_name, select_qrhi_widget_api
 from ..video_frame_orientation import converted_frame_has_rotation
@@ -978,6 +979,7 @@ class GLImageViewer(QRhiWidget):
         self._using_video_frame_source = True
         self._video_frame_content_generation = max(0, int(content_generation))
         self._video_frame_content_serial = max(0, int(content_serial))
+        profile_video_frame(self, frame, self._video_frame_content_generation, self._video_frame_content_serial)
         self._image = None
         self._video_frame = frame
         self._pending_video_image = None
@@ -1079,6 +1081,9 @@ class GLImageViewer(QRhiWidget):
             self._renderer.upload_texture(self._pending_video_image)
             pre_rotated = self._pending_video_image_pre_rotated
         elif self._video_frame is not None:
+            if not self._uses_raw_gl and self._profile_scope == "long_press_preview":
+                self._renderer._profile_request_generation = self._profile_request_generation
+                self._renderer._profile_frame = getattr(self, "_profile_frame", {})
             self._renderer.upload_video_frame(self._video_frame)
             pre_rotated = self._renderer.last_video_upload_pre_rotated()
         else:
@@ -1857,6 +1862,10 @@ class GLImageViewer(QRhiWidget):
     def _render_frame(self, cb) -> None:
         """QRhiWidget override: render the current image/video frame."""
         self.complete_runtime()
+        if self._profile_scope == "long_press_preview" and detail_profile_enabled():
+            target = self.renderTarget()
+            if target is not None:
+                profile_render_target(self, self.rhi(), target.pixelSize(), cb)
         if not self._uses_raw_gl:
             self._render_rhi(cb)
             return

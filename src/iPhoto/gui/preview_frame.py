@@ -2,25 +2,35 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QByteArray
 
+from iPhoto.gui.detail_profile import render_stage
+
 if TYPE_CHECKING:
     from PySide6.QtMultimedia import QVideoFrame, QVideoFrameFormat
 
 
-def copy_video_plane(source: memoryview, byte_count: int) -> QByteArray:
+def copy_video_plane(source: memoryview, byte_count: int, *, profile=None) -> QByteArray:
     """Copy a mapped plane into upload-owned storage before the frame is unmapped."""
-    owned = QByteArray()
-    owned.resize(byte_count)
     try:
-        with memoryview(owned) as destination:
-            destination[:] = source[:byte_count]
+        with (render_stage(profile, "video_qbytearray_copy", bytes_copied=byte_count)
+              if profile is not None else nullcontext()):
+            owned = QByteArray()
+            owned.resize(byte_count)
+            with memoryview(owned) as destination:
+                destination[:] = source[:byte_count]
     except (BufferError, TypeError, ValueError):
         # Older bindings may expose QByteArray's buffer as read-only.
-        return QByteArray(bytes(source[:byte_count]))
+        with (render_stage(profile, "video_python_bytes_copy", bytes_copied=byte_count)
+              if profile is not None else nullcontext()):
+            payload = bytes(source[:byte_count])
+        with (render_stage(profile, "video_qbytearray_copy", bytes_copied=byte_count)
+              if profile is not None else nullcontext()):
+            return QByteArray(payload)
     return owned
 
 
@@ -33,7 +43,7 @@ class PreviewNv12Frame:
     end_pts_us: int
 
     @classmethod
-    def copy_from(cls, frame: QVideoFrame) -> PreviewNv12Frame | None:
+    def copy_from(cls, frame: QVideoFrame, *, profile=None) -> PreviewNv12Frame | None:
         from PySide6.QtMultimedia import QVideoFrame, QVideoFrameFormat
 
         fmt = frame.surfaceFormat()
@@ -41,8 +51,11 @@ class PreviewNv12Frame:
         if (
             fmt.pixelFormat() != QVideoFrameFormat.PixelFormat.Format_NV12
             or width < 2 or height < 2 or width % 2 or height % 2
-            or not frame.map(QVideoFrame.MapMode.ReadOnly)
         ):
+            return None
+        with (render_stage(profile, "threaded_video_frame_map") if profile is not None else nullcontext()):
+            mapped = frame.map(QVideoFrame.MapMode.ReadOnly)
+        if not mapped:
             return None
         try:
             if frame.planeCount() != 2:
@@ -56,12 +69,13 @@ class PreviewNv12Frame:
                 or len(y_plane) < y_size or len(uv_plane) < uv_size
             ):
                 return None
-            return cls(
-                fmt,
-                (QByteArray(bytes(y_plane[:y_size])), QByteArray(bytes(uv_plane[:uv_size]))),
-                (y_stride, uv_stride),
-                frame.startTime(),
-                frame.endTime(),
-            )
+            with (render_stage(profile, "threaded_video_python_bytes_copy", bytes_copied=y_size + uv_size)
+                  if profile is not None else nullcontext()):
+                y_data, uv_data = bytes(y_plane[:y_size]), bytes(uv_plane[:uv_size])
+            with (render_stage(profile, "threaded_video_qbytearray_copy", bytes_copied=y_size + uv_size)
+                  if profile is not None else nullcontext()):
+                planes = (QByteArray(y_data), QByteArray(uv_data))
+            return cls(fmt, planes, (y_stride, uv_stride), frame.startTime(), frame.endTime())
         finally:
-            frame.unmap()
+            with (render_stage(profile, "threaded_video_frame_unmap") if profile is not None else nullcontext()):
+                frame.unmap()

@@ -52,7 +52,8 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QRhiWidget, QWidget
 
 from iPhoto.gui.shader_data import shader_bytes
-from iPhoto.gui.detail_profile import emit_detail_event
+from iPhoto.gui.detail_profile import detail_profile_enabled, emit_detail_event
+from iPhoto.gui.preview_diagnostics import profile_render_target, profile_video_frame
 from iPhoto.gui.preview_frame import PreviewNv12Frame, copy_video_plane
 
 QVideoFrame = None  # type: ignore[assignment, misc]
@@ -538,6 +539,7 @@ class VideoRendererWidget(QRhiWidget):
         self._frame_presentation_pending = True
         self._frame_content_generation = max(0, int(content_generation))
         self._frame_content_serial = max(0, int(content_serial))
+        profile_video_frame(self, frame, self._frame_content_generation, self._frame_content_serial)
         self._frame_content_revision += 1
 
         # Check for resolution change
@@ -868,6 +870,8 @@ class VideoRendererWidget(QRhiWidget):
         output_size = self.renderTarget().pixelSize()
         if output_size.isEmpty():
             return
+        if getattr(self, "_profile_scope", None) == "long_press_preview" and detail_profile_enabled():
+            profile_render_target(self, rhi, output_size, cb)
 
         suppressed_generation = self._presentation_suppressed_generation
         suppressed_frame_ready = bool(
@@ -948,23 +952,24 @@ class VideoRendererWidget(QRhiWidget):
         # Update uniform buffer
         self._update_uniforms(ru, output_size)
 
-        cb.resourceUpdate(ru)
+        with render_stage(self, "video_upload_submit"):
+            cb.resourceUpdate(ru)
         if uploaded_new_frame:
             record_first_render_event(self, "first_gpu_upload")
 
-        # Draw
-        cb.beginPass(
-            self.renderTarget(),
-            self._pass_clear_color(QColor(0, 0, 0, 255)),
-            QRhiDepthStencilClearValue(),
-        )
-        cb.setGraphicsPipeline(self._pipeline)
-        cb.setShaderResources(self._srb)
-        cb.setViewport(QRhiViewport(0, 0, output_size.width(), output_size.height()))
-        vbuf_binding = [(self._vbuf, 0)]
-        cb.setVertexInput(0, vbuf_binding)
-        cb.draw(6)  # 6 vertices = 2 triangles
-        cb.endPass()
+        with render_stage(self, "video_draw_commands"):
+            cb.beginPass(
+                self.renderTarget(),
+                self._pass_clear_color(QColor(0, 0, 0, 255)),
+                QRhiDepthStencilClearValue(),
+            )
+            cb.setGraphicsPipeline(self._pipeline)
+            cb.setShaderResources(self._srb)
+            cb.setViewport(QRhiViewport(0, 0, output_size.width(), output_size.height()))
+            vbuf_binding = [(self._vbuf, 0)]
+            cb.setVertexInput(0, vbuf_binding)
+            cb.draw(6)  # 6 vertices = 2 triangles
+            cb.endPass()
         if staged_suppressed_frame and suppressed_generation is not None:
             self._frame_dirty = False
             self._current_frame = None
@@ -1121,15 +1126,19 @@ class VideoRendererWidget(QRhiWidget):
             y_size, uv_size = strides[0] * h, strides[1] * (h // 2)
             if len(y_plane) < y_size or len(uv_plane) < uv_size:
                 return False
+            is_windows_preview = sys.platform == "win32" and getattr(self, "_profile_scope", None) == "long_press_preview"
             with render_stage(self, "video_plane_copy"):
-                if sys.platform == "win32" and getattr(self, "_profile_scope", None) == "long_press_preview":
-                    planes = (copy_video_plane(y_plane, y_size), copy_video_plane(uv_plane, uv_size))
+                if is_windows_preview:
+                    profile = self if detail_profile_enabled() else None
+                    planes = (copy_video_plane(y_plane, y_size, profile=profile),
+                              copy_video_plane(uv_plane, uv_size, profile=profile))
                 else:
-                    planes = (bytes(y_plane[:y_size]), bytes(uv_plane[:uv_size]))
+                    with render_stage(self, "video_python_bytes_copy", bytes_copied=y_size + uv_size):
+                        planes = (bytes(y_plane[:y_size]), bytes(uv_plane[:uv_size]))
             return self._upload_biplanar_planes(rhi, ru, fmt, planes, strides)
-
         finally:
-            frame.unmap()
+            with render_stage(self, "video_frame_unmap"):
+                frame.unmap()
 
     def _upload_biplanar_planes(self, rhi: QRhi, ru, fmt, planes, strides) -> bool:
         width, height = fmt.frameWidth(), fmt.frameHeight()
@@ -1152,11 +1161,13 @@ class VideoRendererWidget(QRhiWidget):
                 textures_changed = True
         self._tex_y_fmt, self._tex_uv_fmt = y_format, uv_format
         if textures_changed:
-            self._rebuild_srb(rhi)
-        for texture, plane, stride in zip((self._tex_y, self._tex_uv), planes, strides, strict=True):
-            subresource = QRhiTextureSubresourceUploadDescription(plane)
-            subresource.setDataStride(stride)
-            ru.uploadTexture(texture, QRhiTextureUploadDescription(QRhiTextureUploadEntry(0, 0, subresource)))
+            with render_stage(self, "video_srb_rebuild"):
+                self._rebuild_srb(rhi)
+        with render_stage(self, "video_upload_commands", upload_bytes=sum(map(len, planes))):
+            for texture, plane, stride in zip((self._tex_y, self._tex_uv), planes, strides, strict=True):
+                subresource = QRhiTextureSubresourceUploadDescription(plane)
+                subresource.setDataStride(stride)
+                ru.uploadTexture(texture, QRhiTextureUploadDescription(QRhiTextureUploadEntry(0, 0, subresource)))
         return True
 
     def _upload_rgba_frame(self, rhi: QRhi, ru, frame: "QVideoFrame") -> bool:
@@ -1164,7 +1175,8 @@ class VideoRendererWidget(QRhiWidget):
 
         Returns ``True`` on success.
         """
-        img = frame.toImage()
+        with render_stage(self, "video_pixel_conversion"):
+            img = frame.toImage()
         if img.isNull():
             return False
 

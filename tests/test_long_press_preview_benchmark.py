@@ -66,7 +66,52 @@ def test_desktop_latency_uses_verified_present_timestamp_instead_of_writer_time(
     summary = summarize([path])
     assert summary["metrics"]["app_extra_wait"]["p95_ms"] == 10
     assert summary["metrics"]["extra_wait"]["p95_ms"] == 22
+    assert summary["groups"][0]["desktop_samples"] == 1
+    assert summary["groups"][0]["metrics"]["press_to_desktop_video_visible"]["p95_ms"] == 272
     assert summary["groups"][0]["metrics"]["trigger_to_desktop_video_visible"]["p95_ms"] == 142
+
+
+def test_preview_breakdown_keeps_first_frame_and_playback_measurements_separate(tmp_path):
+    path = tmp_path / "events.jsonl"
+    _events(path)
+    with path.open("a") as stream:
+        for stage, stamp, details in (
+            ("video_frame_map_end", 154, {"content_serial": 1, "duration_ms": 4}),
+            ("video_frame_map_end", 191, {"content_serial": 2, "duration_ms": 1}),
+            ("video_qbytearray_copy_end", 192, {"content_serial": 2, "duration_ms": 1, "bytes_copied": 4096}),
+            ("warm_popup_retired", 451, {"reason": "size_changed"}),
+        ):
+            stream.write("\n" + json.dumps({
+                "stage": "preview_benchmark_" + stage,
+                "generation": 1,
+                "monotonic_ms": stamp,
+                "details": details,
+            }))
+
+    summary = summarize([path])
+    metrics = summary["groups"][0]["metrics"]
+    assert metrics["first_frame_video_frame_map"]["p95_ms"] == 4
+    assert metrics["playback_video_frame_map"]["p95_ms"] == 1
+    assert summary["diagnostics"]["resource_peaks"]["video_qbytearray_copy_bytes_copied"] == 4096
+    assert summary["diagnostics"]["warm_popup"] == {"retired_size_changed": 1}
+
+
+def test_dispatch_delay_starts_at_the_first_accepted_frame(tmp_path):
+    path = tmp_path / "events.jsonl"
+    _events(path)
+    with path.open("a") as stream:
+        for stage, generation, stamp, details in (
+            ("preview_benchmark_request_bound", 1, 0, {"request_generation": 7}),
+            ("preview_first_valid_frame_decoded", 7, 152, {"pts_us": 5000}),
+            ("preview_first_frame_staged", 7, 155, {"content_serial": 1}),
+        ):
+            stream.write("\n" + json.dumps({
+                "stage": stage, "generation": generation, "monotonic_ms": stamp, "details": details,
+            }))
+
+    metrics = summarize([path])["metrics"]
+    assert metrics["trigger_to_decoded_frame"]["p50_ms"] == 20
+    assert metrics["valid_frame_to_staged"]["p95_ms"] == 3
 
 
 def test_comparison_retains_category_and_percentiles(tmp_path):

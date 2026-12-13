@@ -8,6 +8,7 @@ from collections import OrderedDict
 import os
 import logging
 import sys
+import time
 import weakref
 from typing import Callable, Mapping, Optional
 
@@ -60,7 +61,7 @@ from ....config import (
 )
 from ....application.services.video_preparation_service import PreparedVideo, ResolvedVideoSource
 from ....domain.video_metadata import SDR_VIDEO_TRANSFERS
-from ...detail_profile import profiled_render_stage
+from ...detail_profile import detail_profile_enabled, profiled_render_stage
 from ...detail_pipeline import DetailRenderTransaction, VideoPresentationState
 from ...preview_preparation import preview_event
 from ...preview_policy import immediate_feedback_enabled
@@ -810,6 +811,9 @@ class PreviewWindow(QWidget):
             if app is not None:
                 app.applicationStateChanged.connect(self._on_warm_application_state)
         self._windows_feedback_timer: QTimer | None = None
+        self._profile_feedback = self._requires_gpu_reveal_barrier and detail_profile_enabled()
+        self._feedback_tick_due = 0.0
+        self._feedback_update_started: float | None = None
         if self._requires_gpu_reveal_barrier:
             self._windows_feedback_timer = QTimer(self)
             self._windows_feedback_timer.setTimerType(Qt.TimerType.PreciseTimer)
@@ -1132,6 +1136,7 @@ class PreviewWindow(QWidget):
         if self._windows_feedback_timer is not None:
             self._windows_feedback_timer.stop()
             self._feedback_paint_pending = False
+            self._feedback_update_started = None
         animation, self._animation = self._animation, None
         if animation is not None:
             animation.stop()
@@ -1186,10 +1191,17 @@ class PreviewWindow(QWidget):
         animation.start()
 
     def _step_windows_feedback(self) -> None:
-        # A late GUI tick can extend the transition a little. Bound the amount
-        # of motion per tick so a delayed update cannot consume the animation.
+        if self._profile_feedback:
+            now = time.perf_counter()
+            preview_event(
+                "animation_tick_delay_end", self._request_generation,
+                duration_ms=max(0.0, now - self._feedback_tick_due) * 1000,
+                paint_pending=self._feedback_paint_pending,
+            )
+            self._feedback_tick_due = now + _WINDOWS_FEEDBACK_TICK_MS / 1000
         if self._feedback_paint_pending:
             return
+        # Bound per-tick movement when a delayed GUI tick skips a paint.
         self._feedback_elapsed_ms += min(self._feedback_clock.restart(), _WINDOWS_FEEDBACK_MAX_STEP_MS)
         progress = min(1.0, self._feedback_elapsed_ms / _FEEDBACK_DURATION_MS)
         if progress >= 1.0:
@@ -1246,6 +1258,9 @@ class PreviewWindow(QWidget):
         placeholder = host._cover if host is self._rhi_popup else self._placeholder
         if host is self._rhi_popup:
             rect.translate(-host._shadow_padding, -host._shadow_padding)
+        if self._profile_feedback and self._feedback_painted and host is self:
+            if self._feedback_update_started is None:
+                self._feedback_update_started = time.perf_counter()
         placeholder.setGeometry(rect)
         if previous_shadow is None:
             host.update()
@@ -1266,6 +1281,14 @@ class PreviewWindow(QWidget):
         painter.drawPixmap(self._feedback_shadow_rect(host), pixmap, QRectF(pixmap.rect()))
 
     def _placeholder_painted(self) -> None:
+        if (self._feedback_update_started is not None and self._activated
+                and self._closing_generation is None):
+            preview_event(
+                "animation_thumbnail_paint_latency_end", self._request_generation,
+                duration_ms=(time.perf_counter() - self._feedback_update_started) * 1000,
+                progress=self._animation_progress, final=self._animation_complete,
+            )
+            self._feedback_update_started = None
         if (not self._feedback_started or self._feedback_painted or not self._activated
                 or self._closing_generation is not None):
             return
@@ -1285,6 +1308,8 @@ class PreviewWindow(QWidget):
                 # the animation clock.
                 self._feedback_elapsed_ms = 0
                 self._feedback_clock.start()
+                if self._profile_feedback:
+                    self._feedback_tick_due = time.perf_counter() + _WINDOWS_FEEDBACK_TICK_MS / 1000
                 preview_event("animation_start", generation)
                 self._windows_feedback_timer.start()
             self._maybe_start_gpu()
@@ -1513,6 +1538,7 @@ class PreviewWindow(QWidget):
                 return  # Continuous frames must not move the barrier forward.
             self._begin_gpu_reveal(popup, self._gpu_reveal_min_serial)
         self._gpu_reveal_submission = (generation, surface, serial)
+        preview_event("reveal_content_submitted", generation, surface=id(surface), content_serial=serial)
         epoch = self._gpu_reveal_epoch
         # The generic composition signal for this content submission is still
         # on the stack. Only a later event-loop turn may arm the next one.
@@ -1529,6 +1555,7 @@ class PreviewWindow(QWidget):
         ):
             return
         self._gpu_reveal_armed = True
+        preview_event("reveal_armed", submission[0], surface=id(submission[1]), content_serial=submission[2])
         popup._video_area.request_active_surface_update()
 
     def _on_gpu_composition_submitted(self, popup: _RhiPreviewPopup) -> None:
@@ -1540,6 +1567,9 @@ class PreviewWindow(QWidget):
             or popup._video_area.video_view() is not submission[1]
         ):
             return
+        if self._gpu_ready_generation != submission[0]:
+            preview_event("reveal_composition_submitted", submission[0],
+                          surface=id(submission[1]), content_serial=submission[2])
         self._gpu_presented(submission[0])
 
     def _on_gpu_surface_invalidated(
@@ -1949,7 +1979,10 @@ class PreviewWindow(QWidget):
             popup._video_area.video_view(), popup._active_render_profile,
         )
         self._park_timer.start()
-        preview_event("warm_popup_parked", self._request_generation)
+        if detail_profile_enabled():
+            preview_event("warm_popup_parked", self._request_generation, window=int(window.winId()),
+                          surface=id(self._parked_preview.surface), width=popup.width(), height=popup.height(),
+                          profile=self._parked_preview.profile, dpr=self._parked_preview.dpr)
         return True
 
     def _clear_parked_preview(self) -> None:
@@ -2015,11 +2048,20 @@ class PreviewWindow(QWidget):
         pad = popup._shadow_padding
         target_size = self._desired_content_size() + QSize(2 * pad, 2 * pad)
         origin = self._popup_origin(target_size, pad)
-        if (not self._parked_preview_is_exposed() or self._anchor_screen() is not parked.screen
-                or profile != parked.profile or adjusted != video_area.adjusted_preview_enabled()
-                or target_size != parked.geometry.size()
-                or (origin is not None and origin != parked.geometry.topLeft() and self._feedback_started)):
-            self._hide_parked_preview(reason="incompatible_layout")
+        if not self._parked_preview_is_exposed():
+            reason = "surface_unavailable"
+        elif self._anchor_screen() is not parked.screen:
+            reason = "screen_changed"
+        elif profile != parked.profile or adjusted != video_area.adjusted_preview_enabled():
+            reason = "profile_changed"
+        elif target_size != parked.geometry.size():
+            reason = "size_changed"
+        elif origin is not None and origin != parked.geometry.topLeft() and self._feedback_started:
+            reason = "late_move"
+        else:
+            reason = None
+        if reason is not None:
+            self._hide_parked_preview(reason=reason)
         elif origin is not None and origin != parked.geometry.topLeft():
             # Move only before the thumbnail starts, without resizing or switching
             # the already exposed native surface during the transition.
@@ -2168,6 +2210,7 @@ class PreviewWindow(QWidget):
 
     def paintEvent(self, event) -> None:
         del event
+        started = time.perf_counter() if self._profile_feedback and self._feedback_started else None
         if self._windows_feedback_timer is not None:
             self._feedback_paint_pending = False
         self._sync_shadow()
@@ -2177,3 +2220,10 @@ class PreviewWindow(QWidget):
                 self._paint_feedback_shadow(painter, self, self._shadow_pixmap)
             else:
                 painter.drawPixmap(0, 0, self._shadow_pixmap)
+            painter.end()
+        if started is not None:
+            preview_event(
+                "animation_shadow_paint_end", self._request_generation,
+                duration_ms=(time.perf_counter() - started) * 1000,
+                progress=self._animation_progress, final=self._animation_complete,
+            )

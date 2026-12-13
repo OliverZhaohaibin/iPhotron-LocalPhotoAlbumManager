@@ -183,7 +183,8 @@ class DesktopRevealProbe:
 
 
 def run(output: Path, repetitions: int, hold_ms: int, check_animation: bool = False,
-        compatible_pairs: bool = False, desktop_timestamp_exe: Path | None = None) -> int:
+        compatible_pairs: bool = False, desktop_timestamp_exe: Path | None = None,
+        *, alternate_layouts: bool = False) -> int:
     if sys.platform != "win32":
         raise RuntimeError("This probe requires a visible Windows desktop")
     output.mkdir(parents=True, exist_ok=False)
@@ -192,7 +193,7 @@ def run(output: Path, repetitions: int, hold_ms: int, check_animation: bool = Fa
     colors = ("red", "lime", "blue")
     dimensions = ((320, 240), (240, 320), (320, 180))
     media = {}
-    for profile, shift in product(range(len(dimensions)), range(2 if compatible_pairs else 1)):
+    for profile, shift in product(range(len(dimensions)), range(2 if compatible_pairs and not alternate_layouts else 1)):
         width, height = dimensions[profile]
         channel = (profile + shift) % len(colors)
         color = colors[channel]
@@ -491,6 +492,7 @@ def run(output: Path, repetitions: int, hold_ms: int, check_animation: bool = Fa
                 target_ms=2000 / host.screen().refreshRate(),
                 expired=state.get("parked_popup_expired"),
             )
+            summary["alternate_layouts"] = alternate_layouts
         (output / "result.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         print(
             json.dumps(
@@ -589,11 +591,11 @@ def run(output: Path, repetitions: int, hold_ms: int, check_animation: bool = Fa
 
     def start_sample():
         generation = state["generation"]
-        index, shift = divmod(generation - 1, 2) if compatible_pairs else (generation - 1, 0)
+        index, shift = divmod(generation - 1, 2) if compatible_pairs and not alternate_layouts else (generation - 1, 0)
         index %= 3
         channel, width, height, source = media[index, shift]
-        adjustments = {"Exposure": 0.2} if index == 1 else {}
-        profile = ("raw", "edited", "live_motion")[index]
+        adjustments = {"Exposure": 0.2} if index == 1 and not alternate_layouts else {}
+        profile = "raw" if alternate_layouts else ("raw", "edited", "live_motion")[index]
         prepared = PreparedVideo(
             str(index),
             source,
@@ -609,7 +611,7 @@ def run(output: Path, repetitions: int, hold_ms: int, check_animation: bool = Fa
         transaction = DetailRenderTransaction(
             generation,
             str(index),
-            "live_motion" if index == 2 else "video",
+            "live_motion" if profile == "live_motion" else "video",
             AssetSourceIdentity.create(source),
             workflow="long_press_preview",
         )
@@ -710,6 +712,8 @@ def main():
                         help="sample desktop pixels during the opening animation")
     parser.add_argument("--compatible-pairs", action="store_true",
                         help="repeat each layout/profile with different content and measure handoff")
+    parser.add_argument("--alternate-layouts", action="store_true",
+                        help="alternate aspect ratios while retaining one raw rendering profile")
     parser.add_argument("--desktop-timestamp-exe", type=Path,
                         help="use the compiled DXGI timestamp helper for compatible-pair timing")
     arguments = parser.parse_args()
@@ -718,10 +722,13 @@ def main():
     timestamp_exe = arguments.desktop_timestamp_exe
     if timestamp_exe is not None and (not arguments.compatible_pairs or not timestamp_exe.is_file()):
         parser.error("--desktop-timestamp-exe requires an existing helper and --compatible-pairs")
+    if arguments.alternate_layouts and not arguments.compatible_pairs:
+        parser.error("--alternate-layouts requires --compatible-pairs")
     os.environ.setdefault("IPHOTO_RHI_BACKEND", "opengl")
     return run(arguments.output_dir.absolute(), arguments.repetitions, arguments.hold_ms,
                arguments.check_animation, arguments.compatible_pairs,
-               timestamp_exe.absolute() if timestamp_exe is not None else None)
+               timestamp_exe.absolute() if timestamp_exe is not None else None,
+               alternate_layouts=arguments.alternate_layouts)
 
 
 if __name__ == "__main__":

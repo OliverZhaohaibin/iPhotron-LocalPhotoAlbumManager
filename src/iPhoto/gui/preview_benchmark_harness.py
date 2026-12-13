@@ -163,7 +163,7 @@ def _windows_process_sampler():
         _fields_ = [("size", wintypes.DWORD), ("faults", wintypes.DWORD)] + [
             (name, ctypes.c_size_t) for name in (
                 "peak_working_set", "working_set", "peak_paged_pool", "paged_pool",
-                "peak_nonpaged_pool", "nonpaged_pool", "pagefile", "peak_pagefile",
+                "peak_nonpaged_pool", "nonpaged_pool", "pagefile", "peak_pagefile", "private_usage",
             )
         ]
 
@@ -182,6 +182,7 @@ def _windows_process_sampler():
         previous_cpu, previous_time = cpu, wall
         if kernel.K32GetProcessMemoryInfo(handle, ctypes.byref(memory), memory.size):
             values["rss_bytes"] = memory.working_set
+            values["private_bytes"] = memory.private_usage
         if kernel.GetProcessHandleCount(handle, ctypes.byref(handles)):
             values["handles"] = handles.value
         if kernel.GetProcessIoCounters(handle, ctypes.byref(counts)):
@@ -189,6 +190,63 @@ def _windows_process_sampler():
         return values
 
     return sample
+
+
+def _windows_gpu_counters():
+    import ctypes
+    from ctypes import wintypes
+
+    class CounterValue(ctypes.Union):
+        _fields_ = [("large", ctypes.c_longlong), ("real", ctypes.c_double)]
+
+    class CounterItem(ctypes.Structure):
+        _fields_ = [("name", wintypes.LPWSTR), ("status", wintypes.DWORD), ("value", CounterValue)]
+
+    pdh = ctypes.WinDLL("pdh")
+    query = wintypes.HANDLE()
+    if pdh.PdhOpenQueryW(None, 0, ctypes.byref(query)):
+        return None
+    counters = {}
+    for key, path in (
+        ("gpu_dedicated_bytes", r"\GPU Process Memory(*)\Dedicated Usage"),
+        ("gpu_shared_bytes", r"\GPU Process Memory(*)\Shared Usage"),
+        ("gpu_engine_percent", r"\GPU Engine(*)\Utilization Percentage"),
+    ):
+        counter = wintypes.HANDLE()
+        if not pdh.PdhAddEnglishCounterW(query, ctypes.c_wchar_p(path), 0, ctypes.byref(counter)):
+            counters[key] = counter
+    if not counters:
+        pdh.PdhCloseQuery(query)
+        return None
+    process_prefix = f"pid_{os.getpid()}_"
+    pdh.PdhCollectQueryData(query)
+
+    def sample():
+        if pdh.PdhCollectQueryData(query):
+            return {}
+        values = {}
+        for key, counter in counters.items():
+            size, count = wintypes.DWORD(), wintypes.DWORD()
+            engine = key == "gpu_engine_percent"
+            number_format = 0x200 if engine else 0x400  # PDH_FMT_DOUBLE / PDH_FMT_LARGE
+            pdh.PdhGetFormattedCounterArrayW(counter, number_format, ctypes.byref(size), ctypes.byref(count), None)
+            if not size.value or size.value > 2**20:
+                continue
+            buffer = ctypes.create_string_buffer(size.value)
+            if pdh.PdhGetFormattedCounterArrayW(counter, number_format, ctypes.byref(size), ctypes.byref(count), buffer):
+                continue
+            for item in (CounterItem * count.value).from_buffer(buffer):
+                if item.status not in (0, 1) or not item.name or not item.name.startswith(process_prefix):
+                    continue
+                value = item.value.real if engine else item.value.large
+                values[key] = values.get(key, 0) + value
+                if engine and "engtype_VideoDecode" in item.name:
+                    values["gpu_video_decode_percent"] = values.get("gpu_video_decode_percent", 0) + value
+                if engine and "engtype_Copy" in item.name:
+                    values["gpu_copy_percent"] = values.get("gpu_copy_percent", 0) + value
+        return values
+
+    return sample, lambda: pdh.PdhCloseQuery(query)
 
 
 class PreviewBenchmarkHarness(QObject):
@@ -202,6 +260,8 @@ class PreviewBenchmarkHarness(QObject):
         self.active = None
         self.generation = 0
         self.presented = False
+        self._releasing = False
+        self._input_cancelled = False
         self.failures = 0
         self.completed = 0
         self.attempts = 0
@@ -224,7 +284,7 @@ class PreviewBenchmarkHarness(QObject):
 
         self.timeout = QTimer(self)
         self.timeout.setSingleShot(True)
-        self.timeout.timeout.connect(lambda: self._finish("timeout", 2))
+        self.timeout.timeout.connect(self._sample_timeout)
         self.gui_task_started = None
         self._finishing = False
         self._scan_settled = False
@@ -408,6 +468,21 @@ class PreviewBenchmarkHarness(QObject):
               mouse_buttons=QApplication.mouseButtons().value,
               timer_active=self.grid._press_timer.isActive(),
               long_press_active=self.grid._long_press_active)
+        if (not self._finishing and not self._releasing and not self._input_cancelled and not self._intermediate
+                and not self.presented and self.active.get("scenario", "open") != "cancel"
+                and QApplication.mouseButtons() & Qt.MouseButton.LeftButton):
+            self._input_cancelled = True
+            generation = self.generation
+            event("unexpected_input_cancel", generation)
+            QTimer.singleShot(0, self, lambda: self._release() if generation == self.generation else None)
+
+    def _sample_timeout(self):
+        if self.active is not None and self._input_started and not self._releasing:
+            event("sample_timeout", self.generation)
+            self.timeout.start()
+            self._release()
+        else:
+            self._finish("timeout", 2)
 
     def _observe_area(self, window):
         self._observe_raster(window)
@@ -645,6 +720,8 @@ class PreviewBenchmarkHarness(QObject):
         self.active = item
         self.generation += 1
         self.presented = False
+        self._releasing = False
+        self._input_cancelled = False
         self.last_serial = None
         self._last_decoded_timestamp = None
         self._decoded_frames = 0
@@ -824,8 +901,9 @@ class PreviewBenchmarkHarness(QObject):
         event("frame_presented", self.generation, serial=serial)
 
     def _release(self):
-        if self.active is None:
+        if self.active is None or self._releasing:
             return
+        self._releasing = True
         if self.presented and (not self.grid._long_press_active or not self.controller._active):
             self.failures += 1
             event("ended_before_release", self.generation)
@@ -907,10 +985,21 @@ class PreviewBenchmarkHarness(QObject):
             native = getattr(area, "_renderer", None)
             edited = getattr(getattr(area, "_edit_viewer", None), "_renderer", None)
             for renderer in (native, edited):
+                gl_textures = getattr(renderer, "_tex_mgr", None)
+                if gl_textures is not None and gl_textures.has_texture():
+                    width, height = gl_textures.texture_size()
+                    if width > 1 or height > 1:
+                        if gl_textures.has_video_texture():
+                            ten_bit = gl_textures.video_metadata()[0] == 2
+                            texture_bytes += (width * height + (width // 2) * (height // 2) * 2) * (2 if ten_bit else 1)
+                        else:
+                            texture_bytes += width * height * 4
                 for name in ("_tex_rgba", "_tex_y", "_tex_uv"):
                     texture = getattr(renderer, name, None)
                     if texture is not None:
                         size = texture.pixelSize()
+                        if size.width() <= 1 and size.height() <= 1:
+                            continue
                         bpp = {"R8": 1, "RG8": 2, "R16": 2, "RG16": 4, "RGBA8": 4}.get(
                             texture.format().name, 4
                         )
@@ -951,11 +1040,12 @@ class PreviewBenchmarkHarness(QObject):
             presented_frames=self._presented_frames,
             coalesced_or_unpresented=max(0, self._decoded_frames - self._presented_frames),
         )
-        if self.active.get("scenario") != "cancel" and not self.presented:
+        if self.active.get("scenario") != "cancel" and not self.presented and not self._input_cancelled:
             self.failures += 1
+        delay_ms = max(0, int(self.active.get("gap_after_ms", 50)))
         self.completed += 1
         self.active = None
-        QTimer.singleShot(50, self._next)
+        QTimer.singleShot(delay_ms, self._next)
 
     def _heartbeat_tick(self):
         now = time.perf_counter()
@@ -992,6 +1082,7 @@ class PreviewBenchmarkHarness(QObject):
                 try:
                     return dict(
                         rss_bytes=process.memory_info().rss,
+                        private_bytes=getattr(process.memory_info(), "private", None),
                         cpu_percent=process.cpu_percent(None),
                         threads=process.num_threads(),
                         handles=process.num_handles() if hasattr(process, "num_handles") else process.num_fds(),
@@ -1003,10 +1094,26 @@ class PreviewBenchmarkHarness(QObject):
             return
 
         def collect():
-            while not self._stop.wait(0.25):
-                generation = self.generation
-                if self.active is not None:
-                    event("resource", generation, **sample())
+            try:
+                gpu = _windows_gpu_counters() if sys.platform == "win32" else None
+            except OSError:
+                gpu = None
+            next_gpu_sample = 0.0
+            try:
+                while not self._stop.wait(0.25):
+                    generation = self.generation
+                    stage = "resource_idle" if self.active is None else "resource"
+                    values = sample()
+                    if gpu is not None and time.monotonic() >= next_gpu_sample:
+                        gpu_values = gpu[0]()
+                        if gpu_values:
+                            values.update(gpu_values)
+                            self.gpu_resource_support = True
+                        next_gpu_sample = time.monotonic() + 1.0
+                    event(stage, generation, **values)
+            finally:
+                if gpu is not None:
+                    gpu[1]()
 
         self.resource_thread = threading.Thread(
             target=collect, name="preview-benchmark-resources", daemon=True
@@ -1037,10 +1144,16 @@ class PreviewBenchmarkHarness(QObject):
             failed=self.failures,
             commit=os.environ.get("IPHOTO_PREVIEW_BENCHMARK_COMMIT", "unknown"),
             platform=sys.platform,
+            pid=os.getpid(),
             machine=platform.machine(),
             os_version=platform.version(),
             python=platform.python_version(),
             qt=qVersion(),
+            screens=[{
+                "size": [screen.geometry().width(), screen.geometry().height()],
+                "dpr": screen.devicePixelRatio(),
+                "refresh_hz": screen.refreshRate(),
+            } for screen in self.app.screens()],
             graphics_backend=self.backend,
             graphics_device=self.device,
             observed_backends=sorted({backend for backend, _, _ in self._observed_renderers}),
@@ -1056,10 +1169,13 @@ class PreviewBenchmarkHarness(QObject):
             shader_cache_namespace=os.environ.get("IPHOTO_PREVIEW_SHADER_CACHE_NAMESPACE"),
             threaded_preview=os.environ.get("IPHOTO_WINDOWS_THREADED_PREVIEW") == "1",
             variant=os.environ.get("IPHOTO_PREVIEW_BENCHMARK_VARIANT", "final"),
+            experiments=os.environ.get("IPHOTO_PREVIEW_EXPERIMENTS", "").split(",")
+            if os.environ.get("IPHOTO_PREVIEW_EXPERIMENTS") else [],
             frame_captures=bool(self.plan.get("capture_frames", False)),
             desktop_timestamp=bool(self.plan.get("desktop_timestamp_exe")),
             resource_metrics=getattr(self, "resource_support", False),
-            gpu_utilization="not_collected",
+            gpu_utilization="windows_performance_counters" if getattr(self, "gpu_resource_support", False)
+            else "not_collected",
             samples=getattr(self, "samples", []),
         )
         self.metadata_path.parent.mkdir(parents=True, exist_ok=True)

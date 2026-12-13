@@ -1633,6 +1633,12 @@ class VideoArea(QWidget):
         self._last_presented_video_frame = _retain_frame(frame)
         self._next_video_content_serial += 1
         self._retained_video_content_serial = self._next_video_content_serial
+        if self._next_video_content_serial == 1 and self._profile_scope == "long_press_preview":
+            self._emit_profile_event(
+                "first_frame_staged", generation=self._detail_request_generation,
+                media_generation=self._media_generation, content_serial=self._retained_video_content_serial,
+                surface=id(self._surface_stack.currentWidget()),
+            )
         self._diag_presented_frame_count += 1
         if self._diag_presented_frame_count <= 12 or self._diag_presented_frame_count % 30 == 0:
             _log.debug(

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -62,20 +63,27 @@ def summarize(paths):
             request = value.get("generation")
             if stage.startswith("preview_") and not stage.startswith(PREFIX) and request in bindings:
                 stage = stage[len("preview_"):]
-                samples[(str(path), bindings[request])].append({
+                sample = samples[(str(path), bindings[request])]
+                if stage == "first_valid_frame_decoded":
+                    sample.append({**value, "stage": PREFIX + stage})
+                sample.append({
                     **value, "stage": PREFIX + aliases.get(stage, stage),
                 })
     values = defaultdict(list)
     categories = defaultdict(lambda: defaultdict(list))
     groups = defaultdict(lambda: defaultdict(list))
     presentation_samples = defaultdict(int)
+    desktop_samples = defaultdict(int)
     io = defaultdict(int)
     resources = defaultdict(list)
+    warm_popup_events = defaultdict(int)
+    closed_resources = defaultdict(list)
     probe_count = gui_probes = stale_presented = 0
     gpu_presentations = raster_presentations = 0
     fps = []
     playback_fps = defaultdict(list)
     failures = cancelled = decoded_before_trigger = invalid_trim = 0
+    input_cancellations = 0
     desktop_statuses = defaultdict(int)
     desktop_early = 0
     for events in samples.values():
@@ -126,8 +134,22 @@ def summarize(paths):
                 values["source_clear"].append(duration)
                 categories[category]["source_clear"].append(duration)
             if stage.endswith("_end") and isinstance(details.get("duration_ms"), (int, float)):
-                values[stage[:-4]].append(float(details["duration_ms"]))
-                interval_details[stage[:-4]].append(float(details["duration_ms"]))
+                name = stage[:-4]
+                duration = float(details["duration_ms"])
+                values[name].append(duration)
+                interval_details[name].append(duration)
+                if isinstance(details.get("content_serial"), int) and name.startswith(("video_", "threaded_video_")):
+                    phase = "first_frame" if details["content_serial"] == 1 else "playback"
+                    interval_details[f"{phase}_{name}"].append(duration)
+                for field in ("bytes_copied", "upload_bytes"):
+                    if details.get("success", True) and isinstance(details.get(field), int):
+                        resources[f"{name}_{field}"].append(details[field])
+            if stage == "warm_popup_retired":
+                warm_popup_events["retired_" + str(details.get("reason", "unknown"))] += 1
+            if stage in ("warm_popup_parked", "warm_popup_resized", "warm_popup_submit", "render_target"):
+                warm_popup_events[stage] += 1
+            if stage == "gpu_presented" and details.get("warm_popup"):
+                warm_popup_events["presented_warm"] += 1
             if stage == "desktop_validation":
                 desktop_statuses[str(details.get("status", "unknown"))] += 1
             if (stage == "desktop_video_visible" and details.get("clock") == "dxgi_last_present"
@@ -139,10 +161,18 @@ def summarize(paths):
             if stage == "visible_content" and details.get("trim_verified") is False:
                 invalid_trim += 1
                 trim_verified = False
-            if stage == "resource":
-                for name in ("rss_bytes", "cpu_percent", "threads", "handles"):
+            if stage in ("resource", "resource_idle"):
+                for name in ("rss_bytes", "private_bytes", "cpu_percent", "threads", "handles",
+                             "gpu_dedicated_bytes", "gpu_shared_bytes", "gpu_engine_percent",
+                             "gpu_video_decode_percent", "gpu_copy_percent"):
                     if isinstance(details.get(name), (int, float)):
-                        resources[name].append(details[name])
+                        key = name if stage == "resource" else "idle_" + name
+                        resources[key].append(details[name])
+            if stage == "closed":
+                for name in ("media_sources", "sink_frames", "retained_frames", "media_texture_bytes",
+                             "foreground_lease_held", "threaded_decoder_busy"):
+                    if isinstance(details.get(name), int):
+                        closed_resources[name].append(int(details[name]))
         for name, start, end in (
             ("press_to_trigger", "press", "trigger"),
             ("trigger_to_popup", "trigger", "popup_visible"),
@@ -158,6 +188,10 @@ def summarize(paths):
             ("media_load", "source_set", "media_loaded"),
             ("metadata_prepare", "metadata_prepare_start", "metadata_ready"),
             ("trigger_to_video_visible", "trigger", "video_visible"),
+            ("valid_frame_to_staged", "first_valid_frame_decoded", "first_frame_staged"),
+            ("frame_staged_to_content_submitted", "first_frame_staged", "reveal_content_submitted"),
+            ("content_submitted_to_armed", "reveal_content_submitted", "reveal_armed"),
+            ("arm_to_composition", "reveal_armed", "reveal_composition_submitted"),
             ("app_extra_wait", "animation_end", "video_visible"),
             ("release_to_resources_released", "release", "resources_released"),
             ("release_to_media_resources_released", "release", "media_resources_released"),
@@ -171,7 +205,10 @@ def summarize(paths):
                 <= stages.get("release", -float("inf")) and "animation_end" in stages and "trigger" in stages):
             elapsed = desktop_visible_ms - stages["animation_end"]
             desktop_early += int(elapsed < 0)
+            if sample_details is not None:
+                desktop_samples[_presentation_group(sample_details)] += 1
             for name, duration in (("extra_wait", max(0, elapsed)),
+                                   ("press_to_desktop_video_visible", desktop_visible_ms - stages["press"]),
                                    ("trigger_to_desktop_video_visible", desktop_visible_ms - stages["trigger"])):
                 values[name].append(duration)
                 categories[category][name].append(duration)
@@ -187,7 +224,9 @@ def summarize(paths):
                 is_presented and "closed" in stages and "release" in stages
                 and stages["closed"] < stages["release"]
             )
-            if closed_before_release or "ended_before_release" in stages:
+            if "unexpected_input_cancel" in stages:
+                input_cancellations += 1
+            elif closed_before_release or "ended_before_release" in stages or "sample_timeout" in stages:
                 failures += 1
             elif not is_presented:
                 if "trigger" in stages:
@@ -235,6 +274,7 @@ def summarize(paths):
         ],
         groups=[
             dict(category=category, cache_group=cache_group, platform=platform,
+                 desktop_samples=desktop_samples[(category, cache_group, platform)],
                  metrics={name: metric(samples) for name, samples in sorted(timings.items())})
             for (category, cache_group, platform), timings in sorted(groups.items())
         ],
@@ -247,16 +287,24 @@ def summarize(paths):
             raster_presentations=raster_presentations,
             failed=failures,
             cancelled=cancelled,
+            input_cancellations=input_cancellations,
             decoded_before_trigger=decoded_before_trigger,
             invalid_trim_presentations=invalid_trim,
             desktop_validation=dict(desktop_statuses),
             desktop_early_presentations=desktop_early,
+            warm_popup=dict(warm_popup_events),
             fps=dict(count=len(fps), p50=_percentile(fps, 0.5), p95=_percentile(fps, 0.95)),
             playback_fps={
                 k: dict(count=len(v), p50=_percentile(v, 0.5), p95=_percentile(v, 0.95))
                 for k, v in playback_fps.items()
             },
             resource_peaks={k: max(v) for k, v in resources.items()},
+            resource_stats={
+                key: dict(count=len(series), p50=_percentile(series, 0.5), p95=_percentile(series, 0.95),
+                          p99=_percentile(series, 0.99), max=max(series))
+                for key, series in resources.items()
+            },
+            closed_resource_max={key: max(series) for key, series in closed_resources.items()},
         ),
     )
 
@@ -331,8 +379,18 @@ def _manifest(path):
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data.get("samples"), list) or not data["samples"]:
         raise ValueError("manifest requires samples")
+    sidecars = {}
     for item in data["samples"]:
-        for value in [item["path"], *item.get("extra_paths", []), *item.get("switch_paths", [])]:
+        sidecar = item.get("sidecar")
+        media = Path(item["path"])
+        if sidecars.setdefault(media, sidecar) != sidecar:
+            raise ValueError("samples for the same asset must use the same sidecar")
+        paths = [item["path"], *item.get("extra_paths", []), *item.get("switch_paths", [])]
+        if sidecar is not None:
+            if Path(sidecar).suffix.lower() != ".ipo":
+                raise ValueError("sample sidecar must be an .ipo file")
+            paths.append(sidecar)
+        for value in paths:
             relative = Path(str(value))
             if relative.is_absolute() or ".." in relative.parts:
                 raise ValueError("sample paths must remain inside the corpus")
@@ -371,6 +429,10 @@ def collect(args):
                 }
             )
         _copy_benchmark_library(args.library.absolute(), library, copy_items)
+        for item in manifest["samples"]:
+            if item.get("sidecar") is not None:
+                target = (library / item["path"]).with_suffix(".ipo")
+                shutil.copyfile(args.library / item["sidecar"], target)
         plan_path = scratch / "plan.json"
         plan_path.write_text(
             json.dumps(
@@ -397,6 +459,9 @@ def collect(args):
             IPHOTO_PREVIEW_SHADER_CACHE_NAMESPACE=getattr(args, "shader_cache_namespace", None) or uuid.uuid4().hex,
             IPHOTO_SETTINGS_PATH=str(scratch / "settings.json"),
         )
+        experiments = getattr(args, "experiment", ())
+        if experiments:
+            env["IPHOTO_PREVIEW_EXPERIMENTS"] = ",".join(experiments)
         if args.source_tree:
             command = [sys.executable, str(args.source_tree.absolute() / "src/entrypoint.py")]
         else:
@@ -489,6 +554,8 @@ def main(argv=None):
     run.add_argument("--timeout-seconds", type=int, default=1800)
     run.add_argument("--commit", default="unknown")
     run.add_argument("--variant", choices=("baseline", "a", "b", "c", "final"), default="final")
+    run.add_argument("--experiment", action="append", default=[],
+                     help="enable a named experiment supported by the selected source tree")
     run.add_argument("--shader-cache-namespace", help="reuse only within an isolated miss/hit suite")
     run.add_argument("--baseline-summary", type=Path)
     summary = commands.add_parser("summarize")

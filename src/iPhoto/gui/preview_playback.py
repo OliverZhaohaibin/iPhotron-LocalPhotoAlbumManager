@@ -10,6 +10,8 @@ from threading import Lock
 from PySide6.QtCore import QObject, QThread, Qt, QUrl, Signal, Slot
 from PySide6.QtMultimedia import QMediaPlayer, QVideoFrame, QVideoSink
 
+from .detail_profile import detail_profile_enabled
+from .preview_diagnostics import profile_video_frame
 from .preview_frame import PreviewNv12Frame
 from .preview_preparation import preview_event
 
@@ -65,6 +67,9 @@ class _Decoder(QObject):
         self._incoming, self._outgoing = incoming, outgoing
         self._serial: int | None = None
         self._generation = 0
+        self._profile_scope = "long_press_preview"
+        self._profile_request_generation = 0
+        self._decoded_serial = 0
         self._started = self._primed = self._playing = self._failed = False
         self._player: QMediaPlayer | None = None
         self._sink: QVideoSink | None = None
@@ -75,6 +80,8 @@ class _Decoder(QObject):
         if not self._incoming.accepts(serial):
             return
         self._serial, self._generation = serial, generation
+        self._profile_request_generation = generation
+        self._decoded_serial = 0
         self._started = self._primed = self._playing = self._failed = False
         try:
             started = time.perf_counter()
@@ -139,7 +146,12 @@ class _Decoder(QObject):
             preview_event("first_valid_frame_decoded", self._generation, pts_us=frame.startTime())
         started = time.perf_counter()
         try:
-            copied = PreviewNv12Frame.copy_from(frame)
+            self._decoded_serial += 1
+            profile = None
+            if detail_profile_enabled() and (first or self._decoded_serial % 8 == 0):
+                profile = self
+                profile_video_frame(self, frame, serial, self._decoded_serial)
+            copied = PreviewNv12Frame.copy_from(frame, profile=profile)
         except (RuntimeError, ValueError, TypeError):
             copied = None
         if copied is None:

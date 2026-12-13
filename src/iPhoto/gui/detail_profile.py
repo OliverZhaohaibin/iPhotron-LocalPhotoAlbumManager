@@ -22,7 +22,7 @@ _WRITER: _AsyncDetailEventWriter | None = None
 
 
 @contextmanager
-def render_stage(owner, stage: str, *, success_check=None):
+def render_stage(owner, stage: str, *, success_check=None, **details):
     """Measure CPU work without synchronizing the driver or creating a context."""
     if not detail_profile_enabled():
         yield
@@ -30,8 +30,14 @@ def render_stage(owner, stage: str, *, success_check=None):
     workflow = getattr(owner, "_profile_scope", "detail")
     generation = getattr(owner, "_profile_request_generation", getattr(owner, "_request_generation", 0))
     prefix = "preview_" if workflow == "long_press_preview" else ""
+    frame = getattr(owner, "_profile_frame", {}) if prefix else {}
+    serial = frame.get("content_serial", 0)
+    if serial > 4 and serial % 8 and stage.startswith("video_"):
+        yield
+        return
     started = time.perf_counter()
-    emit_detail_event(prefix + stage + "_start", generation=generation, workflow=workflow)
+    fields = {**frame, **details}
+    emit_detail_event(prefix + stage + "_start", generation=generation, workflow=workflow, **fields)
     success = False
     try:
         yield
@@ -41,6 +47,7 @@ def render_stage(owner, stage: str, *, success_check=None):
             prefix + stage + "_end", generation=generation, workflow=workflow,
             success=success and (success_check() if success_check is not None else True),
             duration_ms=(time.perf_counter() - started) * 1000,
+            **fields,
         )
 
 

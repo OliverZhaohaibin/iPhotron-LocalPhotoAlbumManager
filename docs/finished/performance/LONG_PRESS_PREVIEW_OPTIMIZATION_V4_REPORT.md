@@ -56,3 +56,55 @@
 证据文件保存在 `benchmark-output/windows-preview-v4/`，包括原始 trace、`summary.json`、`runtime.json` 和 `baseline-observer.patch`。主要运行使用 `collect --source-tree`、`--repetitions 30` 和 `--hold-ms 250`，桌面批次指定 `--desktop-timestamp-exe`。回归使用 `pytest -q -p pytest_mock` 的长按、VideoArea、索引、Detail/Edit 和 Gallery 组合。`IPHOTO_RUN_GALLERY_SCROLL_BENCHMARK=1` 单独启用了真实 Qt 滚动测试。
 
 Nuitka 打包和发行包验收由人工执行。源码运行的 `performance_evidence` 保持为 `false`，发行包状态为 `pending_manual_validation`。采集步骤见 [长按预览 benchmark runbook](../../requirements/LONG_PRESS_PREVIEW_BENCHMARK_RUNBOOK.md)。
+
+## V4 补测｜纹理上传、暖窗与首帧调度
+
+以 `7b613701` 的完整 V4 路径为基线，Windows 10.0.26300、Qt 6.10.1、Intel Iris Xe，OpenGL 驱动 32.0.101.7088。桌面首帧仍用 DXGI `LastPresentTime` 验证。按下、确认、原动画开始和结束事件保留原口径。GPU 查询、QRhi 命令 CPU 时间、桌面合成、Windows 进程 GPU 内存分开采集。原始 JSONL、样本清单、脚本、无效批次和候选源码快照位于 `benchmark-output/windows-preview-v4-followup/`。
+
+### 保留的 QRhi 改动
+
+- Windows 长按的调整 QRhi 路径将映射后的两平面直接写入各自的自有 `QByteArray`，随后解映射，命令批次复用此数据。之前的路径先生成 `bytes`，再由绑定复制到 `QByteArray`。NV12/P010 的 stride、位深、取样和色彩处理沿用现有管线。
+- 两平面先完成分配，再一次更新 SRB。第二张纹理分配失败时保留原绑定并释放本次临时纹理。新 SRB 创建失败时恢复原资源状态。重复帧沿用已分配纹理。测试覆盖 NV12/P010 数据脱离原帧、实际只更新一次绑定和 UV 分配失败。
+- 原生 QRhi/OpenGL 微基准使用同一 Intel GPU 和 4K/8K 内存帧，各格式每臂 25 次。4K NV12 的上传命令记录 P95 为 16.8 → 9.3 ms，4K P010 为 26.7 → 11.9 ms。8K NV12 为 53.5 → 26.5 ms，8K P010 为 261.5 → 160.4 ms，后者包含分配长尾。独立 SRB 批次的调用数由 2 次变为 1 次，4K P010 的绑定 P50 由 0.264 ms 降到 0.143 ms。该试验中的命令批次未提交，区间包括 CPU staging、分配及指令记录。Windows 默认 OpenGL 调整预览仍走 `GLRenderer`，这些 QRhi 数据不计入其桌面首帧收益。[Qt 资源更新批次](https://doc.qt.io/qt-6.10/qrhiresourceupdatebatch.html)
+
+### OpenGL Mipmap 与映射
+
+真实 4K 调整预览分别取得了 H.264 NV12、HEVC Main10 P010 和 Dolby Vision HLG P010。首帧 `map()` CPU P95 约为 80–82、22–29、26 ms。稳定播放的单平面 Mipmap GPU P95 分别约为 0.16、0.25、0.37 ms。首次 4K P010 的 Mipmap 样本有约 16–21 ms 的偶发长尾。PyOpenGL 3.1.10 本机使用 `MemoryviewHandler` 将映射 buffer 交给客户端上传。Qt 暴露的 `NoHandle` 仅说明该次交付没有可供应用导入的纹理句柄。
+
+相同 GPU 的 8K 内存帧测试中，全链的双平面 Mipmap GPU P95 为 NV12 6.69 ms、P010 5.85 ms。限制级别后为 2.72 ms、4.03 ms，但 P010 的上传加等待 P95 从 37.63 ms 增到 42.46 ms。4K 实片限级与提前 unmap 的分项筛选也未得到跨格式一致收益。调整着色器的清晰度仍会显式读取第 3、5、7 级，OpenGL 保留原生成链。QRhi 的 `UsedWithGenerateMips` 能力合同与当前 `MipMapped` 分配选项分开核查。Qt 6.10.1 OpenGL 后端包含实际 `glGenerateMipmap` 调用，D3D11 则需要相应纹理标志。本轮未改变既有 backend 的 mip 生成选项。[OpenGL 纹理级别](https://wikis.khronos.org/opengl/Texture_Storage) · [Qt QRhi Mipmap 合同](https://doc.qt.io/qt-6.10/qrhiresourceupdatebatch.html#generateMips)
+
+WPR 启用 GPU 和 DesktopComposition ETW 时被系统性能采集策略拒绝，错误 `0xc5585011`。OpenGL GPU 时间来自异步时间戳，进程 GPU 数据来自 Windows 性能计数器。现有 PySide 交付缺少可用于核对适配器、生命周期及同步的导入句柄，因此沿用 Qt 映射路径。CPU `map()` 时长包含 Qt 和驱动等待，报告以组合区间记账。[Qt 映射合同](https://doc.qt.io/qtforpython-6.10/PySide6/QtMultimedia/QVideoFrame.html#PySide6.QtMultimedia.QVideoFrame.map)
+
+完整路径的调整视频 DXGI 对照各运行 102 次，基线验证 101 次，限级验证 100 次，两臂均无应用呈现失败。除有效样本数外，下表均为 P95（ms），箭头从基线指向限级候选。
+
+| 素材 | 有效桌面帧 | 确认到桌面首帧 | 动画实际时长 | 动画后等待 |
+| --- | ---: | ---: | ---: | ---: |
+| 4K Main10 P010 | 34 → 34 | 491.9 → 419.0 | 177.8 → 145.6 | 291.6 → 258.6 |
+| 4K Dolby Vision HLG P010 | 33 → 33 | 345.4 → 308.3 | 182.1 → 202.0 | 142.4 → 158.1 |
+| 4K H.264 NV12 | 34 → 33 | 882.2 → 887.3 | 130.5 → 144.8 | 742.7 → 741.3 |
+
+Dolby Vision 和 H.264 的动画尾延迟均回退，限级候选撤回。完整路径的提前 unmap 桌面对照中止，阶段诊断和未完成批次各自留档。
+
+### Windows 暖窗与事件循环对照
+
+真实横竖屏交替使原严格匹配每批 75 次因尺寸退休。提前改尺寸将暖窗命中提高到 74–75 次，但竖屏动画 P95 从 130.1–138.7 ms 升到 198.4–225.2 ms。最长样本首个动画 tick 晚约 80 ms，随后 GPU 上传路径又占用 GUI 约 49 ms。改为动画后 resize 时，竖屏两轮桌面首帧 P95 为 375.2 和 295.2 ms，横屏为 365.0 和 386.1 ms。改善只在部分批次出现，动画长尾也超过对应对照。两种 resize 候选均已撤回。
+
+单 HWND 的固定范围 QRhi 空画面探针以 60 次/臂验证了 backing buffer 可与内容几何分开。DPR 2.5 时变尺寸的目标提交 P95 为 27.18 ms，固定 1600×1600 时为 2.69 ms。固定颜色缓冲为 10.24 MB，1600×900 可变目标为 5.76 MB，均未计其他 Qt 和 DWM 缓冲。该批只测窗口与目标提交，未验证视频 viewport、圆角取样与画质，因此固定外框未进入产品。
+
+下表为完整 V4 手势的 DXGI 验证结果。单位 ms，顺序为 P50 / P95 / P99 / Max。原始 4K Main10 的首帧快分发、布局去重、单调时钟和提前 unmap 均为单项对照。
+
+| 批次 | 有效桌面帧 | 确认到桌面首帧 | 动画实际时长 | 动画后等待 |
+| --- | ---: | --- | --- | --- |
+| Main10 参考 A/A | 34 / 38 | 309.2/374.9/441.9/441.9 和 260.4/377.7/408.4/408.4 | 129.0/131.6/147.7/147.7 和 128.7/129.8/132.8/132.8 | 163.1/235.7/274.0/274.0 和 122.4/233.7/249.4/249.4 |
+| 首帧快分发 | 33 | 311.1/403.8/488.6/488.6 | 129.1/144.6/145.1/145.1 | 171.3/263.2/316.1/316.1 |
+| GUI 布局去重 | 35 | 310.8/421.4/460.4/460.4 | 128.8/144.7/146.3/146.3 | 168.2/278.8/282.8/282.8 |
+| 单调时钟 | 29 | 290.4/446.3/451.9/451.9 | 128.9/129.8/139.0/139.0 | 150.8/281.2/287.8/287.8 |
+| 原始视频提前 unmap | 34 | 293.8/397.3/464.8/464.8 | 128.9/144.9/146.1/146.1 | 156.0/230.8/290.7/290.7 |
+
+以上四项均未通过保留门槛。单调时钟组的桌面有效样本也低于 30。最初指定旧 benchmark `baseline` 和 `a` 的批次关闭了部分 V4 行为，已与完整路径的结论隔离。另有一轮原视频参考在鼠标位置变化后中止，保留其失败日志。后续采集单列意外输入取消，并继续下一个样本。实际首帧、帧上传、等待动画、合成和正常 150 ms 松手仍按原生命周期运行。
+
+### 资源、回归与复测
+
+在单台 60 Hz、系统 DPR 2.5 显示器上完成 305 次完整预览、100 次阈值前取消和 100 组快速 A→B→A。两个压力批次无意外取消、失败或迟到呈现。所有关闭检查中的活动 Source、sink 帧、保留帧、源尺寸纹理、前台 lease 和活动线程解码器均为零。305 次批次的前、中、末 RSS 中位数为 692.6、696.6、696.5 MiB，共享 GPU 内存为 486.6、492.3、465.4 MiB，进程句柄为 1166、1163、1161，CPU 占单核中位数为 75.0%、68.8%、68.8%。活动采样 RSS 峰值 803.6 MiB，共享 GPU 内存峰值 510.5 MiB，独占 GPU 内存读数为 0。该系统的 VideoDecode 引擎出现非零样本。GPU 性能计数器按秒采样，手势间间隔读数可能覆盖前一次播放。
+
+首次访问批次覆盖 34 个不同资产，其中 27 次呈现得到应用确认，7 次在按住期间因鼠标位置变化取消。离屏组合回归为 408 通过、6 跳过，8 项 Detail/Edit 几何失败均在未修改的 `7b613701` 上复现。提交前的预览、QRhi、OpenGL 和采集工具定向回归为 268 通过、3 跳过。本轮的物理混合 DPR 多屏、真实 8K 和原生 Detail/Edit 复查仍待验证。Windows 源码批次的 `performance_evidence` 为 `false`，Nuitka 发行包验收为 `pending_manual_validation`。

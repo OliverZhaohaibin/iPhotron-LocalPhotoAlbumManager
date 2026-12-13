@@ -6,12 +6,14 @@ from __future__ import annotations
 import logging
 import sys
 from collections import OrderedDict
+from contextlib import nullcontext
 
 import numpy as np
 from OpenGL import GL as gl
 from PySide6.QtGui import QImage
 
-from iPhoto.gui.detail_profile import emit_detail_event
+from iPhoto.gui.detail_profile import detail_profile_enabled, emit_detail_event, render_stage
+from iPhoto.gui.preview_diagnostics import preview_experiment_enabled
 
 from .video_frame_orientation import converted_frame_has_rotation
 
@@ -119,6 +121,10 @@ class TextureManager:
         self._video_uv_texture_id: int = 0
         self._video_y_shape: tuple[int, int, int] | None = None
         self._video_uv_shape: tuple[int, int, int] | None = None
+        self._profile_scope = "detail"
+        self._profile_request_generation = 0
+        self._profile_frame = {}
+        self._gpu_timing = None
         self._video_width: int = 0
         self._video_height: int = 0
         self._video_format: int = _VIDEO_FMT_NONE
@@ -509,7 +515,8 @@ class TextureManager:
             sys.platform.startswith("linux")
             and pixel_fmt in (_VIDEO_FMT_NV12, _VIDEO_FMT_P010)
         ):
-            image = frame.toImage()
+            with render_stage(self, "video_pixel_conversion"):
+                image = frame.toImage()
             if not image.isNull():
                 return self._upload_video_frame_as_image(image, fmt)
 
@@ -539,7 +546,8 @@ class TextureManager:
             return self._texture_width, self._texture_height
 
         if pixel_fmt == _VIDEO_FMT_NONE:
-            image = frame.toImage()
+            with render_stage(self, "video_pixel_conversion"):
+                image = frame.toImage()
             if image.isNull():
                 raise ValueError("Unsupported QVideoFrame could not be converted to QImage")
             return self._upload_video_frame_as_image(image, fmt)
@@ -549,7 +557,9 @@ class TextureManager:
         if width <= 0 or height <= 0:
             raise ValueError("Video frame dimensions are invalid")
 
-        if not frame.map(QVideoFrame.MapMode.ReadOnly):
+        with render_stage(self, "video_frame_map"):
+            mapped = frame.map(QVideoFrame.MapMode.ReadOnly)
+        if not mapped:
             raise RuntimeError("Failed to map QVideoFrame for reading")
 
         try:
@@ -596,7 +606,7 @@ class TextureManager:
                 frame.bits(0),
                 height,
             )
-            gl.glGenerateMipmap(gl.GL_TEXTURE_2D)
+            self._generate_video_mipmaps()
             self._upload_plane(
                 self._video_uv_texture_id,
                 uv_width,
@@ -608,9 +618,10 @@ class TextureManager:
                 frame.bits(1),
                 uv_height,
             )
-            gl.glGenerateMipmap(gl.GL_TEXTURE_2D)
+            self._generate_video_mipmaps()
         finally:
-            frame.unmap()
+            with render_stage(self, "video_frame_unmap"):
+                frame.unmap()
 
         self._video_width = width
         self._video_height = height
@@ -654,6 +665,9 @@ class TextureManager:
         self._texture_uses_mipmaps = True
 
     def _delete_video_textures(self) -> None:
+        if self._gpu_timing is not None:
+            self._gpu_timing.release()
+            self._gpu_timing = None
         if self._video_y_texture_id:
             gl.glDeleteTextures(1, np.array([int(self._video_y_texture_id)], dtype=np.uint32))
             self._video_y_texture_id = 0
@@ -696,17 +710,18 @@ class TextureManager:
         if recreate:
             pixel_format = gl.GL_RED if internal_format in (gl.GL_R8, gl.GL_R16) else gl.GL_RG
             pixel_type = gl.GL_UNSIGNED_BYTE if internal_format in (gl.GL_R8, gl.GL_RG8) else gl.GL_UNSIGNED_SHORT
-            gl.glTexImage2D(
-                gl.GL_TEXTURE_2D,
-                0,
-                internal_format,
-                width,
-                height,
-                0,
-                pixel_format,
-                pixel_type,
-                None,
-            )
+            with render_stage(self, "video_plane_texture_allocate"):
+                gl.glTexImage2D(
+                    gl.GL_TEXTURE_2D,
+                    0,
+                    internal_format,
+                    width,
+                    height,
+                    0,
+                    pixel_format,
+                    pixel_type,
+                    None,
+                )
             gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR_MIPMAP_LINEAR)
             gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR)
             gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE)
@@ -737,19 +752,42 @@ class TextureManager:
         gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 1)
         row_length = bytes_per_line // max(bytes_per_pixel_group, 1)
         gl.glPixelStorei(gl.GL_UNPACK_ROW_LENGTH, row_length)
-        gl.glTexSubImage2D(
-            gl.GL_TEXTURE_2D,
-            0,
-            0,
-            0,
-            width,
-            height,
-            pixel_format,
-            pixel_type,
-            data,
-        )
-        gl.glPixelStorei(gl.GL_UNPACK_ROW_LENGTH, 0)
-        gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 4)
+        try:
+            with (render_stage(self, "video_upload_submit", upload_bytes=width * height * bytes_per_pixel_group),
+                  self.measure_gpu("video_upload_gpu")):
+                gl.glTexSubImage2D(
+                    gl.GL_TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    width,
+                    height,
+                    pixel_format,
+                    pixel_type,
+                    data,
+                )
+        finally:
+            gl.glPixelStorei(gl.GL_UNPACK_ROW_LENGTH, 0)
+            gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 4)
+
+    def measure_gpu(self, name):
+        if self._profile_scope != "long_press_preview" or not preview_experiment_enabled("gpu-timing"):
+            return nullcontext()
+        if self._gpu_timing is None:
+            if not detail_profile_enabled():
+                return nullcontext()
+            from .gl_preview_timing import PreviewGpuTiming
+
+            self._gpu_timing = PreviewGpuTiming()
+        return self._gpu_timing.measure(name, self._profile_request_generation, self._profile_frame)
+
+    def poll_gpu_timings(self) -> None:
+        if self._gpu_timing is not None:
+            self._gpu_timing.poll()
+
+    def _generate_video_mipmaps(self) -> None:
+        with render_stage(self, "video_mipmap_submit"), self.measure_gpu("video_mipmap_gpu"):
+            gl.glGenerateMipmap(gl.GL_TEXTURE_2D)
 
     def _ensure_source_texture(
         self,

@@ -31,6 +31,11 @@ class VideoPreparationPort(Protocol):
 
 
 class VideoMetadataPort(Protocol):
+    def fast_open_metadata(
+        self, path: Path, revision: FileRevision, *, cancelled: Callable[[], bool] | None = None,
+    ) -> VideoMetadata | None:
+        """Check layout and self-describing tracks for a resolved local file."""
+
     def identify_source(self, path: Path) -> tuple[Path, FileRevision, bool]:
         """Return canonical file identity and whether it is safe to open speculatively."""
 

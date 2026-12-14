@@ -11,14 +11,18 @@ from typing import Any
 
 from ...domain.video_metadata import FileRevision, VideoMetadata
 from ...errors import ExternalToolError
-from ...utils.ffmpeg import indexed_video_facts, probe_video_metadata, probe_video_preview_header
+from ...utils.ffmpeg import indexed_video_facts, probe_late_audio_header, probe_video_metadata, probe_video_preview_header
 
 
 _WINDOWS_RECALL_ON_OPEN = 0x00040000
 _WINDOWS_RECALL_ON_DATA_ACCESS = 0x00400000
+# macOS sys/stat.h, absent from Python's stat constants on some builds.
+_MACOS_SF_DATALESS = 0x40000000
 
 
 class FileVideoMetadataService:
+    fast_open_metadata = staticmethod(probe_late_audio_header)
+
     @staticmethod
     def identify_source(path: Path) -> tuple[Path, FileRevision, bool]:
         resolved = path.expanduser().resolve(strict=True)
@@ -28,6 +32,7 @@ class FileVideoMetadataService:
         recall = stat.FILE_ATTRIBUTE_OFFLINE | _WINDOWS_RECALL_ON_OPEN | _WINDOWS_RECALL_ON_DATA_ACCESS
         can_open = bool(info.st_ino) and not (
             resolved.drive.startswith("\\\\") or getattr(info, "st_file_attributes", 0) & recall
+            or (sys.platform == "darwin" and getattr(info, "st_flags", 0) & _MACOS_SF_DATALESS)
         )
         return resolved, FileRevision.from_stat(info), can_open
 

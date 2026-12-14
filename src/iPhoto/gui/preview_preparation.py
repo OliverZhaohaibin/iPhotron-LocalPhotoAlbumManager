@@ -16,6 +16,7 @@ from iPhoto.application.services.video_preparation_service import (
     VideoPreparationRequest,
 )
 from iPhoto.gui.detail_profile import emit_detail_event
+from iPhoto.gui.video_open import failed_sources, fast_open_enabled
 
 
 def preview_event(stage: str, generation: int, **details: Any) -> None:
@@ -39,6 +40,8 @@ class _Signals(QObject):
 class _Worker(QRunnable):
     def __init__(self, token, request, service, signals, *, early_source, verify) -> None:
         super().__init__()
+        if verify is None and not request.is_live and fast_open_enabled(request.media_path, preview=True):
+            request = replace(request, try_fast_open=True, fast_open_exclusions=failed_sources())
         self.token, self.request, self.service, self.signals = token, request, service, signals
         self.cancelled = Event()
         self.early_source, self.verify = early_source, verify

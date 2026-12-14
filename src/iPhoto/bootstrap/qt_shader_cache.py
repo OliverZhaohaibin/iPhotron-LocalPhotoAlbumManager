@@ -90,13 +90,16 @@ def configure_shader_cache_environment(
     """Configure process env vars so shader caches stay under ``.iPhoto``."""
 
     target_env = os.environ if environ is None else environ
-    if target_env is os.environ and target_env.get("IPHOTO_PREVIEW_BENCHMARK_PLAN"):
+    media_benchmark = target_env.get("IPHOTO_PREVIEW_BENCHMARK_PLAN") or target_env.get(
+        "IPHOTO_DETAIL_BENCHMARK_PLAN"
+    )
+    if target_env is os.environ and media_benchmark:
         from PySide6.QtCore import QStandardPaths
 
         # QOpenGLShaderProgram uses QStandardPaths, not QSG/Qt3D overrides.
         # Test mode is confined to this opt-in benchmark child process.
         QStandardPaths.setTestModeEnabled(True)
-    if target_env.get("IPHOTO_PREVIEW_BENCHMARK_PLAN") and target_env.get("IPHOTO_SETTINGS_PATH"):
+    if media_benchmark and target_env.get("IPHOTO_SETTINGS_PATH"):
         # A benchmark must never read saved production-library settings or write
         # its shader cache. The override is supplied only by the isolated runner.
         settings_path = Path(target_env["IPHOTO_SETTINGS_PATH"])
@@ -115,7 +118,7 @@ def configure_shader_cache_environment(
 
     pipeline_cache_path = cache_root / "qt_rhi_pipeline.bin"
 
-    if target_env.get("IPHOTO_PREVIEW_BENCHMARK_PLAN"):
+    if media_benchmark:
         # Explicit parent-process cache overrides must not escape an isolated run.
         target_env.update({
             "__GL_SHADER_DISK_CACHE_PATH": str(driver_cache_root),

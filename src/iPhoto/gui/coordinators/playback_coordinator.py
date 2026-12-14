@@ -5,10 +5,12 @@ from __future__ import annotations
 import logging
 import sqlite3
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
+from threading import Event
 from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import (
@@ -54,7 +56,10 @@ from iPhoto.gui.ui.media.media_selection_session import MediaSelectionState
 from iPhoto.gui.ui.models.proxy_mapping import map_from_root_source, map_to_root_source
 from iPhoto.gui.ui.widgets import dialogs
 from iPhoto.gui.viewmodels.detail_viewmodel import DetailPresentation, DetailViewModel
-from iPhoto.application.services.video_preparation_service import VideoPreparationRequest
+from iPhoto.application.services.video_preparation_service import (
+    PreparedVideo, ResolvedVideoSource, VideoPreparationRequest,
+)
+from iPhoto.gui.video_open import failed_sources, fast_open_enabled, probe_failures, probe_key, remember_probe_failure
 from iPhoto.utils.geocoding import resolve_location_name
 
 if TYPE_CHECKING:
@@ -158,7 +163,8 @@ class _RecognitionOverlayWorker(QRunnable):
 
 
 class _VideoPreparationSignals(QObject):
-    ready = Signal(object, object)
+    resolved = Signal(object, object)
+    ready = Signal(object, object, object)
     failed = Signal(object, object)
 
 
@@ -170,8 +176,9 @@ class _VideoPreparationWorker(QRunnable):
         *,
         presentation: DetailPresentation,
         token: PlaybackAsyncToken,
-        edit_service_getter: Callable[[], EditServicePort | None] | None,
         signals: _VideoPreparationSignals,
+        cancelled: Event,
+        retry: PreparedVideo | None = None,
         preparation_service=None,
         adjustment_path: Path | None = None,
         is_live: bool = False,
@@ -183,6 +190,9 @@ class _VideoPreparationWorker(QRunnable):
         self._adjustment_path = adjustment_path or presentation.path
         self._is_live = is_live
         self._signals = signals
+        self._cancelled = cancelled
+        self._retry = retry
+        self._fast_open_exclusions = failed_sources()
 
     def run(self) -> None:  # pragma: no cover - worker thread
         presentation = self._presentation
@@ -198,13 +208,38 @@ class _VideoPreparationWorker(QRunnable):
                     duration = float(info.get("dur") or 0) or None
                 except (TypeError, ValueError):
                     duration = None
-            prepared = self._service.prepare(VideoPreparationRequest(
+            request = VideoPreparationRequest(
                 presentation.asset_id, self._adjustment_path, presentation.path, self._is_live,
                 info, presentation.video_adjustments or {}, presentation.video_trim_range_ms,
                 presentation.video_adjusted_preview,
                 allow_qt_metadata_fallback=True,
                 duration_hint=duration,
-            ))
+                try_fast_open=not self._is_live and self._retry is None and fast_open_enabled(presentation.path),
+                fast_open_exclusions=self._fast_open_exclusions,
+            )
+            started = time.perf_counter()
+            if self._retry is not None:
+                self._service.verify_source(request, self._retry, cancelled=self._cancelled.is_set)
+
+            def resolved(source: ResolvedVideoSource) -> None:
+                if source.open_policy is None:
+                    self._signals.resolved.emit(self._token, source)
+                emit_detail_event(
+                    "video_open_policy", generation=presentation.request_generation,
+                    late_audio=source.open_policy is not None,
+                    duration_ms=(time.perf_counter() - started) * 1000,
+                )
+
+            prepared = self._service.prepare(
+                request, cancelled=self._cancelled.is_set,
+                on_source_resolved=resolved if request.try_fast_open else None,
+            )
+            if self._retry is not None:
+                self._service.verify_source(request, self._retry, cancelled=self._cancelled.is_set)
+            emit_detail_event(
+                "video_preparation_ready", generation=presentation.request_generation,
+                duration_ms=(time.perf_counter() - started) * 1000,
+            )
             facts = prepared.metadata
             state = VideoPresentationState(
                 request_generation=int(presentation.request_generation),
@@ -214,9 +249,11 @@ class _VideoPreparationWorker(QRunnable):
                 linux_180_hint=facts.linux_180_hint,
             )
         except Exception as exc:  # noqa: BLE001 - async preparation boundary
-            self._signals.failed.emit(self._token, exc)
+            if not self._cancelled.is_set():
+                self._signals.failed.emit(self._token, exc)
             return
-        self._signals.ready.emit(self._token, state)
+        if not self._cancelled.is_set():
+            self._signals.ready.emit(self._token, state, prepared)
 
 
 class _DeferredLocationSignals(QObject):
@@ -322,6 +359,9 @@ class PlaybackCoordinator(QObject):
         self._asset_generation = 0
         self._active_async_token: PlaybackAsyncToken | None = None
         self._pending_video_token: PlaybackAsyncToken | None = None
+        self._video_cancel = Event()
+        self._fast_video: tuple[PlaybackAsyncToken, PreparedVideo] | None = None
+        self._normal_video_hints: OrderedDict[tuple, None] = OrderedDict()
         self._pending_location_token: PlaybackAsyncToken | None = None
 
         self._is_playing = False
@@ -388,6 +428,7 @@ class PlaybackCoordinator(QObject):
         self._overlay_pool.setMaxThreadCount(1)
         self._overlay_pool.setThreadPriority(QThread.Priority.LowPriority)
         self._video_prepare_signals = _VideoPreparationSignals(self)
+        self._video_prepare_signals.resolved.connect(self._on_video_source_resolved)
         self._video_prepare_signals.ready.connect(self._on_video_preparation_ready)
         self._video_prepare_signals.failed.connect(self._on_video_preparation_failed)
         self._video_prepare_pool = QThreadPool(self)
@@ -458,7 +499,8 @@ class PlaybackCoordinator(QObject):
             getattr(self, "_detail_request_generation", 0)
         ) + 1
         self._active_async_token = None
-        self._pending_video_token = None
+        self._cancel_video_preparation()
+        self._normal_video_hints = OrderedDict()
         self._pending_location_token = None
         self._invalidate_overlay_requests(clear=True)
         for pool_name in ("_video_prepare_pool", "_deferred_location_pool"):
@@ -785,6 +827,9 @@ class PlaybackCoordinator(QObject):
         first_media_frame = getattr(self._player_view.video_area, "mediaFirstFrameReady", None)
         if first_media_frame is not None:
             first_media_frame.connect(self._on_video_first_frame_presented)
+        retry = getattr(self._player_view.video_area, "fastOpenRetryRequested", None)
+        if retry is not None:
+            retry.connect(self._retry_fast_video)
 
         self._detail_vm.route_requested.connect(self._handle_route_requested)
         self._detail_vm.presentation_changed.connect(self._handle_presentation_changed)
@@ -1137,7 +1182,7 @@ class PlaybackCoordinator(QObject):
         self._asset_generation = int(getattr(self, "_asset_generation", 0)) + 1
         self._library_epoch = self._read_library_epoch()
         self._active_async_token = self._token_for_presentation(presentation)
-        self._pending_video_token = None
+        self._cancel_video_preparation()
         self._pending_location_token = None
         if transaction.media_kind == "video":
             # Retire photo decoding and zoom timers before yielding to the video
@@ -1229,6 +1274,15 @@ class PlaybackCoordinator(QObject):
         self._active_live_asset_id = ""
         self._active_live_media_generation = None
 
+        writing_video = presentation.is_video and self._is_location_video_write_inflight(source)
+        # A previous ordinary open may only select Qt's safe default. Always
+        # recheck the full identity on the worker, even on a Gallery hint hit.
+        token = getattr(self, "_active_async_token", None)
+        ordinary = token is not None and (source, token.source_revision) in self._normal_video_hints
+        defer_source = presentation.is_video and not writing_video and not ordinary and fast_open_enabled(source)
+        # Inspect the index while Qt resets the controls and retires the prior decoder.
+        if defer_source:
+            self._schedule_video_preparation(presentation)
         self._reconcile_action_capabilities(presentation)
         self._info_button.setEnabled(True)
         self._update_favorite_icon(presentation.is_favorite)
@@ -1239,7 +1293,7 @@ class PlaybackCoordinator(QObject):
 
         if presentation.is_video:
             self._hide_face_name_overlay(clear_annotations=True)
-            if self._is_location_video_write_inflight(source):
+            if writing_video:
                 self._player_view.show_placeholder(_location_video_write_placeholder())
                 if self._player_view.video_area.has_video():
                     self._player_view.video_area.stop()
@@ -1258,8 +1312,10 @@ class PlaybackCoordinator(QObject):
                 self._player_view.video_area.begin_load(
                     source,
                     presentation.request_generation,
+                    defer_source=defer_source,
                 )
-                self._schedule_video_preparation(presentation)
+                if not defer_source:
+                    self._schedule_video_preparation(presentation)
                 # Keep the loading surface covered until this generation's
                 # first video frame is part of a submitted window frame.
                 self._player_view.begin_video_transition(
@@ -1410,7 +1466,18 @@ class PlaybackCoordinator(QObject):
         self._current_presentation = presentation
         self._update_header(presentation)
 
-    def _schedule_video_preparation(self, presentation: DetailPresentation) -> None:
+    def _cancel_video_preparation(self) -> None:
+        event = getattr(self, "_video_cancel", None)
+        if event is not None:
+            event.set()
+        self._pending_video_token = None
+        self._fast_video = None
+
+    def _schedule_video_preparation(
+        self, presentation: DetailPresentation, *, retry: PreparedVideo | None = None,
+    ) -> None:
+        self._cancel_video_preparation()
+        self._video_cancel = Event()
         token = self._token_for_presentation(presentation)
         self._pending_video_token = token
         self._video_prepare_pool.clear()
@@ -1423,20 +1490,45 @@ class PlaybackCoordinator(QObject):
             getattr(self, "_active_live_still", None)
             if motion is not None and Path(motion) == presentation.path else None
         )
-        self._video_prepare_pool.start(
-            _VideoPreparationWorker(
-                presentation=presentation, token=token,
-                edit_service_getter=None, signals=self._video_prepare_signals,
-                preparation_service=service, adjustment_path=live_still or presentation.path,
-                is_live=bool(live_still),
-            )
+        worker = _VideoPreparationWorker(
+            presentation=presentation, token=token,
+            signals=self._video_prepare_signals, cancelled=self._video_cancel, retry=retry,
+            preparation_service=service, adjustment_path=live_still or presentation.path,
+            is_live=bool(live_still),
         )
+        self._video_prepare_pool.start(worker)
 
     @Slot(object, object)
+    def _on_video_source_resolved(self, token: PlaybackAsyncToken, source: ResolvedVideoSource) -> None:
+        if (token != self._pending_video_token or source.asset_id != token.asset_id
+                or not self._async_token_is_current(token, expected_path=source.adjustment_path)):
+            return
+        self._player_view.video_area.open_pending_source(self._detail_request_generation)
+
+    @Slot(int, str)
+    def _retry_fast_video(self, generation: int, reason: str) -> None:
+        pending = self._fast_video
+        presentation = self._current_presentation
+        if pending is None or presentation is None or generation != self._detail_request_generation:
+            return
+        token, prepared = pending
+        if prepared.source_revision is None or not self._async_token_is_current(token, expected_path=presentation.path):
+            return
+        self._fast_video = None
+        remember_probe_failure(probe_key(prepared.media_path, prepared.source_revision))
+        emit_detail_event("video_fast_open_retry", generation=generation, reason=reason)
+        area = self._player_view.video_area
+        area.stop()
+        area.begin_load(presentation.path, generation, defer_source=True)
+        self._player_view.begin_video_transition(generation, interactive_when_ready=True)
+        self._schedule_video_preparation(presentation, retry=prepared)
+
+    @Slot(object, object, object)
     def _on_video_preparation_ready(
         self,
         token: object,
         state: object,
+        prepared: PreparedVideo | None = None,
     ) -> None:
         if token != getattr(self, "_pending_video_token", None):
             return
@@ -1456,6 +1548,21 @@ class PlaybackCoordinator(QObject):
             return
         self._pending_video_token = None
         state = replace(state, transaction=transaction)
+        if prepared is not None:
+            policy = prepared.open_policy
+            hint = (token.source_path, token.source_revision)
+            if not is_live_motion and prepared.source_revision is not None:
+                self._normal_video_hints.pop(hint, None)
+                if policy is None:
+                    self._normal_video_hints[hint] = None
+                    if len(self._normal_video_hints) > 128:
+                        self._normal_video_hints.popitem(last=False)
+            if policy is not None and prepared.source_revision is not None:
+                if probe_key(prepared.media_path, prepared.source_revision) in probe_failures:
+                    policy = None
+            opened = self._player_view.video_area.open_pending_source(state.generation, policy)
+            if opened and policy is not None:
+                self._fast_video = (token, prepared)
         if not self._player_view.video_area.commit_presentation(state):
             return
         if state.trim_range_ms is not None:
@@ -1511,6 +1618,7 @@ class PlaybackCoordinator(QObject):
     def _on_video_first_frame_presented(self, generation: int) -> None:
         if generation != getattr(self, "_detail_request_generation", 0):
             return
+        self._fast_video = None
         presentation = getattr(self, "_current_presentation", None)
         is_live_motion = bool(getattr(self, "_active_live_motion", None))
         if presentation is None or (not presentation.is_video and not is_live_motion):
@@ -2257,6 +2365,7 @@ class PlaybackCoordinator(QObject):
         return color.name(QColor.NameFormat.HexArgb)
 
     def reset_for_gallery(self) -> None:
+        self._cancel_video_preparation()
         self._manual_face_overlay_target = None
         self._invalidate_overlay_requests(clear=False)
         for pool_name in ("_video_prepare_pool", "_deferred_location_pool"):
@@ -2315,6 +2424,7 @@ class PlaybackCoordinator(QObject):
         self._clear_confirmed_location_metadata()
 
     def shutdown(self) -> None:
+        self._cancel_video_preparation()
         self._manual_face_shutdown = True
         self._reset_manual_face_state()
         self._invalidate_overlay_requests(clear=True)

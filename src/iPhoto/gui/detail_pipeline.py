@@ -9,6 +9,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
 
+from iPhoto.domain.video_metadata import VideoOpenPolicy
+
 DETAIL_DECODE_LEVELS = (1024, 2048, 3072, 4096)
 
 DetailMediaKind = Literal["image", "video", "live_motion"]
@@ -381,6 +383,7 @@ class VideoPresentationState:
     raw_height: int
     linux_180_hint: bool
     transaction: DetailRenderTransaction | None = None
+    open_policy: VideoOpenPolicy | None = None
 
     @property
     def generation(self) -> int:

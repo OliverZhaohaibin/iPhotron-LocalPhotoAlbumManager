@@ -118,3 +118,45 @@ def test_opengl_shader_warmup_and_gui_use_identical_path_keys(qapp, monkeypatch)
     monkeypatch.setattr(Path, "resolve", forbidden)
     assert "main" in _load_shader_source("gl_image_viewer.vert")
     assert "main" in _load_shader_source("gl_image_viewer.frag")
+
+
+def test_fast_video_gate_preserves_other_backends_and_opt_out(monkeypatch):
+    from types import SimpleNamespace
+    from iPhoto.gui import video_open
+
+    path = Path("original.MOV")
+    for option in ("QT_MEDIA_BACKEND", "IPHOTO_VIDEO_FAST_OPEN", "IPHOTO_PREVIEW_BACKEND",
+                   "IPHOTO_WINDOWS_THREADED_PREVIEW"):
+        monkeypatch.delenv(option, raising=False)
+    for platform in ("win32", "darwin"):
+        monkeypatch.setattr(video_open, "sys", SimpleNamespace(platform=platform))
+        assert video_open.fast_open_enabled(path)
+        assert video_open.fast_open_enabled(path, preview=True)
+        assert not video_open.fast_open_enabled(Path("clip.mkv"))
+    monkeypatch.setenv("IPHOTO_PREVIEW_BACKEND", "raster")
+    assert video_open.fast_open_enabled(path)
+    assert not video_open.fast_open_enabled(path, preview=True)
+    monkeypatch.setenv("IPHOTO_VIDEO_FAST_OPEN", "0")
+    assert not video_open.fast_open_enabled(path)
+    monkeypatch.delenv("IPHOTO_VIDEO_FAST_OPEN")
+    monkeypatch.setenv("QT_MEDIA_BACKEND", "darwin")
+    assert not video_open.fast_open_enabled(path)
+    monkeypatch.setenv("QT_MEDIA_BACKEND", "ffmpeg")
+    monkeypatch.setattr(video_open, "sys", SimpleNamespace(platform="linux"))
+    assert not video_open.fast_open_enabled(path)
+
+
+def test_failed_originals_are_bounded_and_versioned(monkeypatch):
+    from collections import OrderedDict
+    from iPhoto.domain.video_metadata import FileRevision
+    from iPhoto.gui import video_open
+
+    memory = OrderedDict()
+    monkeypatch.setattr(video_open, "probe_failures", memory)
+    path = Path("original.mov")
+    for n in range(129):
+        video_open.remember_probe_failure(video_open.probe_key(path, FileRevision(10, 20, n, 2, 1)))
+    assert len(memory) == 128
+    assert video_open.probe_key(path, FileRevision(10, 20, 0, 2, 1)) not in memory
+    assert video_open.probe_key(path, FileRevision(10, 20, 128, 2, 1)) in memory
+    assert video_open.probe_key(path, FileRevision(10, 20, 128, 2, 3)) not in memory

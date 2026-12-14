@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 from dataclasses import dataclass, replace
-from collections import OrderedDict
 import os
 import logging
 import sys
@@ -26,7 +25,6 @@ from PySide6.QtCore import (
     QTimer,
     QVariantAnimation,
     Signal,
-    qVersion,
 )
 from PySide6.QtGui import (
     QColor,
@@ -60,7 +58,8 @@ from ....config import (
     PREVIEW_WINDOW_MUTED,
 )
 from ....application.services.video_preparation_service import PreparedVideo, ResolvedVideoSource
-from ....domain.video_metadata import SDR_VIDEO_TRANSFERS
+from ....domain.video_metadata import FAST_VIDEO_PROBE_BYTES, SDR_VIDEO_TRANSFERS
+from ...video_open import probe_failures, probe_key, remember_probe_failure
 from ...detail_profile import detail_profile_enabled, profiled_render_stage
 from ...detail_pipeline import DetailRenderTransaction, VideoPresentationState
 from ...preview_preparation import preview_event
@@ -83,7 +82,6 @@ _RHI_PREVIEW_SHADOW_PADDING = int(
     _RHI_PREVIEW_SHADOW_BLUR_RADIUS + abs(_RHI_PREVIEW_SHADOW_OFFSET_Y)
 )
 _FEEDBACK_DURATION_MS = 120
-_LIMITED_PROBE_BYTES = 64 * 1024
 _LIMITED_PROBE_FIRST_FRAME_MS = 1000
 _WINDOWS_FEEDBACK_TICK_MS = 16
 _WINDOWS_FEEDBACK_MAX_STEP_MS = 24
@@ -787,7 +785,6 @@ class PreviewWindow(QWidget):
         self._prepared: PreparedVideo | None = None
         self._early_source: ResolvedVideoSource | None = None
         self._request_is_current: Callable[[int], bool] | None = None
-        self._limited_probe_failures: OrderedDict[tuple, None] = OrderedDict()
         self._limited_retry_pending: tuple[int, str] | None = None
         self._transaction = None
         self._gpu_failed = False
@@ -940,7 +937,8 @@ class PreviewWindow(QWidget):
             generation != self._request_generation or self._closing_generation is not None
             or self._early_source is not None or self._gpu_failed
             or (self._threaded_playback is not None and self._threaded_playback.busy)
-            or (source.limited_probe and self._limited_probe_key(source) not in self._limited_probe_failures)
+            or source.open_policy is not None
+            or (source.limited_probe and self._limited_probe_key(source) not in probe_failures)
         ):
             return False
         self._early_source = source
@@ -1000,8 +998,10 @@ class PreviewWindow(QWidget):
             if not keep_feedback_geometry:
                 self._apply_layout_for_anchor()
             limited_probe = (
-                self._early_source is None and self._requires_gpu_reveal_barrier and prepared.preview_header_verified
-                and self._limited_probe_key() not in self._limited_probe_failures
+                self._early_source is None
+                and (prepared.open_policy is not None
+                     or (self._requires_gpu_reveal_barrier and prepared.preview_header_verified))
+                and self._limited_probe_key() not in probe_failures
             )
             self._load_prepared_media(speculative=speculative, limited_probe=limited_probe)
             if self._activated and not self._requires_gpu_reveal_barrier:
@@ -1028,6 +1028,7 @@ class PreviewWindow(QWidget):
             metadata.raw_height,
             metadata.linux_180_hint,
             transaction,
+            open_policy=prepared.open_policy if limited_probe else None,
         )
         area = popup._video_area
         area._profile_request_generation = transaction.generation
@@ -1040,7 +1041,7 @@ class PreviewWindow(QWidget):
             options["threaded_preview"] = self._resolve_threaded_playback()
         if limited_probe:
             self._limited_probe_generation = transaction.generation
-            options["preview_probe_bytes"] = _LIMITED_PROBE_BYTES
+            options["preview_probe_bytes"] = FAST_VIDEO_PROBE_BYTES
         preview_event("media_prepare_start", transaction.generation)
         popup.prepare_media(
             prepared.media_path,
@@ -1689,13 +1690,12 @@ class PreviewWindow(QWidget):
         self._retry_limited_probe(self._request_generation, "first_valid_frame_timeout")
 
     def _limited_probe_key(self, source: ResolvedVideoSource | None = None) -> tuple | None:
-        backend = os.environ.get("QT_MEDIA_BACKEND")
         if source is not None:
-            return source.media_path, source.revision, qVersion(), backend
+            return probe_key(source.media_path, source.revision)
         prepared = self._prepared
         if prepared is None or prepared.source_revision is None:
             return None
-        return prepared.media_path, prepared.source_revision, qVersion(), backend
+        return probe_key(prepared.media_path, prepared.source_revision)
 
     def _retry_limited_probe(self, generation: int, reason: str) -> None:
         if (
@@ -1710,10 +1710,7 @@ class PreviewWindow(QWidget):
             return
         key = self._limited_probe_key()
         if key is not None:
-            self._limited_probe_failures[key] = None
-            self._limited_probe_failures.move_to_end(key)
-            if len(self._limited_probe_failures) > 128:
-                self._limited_probe_failures.popitem(last=False)
+            remember_probe_failure(key)
             if self._request_is_current is not None:
                 self._cancel_limited_probe()
                 self._limited_retry_pending = (generation, reason)
@@ -1733,7 +1730,8 @@ class PreviewWindow(QWidget):
 
     def _retry_on_local_player(self, generation: int, reason: str, *, threaded: bool) -> None:
         self._cancel_limited_probe()
-        self._begin_gpu_reveal(self._rhi_popup)
+        if self._requires_gpu_reveal_barrier:
+            self._begin_gpu_reveal(self._rhi_popup)
         if self._parked_preview is not None:
             self._gpu_started_generation = None
         if self._presented:

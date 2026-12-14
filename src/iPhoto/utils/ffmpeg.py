@@ -10,11 +10,12 @@ import subprocess
 import time
 from collections import OrderedDict
 from dataclasses import replace
-from functools import lru_cache
+from functools import lru_cache, partial
 from threading import Lock, local
 from contextlib import contextmanager
 
-from ..core.video_metadata import video_metadata_from_preview_header, video_metadata_from_probe
+from ..core.video_metadata import fast_video_header, video_metadata_from_preview_header, video_metadata_from_probe
+from .mov_layout import late_audio_duration
 from ..domain.video_metadata import FileRevision, VideoMetadata
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Sequence, TYPE_CHECKING
@@ -550,6 +551,8 @@ def remember_indexed_video_facts(source: Path, revision: FileRevision, ffprobe_r
         except (ValueError, TypeError, OverflowError):
             pass
     key = _video_probe_key(path, revision)
+    if _validated_tracks(ffprobe_result) is not None:
+        facts = replace(facts, self_describing_tracks=True)
     with _PROBE_LOCK:
         _INDEXED_VIDEO_FACTS[key] = facts
         _INDEXED_VIDEO_FACTS.move_to_end(key)
@@ -723,12 +726,49 @@ def _probe_video_header(source: Path) -> VideoMetadata | None:
         return None
 
 
+def _validated_tracks(meta: dict) -> VideoMetadata | None:
+    try:
+        return fast_video_header(meta)
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
 @lru_cache(maxsize=512)
 def _probe_video_header_cached(
     resolved_path: str, mtime_ns: int, size: int, ctime_ns: int, device: int, inode: int,
+    *, late_audio: bool = False,
 ) -> VideoMetadata | None:
-    del mtime_ns, size, ctime_ns, device, inode
-    return _probe_video_header(Path(resolved_path))
+    path = Path(resolved_path)
+    if not late_audio:
+        return _probe_video_header(path)
+    with media_access.read(path), path.open("rb") as source:
+        duration = late_audio_duration(source, size)
+    if duration is None:
+        return None
+    revision = FileRevision(size, mtime_ns, ctime_ns, device, inode)
+    facts = indexed_video_facts(path, revision)
+    if facts is None:
+        facts = _validated_tracks(probe_media(path, find_stream_info=False))
+    if (facts is None or not facts.self_describing_tracks or not facts.duration_sec
+            or abs(facts.duration_sec - duration) > 0.001):
+        return None
+    return facts
+
+
+def probe_late_audio_header(
+    path: Path, revision: FileRevision, *, cancelled: Callable[[], bool] | None = None,
+) -> VideoMetadata | None:
+    """Share the header cache and cancellation lease with both presentation paths."""
+    try:
+        _, facts = _probe_versioned_video(
+            path, _probe_video_header, partial(_probe_video_header_cached, late_audio=True),
+            cancelled, key=_video_probe_key(path, revision),
+        )
+        return facts
+    except InterruptedError:
+        raise
+    except (OSError, ExternalToolError):
+        return None
 
 
 def probe_video_preview_header(

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from iPhoto.gui.detail_profile import profiled_render_stage, render_stage
+from iPhoto.gui.detail_profile import detail_profile_enabled, profiled_render_stage, render_stage
 
 import logging
 import os
@@ -54,6 +54,7 @@ from ....gui.detail_pipeline import (
 )
 from ....gui.detail_profile import emit_detail_event, log_detail_profile
 from ....gui.preview_frame import PreviewNv12Frame
+from ....domain.video_metadata import VideoOpenPolicy
 from ..palette import viewer_surface_color
 from .gl_image_viewer import GLImageViewer
 from .video_renderer_widget import VideoRendererWidget, _resolve_frame_rotation_cw
@@ -192,6 +193,7 @@ class VideoArea(QWidget):
     playbackStateChanged = Signal(bool)
     playbackFinished = Signal(int, object, int)
     mediaLoadFailed = Signal(Path, str)
+    fastOpenRetryRequested = Signal(int, str)
     nextItemRequested = Signal()
     prevItemRequested = Signal()
     positionChanged = Signal(int)
@@ -234,7 +236,16 @@ class VideoArea(QWidget):
         self._preview_decoder_started = False
         self._early_preview_source = False
         self._preview_natural_start = False
-        self._preview_probe_bytes = 0
+        self._probe_bytes = 0
+        self._source_pending = False
+        self._open_policy: VideoOpenPolicy | None = None
+        self._fast_open_timer = QTimer(self)
+        self._fast_open_timer.setSingleShot(True)
+        self._fast_open_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._fast_open_timer.timeout.connect(self._fast_open_timeout)
+        self._fast_retry_pending = False
+        self._detail_preroll = False
+        self._play_trim_when_loaded = False
         self._threaded_preview = None
         self._preview_first_valid_generation = None
         self._preview_notified_generation = None
@@ -933,6 +944,8 @@ class VideoArea(QWidget):
 
         if presentation_state is not None:
             options = {"preview_probe_bytes": preview_probe_bytes} if preview_probe_bytes else {}
+            if presentation_state.open_policy is not None:
+                options["open_policy"] = presentation_state.open_policy
             if threaded_preview is not None:
                 options["threaded_preview"] = threaded_preview
             self.begin_load(
@@ -967,8 +980,9 @@ class VideoArea(QWidget):
     def begin_load(
         self, path: Path, request_generation: int, *, adjusted_preview: bool = False,
         preview_probe_bytes: int = 0, threaded_preview=None, early_preview: bool = False,
+        defer_source: bool = False, open_policy: VideoOpenPolicy | None = None,
     ) -> int:
-        """Set the source on the GUI thread and return its media generation."""
+        """Suppress old frames and optionally wait for the worker's open policy."""
 
         self._profile_request_generation = int(request_generation)
         for surface in (self._renderer, self._edit_viewer):
@@ -988,9 +1002,9 @@ class VideoArea(QWidget):
         self._early_preview_source = early_preview
         self._threaded_preview = threaded_preview
         self._detach_video_output()
-        if sys.platform == "darwin" and prev_source is not None:
-            # AVFoundation can keep the previous audio session alive unless
-            # the source is cleared before loading another clip.
+        if (sys.platform == "darwin" or defer_source) and prev_source is not None:
+            # Retire prior audio before waiting for a worker or switching
+            # AVFoundation sources.
             self._current_source = None
             self._player.setSource(QUrl())
         if threaded_preview is None:
@@ -1021,17 +1035,36 @@ class VideoArea(QWidget):
         self._current_duration_ms = 0
         self._end_hold_display_ms = None
 
-        set_source_started = time.perf_counter()
         if threaded_preview is not None:
             return media_generation  # The worker opens the source after metadata commits.
-        if self._preview_probe_bytes != preview_probe_bytes:
+        self._source_pending = True
+        if not defer_source:
+            self.open_pending_source(request_generation, open_policy, preview_probe_bytes=preview_probe_bytes)
+        return media_generation
+
+    def open_pending_source(
+        self, generation: int, policy: VideoOpenPolicy | None = None, *, preview_probe_bytes: int = 0,
+    ) -> bool:
+        """Attach once after the worker selects playback options, behind the existing cover."""
+        path = self._current_source
+        if not self._source_pending or generation != self._detail_request_generation or path is None:
+            return False
+        self._source_pending = False
+        self._open_policy = policy
+        media_generation = self._media_generation
+        set_source_started = time.perf_counter()
+        if policy is not None:
+            preview_probe_bytes = policy.probe_bytes
+            if self._profile_scope == "detail":
+                self._fast_open_timer.start(1000)
+        if self._probe_bytes != preview_probe_bytes:
             options = self._player.playbackOptions()
             if preview_probe_bytes:
                 options.setProbeSize(preview_probe_bytes)
             else:
                 options.resetProbeSize()
             self._player.setPlaybackOptions(options)
-            self._preview_probe_bytes = preview_probe_bytes
+            self._probe_bytes = preview_probe_bytes
         self._player.setSource(QUrl.fromLocalFile(str(path)))
         log_detail_profile(
             "video_area",
@@ -1046,10 +1079,11 @@ class VideoArea(QWidget):
             suffix=path.suffix.lower(),
             probe_bytes=preview_probe_bytes,
             media_generation=media_generation,
-            early=early_preview,
+            early=self._early_preview_source,
+            late_audio=policy is not None,
             duration_ms=(time.perf_counter() - set_source_started) * 1000,
         )
-        return media_generation
+        return True
 
     def commit_presentation(self, state: VideoPresentationState, *, preview_natural_start: bool = False) -> bool:
         """Apply prepared metadata and begin accepting current video frames."""
@@ -1087,17 +1121,17 @@ class VideoArea(QWidget):
             self.displaySizeChanged.emit(QSizeF(float(width), float(height)))
         if self._early_preview_source:
             self._preview_natural_start = preview_natural_start and state.trim_range_ms is None
+        elif self._open_policy is not None:
+            self._preview_natural_start = self._open_policy.natural_zero_start and state.trim_range_ms is None
         if state.trim_range_ms is not None:
-            if self._early_preview_source:
-                self.set_trim_range_ms(*state.trim_range_ms, seek=False)
-            else:
-                self.set_trim_range_ms(*state.trim_range_ms)
+            self.set_trim_range_ms(*state.trim_range_ms, seek=False)
         if self._threaded_preview is None:
             duration_ms = self._pending_previous_duration_ms or self._player.duration()
             if duration_ms > 0:
                 self._on_duration_changed(duration_ms)
-            if not self._early_preview_source:
-                self._player.setPosition(self._trim_in_ms if self._trim_in_ms > 0 else 0)
+            if (not self._early_preview_source and self._open_policy is None
+                    and not (self._trim_in_ms and self._player.mediaStatus() == QMediaPlayer.MediaStatus.LoadingMedia)):
+                self._player.setPosition(self._trim_in_ms)
         self._pending_previous_duration_ms = 0
         self._accept_video_frames = True
         self._presentation_committed = True
@@ -1106,6 +1140,17 @@ class VideoArea(QWidget):
 
     def play(self) -> None:
         """Start or resume playback."""
+        if self._source_pending or self._fast_retry_pending:
+            return
+        if self._open_policy is not None and self._profile_scope == "detail":
+            self._start_detail_preroll()
+            return
+        if (self._trim_in_ms and self._profile_scope == "detail"
+                and self._player.mediaStatus() == QMediaPlayer.MediaStatus.LoadingMedia):
+            # Qt can ignore setPosition during LoadingMedia. A warm metadata
+            # hit or a default-probe retry must not start at the untrimmed zero.
+            self._play_trim_when_loaded = True
+            return
         # If playback previously reached ``EndOfMedia`` we keep the last frame
         # visible by stepping back a few milliseconds and pausing.  Pressing
         # play again should restart from the beginning instead of resuming
@@ -1131,6 +1176,41 @@ class VideoArea(QWidget):
             self._end_hold_display_ms = None
         self._player.play()
 
+    def _start_detail_preroll(self) -> None:
+        if (
+            self._detail_preroll or self._fast_retry_pending or not self._presentation_committed
+            or self._player.mediaStatus() != QMediaPlayer.MediaStatus.LoadedMedia
+        ):
+            return
+        self._detail_preroll = True
+        if not self._preview_natural_start or self._player.position() != 0:
+            self._player.setPosition(self._trim_in_ms)
+        # Decode a frame before starting the audio clock. A failed trial must
+        # never play a fraction of sound and then repeat it on the default load.
+        self._player.pause()
+
+    def _fast_open_timeout(self) -> None:
+        self._retry_fast_open("first_valid_frame_timeout")
+
+    def _retry_fast_open(self, reason: str) -> None:
+        if self._open_policy is None or self._fast_retry_pending:
+            return
+        self._fast_retry_pending = True
+        self._fast_open_timer.stop()
+        self._accept_video_frames = False
+        generation = self._media_generation
+
+        def retry() -> None:
+            if generation != self._media_generation or self._current_source is None:
+                return
+            if self._profile_scope == "detail":
+                self.fastOpenRetryRequested.emit(self._detail_request_generation, reason)
+            else:
+                self.mediaLoadFailed.emit(self._current_source, reason)
+
+        # Release signal-stack frame references before retiring the player.
+        QTimer.singleShot(0, self, retry)
+
     def is_playing(self) -> bool:
         """Return whether the underlying media player is actively playing."""
 
@@ -1142,6 +1222,7 @@ class VideoArea(QWidget):
 
     def pause(self) -> None:
         """Pause playback."""
+        self._play_trim_when_loaded = False
         self._player.pause()
 
     def prepare_preview_frame(self, *, defer_upload: bool = False) -> None:
@@ -1171,7 +1252,7 @@ class VideoArea(QWidget):
         if (
             self._preview_priming_generation != self._media_generation
             or self._current_source is None or self._preview_primed or self._preview_decoder_started
-            or self._threaded_preview is not None
+            or self._threaded_preview is not None or self._fast_retry_pending
         ):
             return
         if self._player.mediaStatus() in {
@@ -1180,8 +1261,8 @@ class VideoArea(QWidget):
             QMediaPlayer.MediaStatus.BufferedMedia,
         }:
             self._preview_decoder_started = True
-            if sys.platform == "win32" and self._profile_scope == "long_press_preview":
-                if self._preview_probe_bytes and not self._player.hasVideo():
+            if (sys.platform == "win32" or self._open_policy is not None) and self._profile_scope == "long_press_preview":
+                if self._probe_bytes and not self._player.hasVideo():
                     generation = self._media_generation
 
                     def missing_track() -> None:
@@ -1310,6 +1391,11 @@ class VideoArea(QWidget):
         """Invalidate queued frames and release every downstream frame owner."""
 
         self._media_generation += 1
+        self._fast_open_timer.stop()
+        self._source_pending = False
+        self._open_policy = None
+        self._detail_preroll = self._fast_retry_pending = False
+        self._play_trim_when_loaded = False
         self._preview_timestamp_error_generation = None
         self._retire_video_frame_delivery()
         self._preview_notified_generation = None
@@ -1496,11 +1582,18 @@ class VideoArea(QWidget):
             return
         if frame is None or not frame.isValid():
             return
-        if self._profile_scope == "long_press_preview":
+        check_trim = self._trim_in_ms > 0 and self._preview_first_valid_generation != frame_generation
+        if self._profile_scope == "long_press_preview" or self._open_policy is not None or check_trim:
+            if self._fast_retry_pending or self._play_trim_when_loaded:
+                return
+            if self._profile_scope == "detail" and self._open_policy is not None and not self._detail_preroll:
+                return
             if self._preview_primed and not self._preview_activated:
                 return
             pts = frame.startTime()
-            if self._trim_in_ms > 0 and pts < 0:
+            if self._trim_in_ms > 0 and pts < 0 and (
+                self._profile_scope == "long_press_preview" or self._open_policy is not None
+            ):
                 self._player.pause()
                 if self._preview_timestamp_error_generation != frame_generation:
                     self._preview_timestamp_error_generation = frame_generation
@@ -1523,6 +1616,11 @@ class VideoArea(QWidget):
                     return
             if self._preview_first_valid_generation != frame_generation:
                 self._preview_first_valid_generation = frame_generation
+                self._fast_open_timer.stop()
+                self._open_policy = None
+                if self._detail_preroll:
+                    self._detail_preroll = False
+                    self._player.play()
                 self._emit_profile_event(
                     "first_valid_frame_decoded", generation=self._detail_request_generation,
                     pts_us=pts, media_generation=frame_generation,
@@ -1621,6 +1719,12 @@ class VideoArea(QWidget):
             and self._current_source is not None
         ):
             self._profile_first_frame_logged = True
+            if self._profile_scope == "detail" and detail_profile_enabled():
+                self._emit_profile_event(
+                    "video_first_frame_staged", generation=self._detail_request_generation,
+                    media_generation=self._media_generation, pts_us=frame.startTime(),
+                    end_pts_us=frame.endTime(), trim_in_ms=self._trim_in_ms, trim_out_ms=self._trim_out_ms,
+                )
             log_detail_profile(
                 "video_area",
                 "first_frame",
@@ -1824,7 +1928,8 @@ class VideoArea(QWidget):
                 self._trim_in_ms = clamped_in
                 self._trim_out_ms = clamped_out
                 current_pos = self._player.position()
-                if current_pos > self._trim_out_ms and (not self._early_preview_source or self._preview_decoder_started):
+                if (current_pos > self._trim_out_ms and self._open_policy is None
+                        and (not self._early_preview_source or self._preview_decoder_started)):
                     self._player.setPosition(self._trim_out_ms)
         self._player_bar.set_duration(duration)
         self.durationChanged.emit(duration)
@@ -1860,6 +1965,24 @@ class VideoArea(QWidget):
             self._emit_profile_event(
                 "media_loaded", generation=self._detail_request_generation, media_generation=event_generation,
             )
+            policy = self._open_policy
+            if policy is not None:
+                if (not self._player.hasVideo() or len(self._player.videoTracks()) != 1
+                        or len(self._player.audioTracks()) != policy.audio_tracks
+                        or self._player.activeAudioTrack() < 0):
+                    self._retry_fast_open("missing_track")
+                    return
+                if abs(self._player.duration() - policy.duration_ms) > 2 or not self._player.isSeekable():
+                    self._retry_fast_open("timeline_mismatch")
+                    return
+                if self._profile_scope == "detail":
+                    self._start_detail_preroll()
+                    return
+            if self._play_trim_when_loaded and self._player.mediaStatus() == status:
+                self._play_trim_when_loaded = False
+                self._player.setPosition(self._trim_in_ms)
+                self._player.play()
+                return
             if self._early_preview_source and self._player.mediaStatus() == status:
                 self.previewSourceLoaded.emit(self._detail_request_generation)
             self._start_preview_decoder()
@@ -1904,6 +2027,9 @@ class VideoArea(QWidget):
         self._player.errorOccurred.connect(handle)
 
     def _on_error_occurred(self, _error: object, message: str) -> None:
+        if self._open_policy is not None:
+            self._retry_fast_open("load_error")
+            return
         source = self._current_source
         if source is None:
             return

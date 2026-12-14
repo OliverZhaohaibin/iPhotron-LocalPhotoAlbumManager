@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from collections.abc import Mapping
 
 from ..domain.video_metadata import SDR_VIDEO_TRANSFERS, VideoMetadata
@@ -123,3 +124,37 @@ def video_metadata_from_preview_header(meta: Mapping) -> VideoMetadata | None:
     if facts.duration_sec is None or facts.transfer not in SDR_VIDEO_TRANSFERS:
         return None
     return facts
+
+
+def fast_video_header(meta: Mapping) -> VideoMetadata | None:
+    """Validate metadata available without decoding packets, including the audio track."""
+    fmt = meta.get("format") or {}
+    if "mov" not in str(fmt.get("format_name", "")).split(","):
+        return None
+    tracks = meta.get("streams") or ()
+    video, = (track for track in tracks if track.get("codec_type") == "video")
+    audio, = (track for track in tracks if track.get("codec_type") == "audio")
+    if (
+        (video.get("codec_name"), video.get("codec_tag_string")) not in {("h264", "avc1"), ("hevc", "hvc1")}
+        or video.get("sample_aspect_ratio") != "1:1"
+        or int(video.get("extradata_size", 0)) <= 0
+        or int(audio.get("channels", 0)) <= 0 or int(audio.get("sample_rate", 0)) <= 0
+        or not (str(audio.get("codec_name")).startswith("pcm_") or (
+            audio.get("codec_name") == "aac" and int(audio.get("extradata_size", 0)) > 0
+        ))
+    ):
+        return None
+    facts = video_metadata_from_probe(meta, header_only=True)
+    if facts.transfer not in SDR_VIDEO_TRANSFERS:
+        return None
+    # -nofind_stream_info can omit format.start_time and format.duration.
+    # Never infer the timeline of an edit list or a shorter video track.
+    durations = [float(track["duration"]) for track in (video, audio)]
+    if (
+        any(not math.isfinite(value) or value <= 0 for value in durations)
+        or abs(durations[0] - durations[1]) > 0.001
+        or any(int(track["start_pts"]) != 0 or float(track["start_time"]) != 0 for track in (video, audio))
+        or float(fmt.get("start_time", 0)) != 0
+    ):
+        return None
+    return replace(facts, duration_sec=max(durations), natural_zero_start=True, self_describing_tracks=True)

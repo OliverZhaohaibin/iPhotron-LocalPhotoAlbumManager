@@ -4,6 +4,22 @@ This protocol measures the production Gallery gesture, not a second media player
 The supported graphics contract remains Metal on macOS and OpenGL QRhi on
 Windows/Linux; D3D11 remains the existing Detail-only experiment.
 
+## Late audio in original MOV/MP4
+
+For source comparisons, run `collect --source-tree .` with the checkout's
+Python interpreter in a native desktop session. Compare identical manifests
+on the baseline and candidate. Include a late-audio original and its edited,
+trimmed copy, an ordinary interleaved MP4 and HEVC. Alternate cold and hot
+groups, 30 repetitions each. The cold action evicts the layout decision with
+the other header facts. Preserve the same file URL, animation and GPU reveal
+milestones. Check `preview_video_source_set` for `late_audio` and `probe_bytes`,
+`preview_limited_probe_retry` for fallback, and `visible_content` for trim.
+Verify zero retained media at close and no GUI media reads, including 100
+successive previews and 100 pre-confirmation cancellations. Use
+`IPHOTO_VIDEO_FAST_OPEN=0` for a separate automatic-policy control. Leave
+the Windows front-index and threaded experiments disabled during comparisons.
+Source observations retain `performance_evidence=false`.
+
 ## V4 Windows original-source validation
 
 Use `3909ccf3` as the implementation baseline and backport the same benchmark

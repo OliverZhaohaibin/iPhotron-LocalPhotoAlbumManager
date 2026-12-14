@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the opt-in Detail harness against a packaged application."""
+"""Run the isolated Detail harness against a package or a source checkout."""
 
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ def _load_manifest(path: Path) -> dict:
         if not isinstance(item, dict) or not str(item.get("path") or "").strip():
             raise ValueError("each manifest sample requires a relative path")
         relatives = [Path(str(item["path"]))]
-        switch_paths = item.get("switch_paths", ())
+        switch_paths = item.get("switch_paths", [])
         if not isinstance(switch_paths, list):
             raise ValueError("sample switch_paths must be an array")
         relatives.extend(Path(str(value)) for value in switch_paths)
@@ -79,18 +79,25 @@ def _copy_benchmark_library(source_root: Path, destination: Path, samples: list[
 
 
 def run(args: argparse.Namespace) -> int:
-    executable = _resolve_executable(args.app)
+    source_tree = args.source_tree.absolute() if args.source_tree else None
+    command = (
+        [sys.executable, str(source_tree / "src/entrypoint.py")]
+        if source_tree else [str(_resolve_executable(args.app))]
+    )
     source_library = args.library.expanduser().absolute()
     manifest = _load_manifest(args.manifest)
     output_dir = args.output_dir.expanduser().absolute()
     output_dir.mkdir(parents=True, exist_ok=True)
     events_path = output_dir / "events.jsonl"
+    if events_path.exists():
+        raise ValueError("use a new output directory for each benchmark")
     metadata_path = output_dir / "runtime.json"
     summary_path = output_dir / "summary.json"
     validation_path = output_dir / "validation.json"
 
     with tempfile.TemporaryDirectory(prefix="iphoto-detail-benchmark-") as temporary:
-        library_copy = Path(temporary) / "library"
+        # Match the session's canonical root (e.g. /var -> /private/var on macOS).
+        library_copy = Path(temporary).resolve() / "library"
         _copy_benchmark_library(source_library, library_copy, manifest["samples"])
         plan = {
             **manifest,
@@ -108,10 +115,13 @@ def run(args: argparse.Namespace) -> int:
                 "IPHOTO_DETAIL_BENCHMARK_METADATA": str(metadata_path),
                 "IPHOTO_DETAIL_BENCHMARK_COMMIT": str(args.commit),
                 "IPHOTO_DETAIL_BENCHMARK_BUILD": str(args.build_label),
+                "IPHOTO_SETTINGS_PATH": str(Path(temporary) / "settings.json"),
+                "IPHOTO_LOG_DIR": str(output_dir / "application-logs"),
             }
         )
-        completed = subprocess.run(  # noqa: S603 - explicit user-supplied packaged executable
-            [str(executable)],
+        completed = subprocess.run(  # noqa: S603 - explicit benchmark target
+            command,
+            cwd=source_tree,
             env=environment,
             check=False,
             timeout=max(60, int(args.timeout_seconds)),
@@ -148,7 +158,9 @@ def run(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--app", required=True, type=Path)
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--app", type=Path)
+    target.add_argument("--source-tree", type=Path, help="run the checkout with this Python interpreter")
     parser.add_argument("--library", required=True, type=Path)
     parser.add_argument("--manifest", required=True, type=Path)
     parser.add_argument("--output-dir", required=True, type=Path)

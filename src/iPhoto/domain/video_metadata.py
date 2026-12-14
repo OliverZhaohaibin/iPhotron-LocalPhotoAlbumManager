@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from os import stat_result
 
 SDR_VIDEO_TRANSFERS = frozenset({"bt709", "smpte170m", "bt470bg", "iec61966-2-1"})
+FAST_VIDEO_PROBE_BYTES = 64 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class VideoOpenPolicy:
+    """Verified expectations for a reduced-probe attempt on the original file."""
+
+    duration_ms: int
+    natural_zero_start: bool
+    audio_tracks: int = 1
+    probe_bytes: int = FAST_VIDEO_PROBE_BYTES
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +45,7 @@ class VideoMetadata:
     pixel_format: str | None = None
     natural_zero_start: bool = False
     limited_probe_metadata: bool = False
+    self_describing_tracks: bool = False
 
     @property
     def display_size(self) -> tuple[int, int]:

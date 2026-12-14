@@ -137,3 +137,49 @@ def test_detail_benchmark_groups_categories_and_validates_strict_gates(tmp_path)
 
     assert summary["categories"]["jpeg-hot"]["click_to_image"]["count"] == 30
     assert validation["passed"] is True
+
+
+def test_source_runner_isolates_settings_and_uses_python_entrypoint(tmp_path, monkeypatch):
+    import sys
+    from pathlib import Path
+    from unittest.mock import Mock
+    from tools import run_detail_packaged_benchmark as runner
+    from iPhoto.bootstrap.bootstrap_settings import bootstrap_settings_path
+    from iPhoto.settings.manager import default_settings_path
+
+    (tmp_path / "clip.mov").write_bytes(b"fixture")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"samples": [{"path": "clip.mov"}]}))
+
+    def launch(command, *, cwd, env, **kwargs):
+        assert command == [sys.executable, str(tmp_path / "src/entrypoint.py")]
+        assert cwd == tmp_path
+        for key in ("IPHOTO_DETAIL_BENCHMARK_PLAN", "IPHOTO_SETTINGS_PATH"):
+            monkeypatch.setenv(key, env[key])
+        assert default_settings_path() == bootstrap_settings_path() == Path(env["IPHOTO_SETTINGS_PATH"])
+        plan = json.loads(Path(env["IPHOTO_DETAIL_BENCHMARK_PLAN"]).read_text())
+        copy = Path(plan["library_root"]) / "clip.mov"
+        assert not copy.samefile(tmp_path / "clip.mov")
+        assert copy.read_bytes() == b"fixture"
+        return Mock(returncode=7)
+
+    monkeypatch.setattr(runner.subprocess, "run", launch)
+    assert runner.main([
+        "--source-tree", str(tmp_path), "--manifest", str(manifest),
+        "--library", str(tmp_path), "--output-dir", str(tmp_path / "result"),
+    ]) == 7
+
+
+def test_detail_benchmark_rejects_untrimmed_start_and_accepts_overlap(tmp_path):
+    events = []
+    for generation, pts in enumerate((0, 5689017), 1):
+        events.extend([
+            dict(stage="video_first_frame_staged", generation=generation, monotonic_ms=10,
+                 details=dict(pts_us=pts, end_pts_us=pts + 16683, trim_in_ms=5700, trim_out_ms=20000)),
+            dict(stage="video_first_frame_presented", generation=generation, monotonic_ms=15),
+        ])
+    trace = tmp_path / "events.jsonl"
+    trace.write_text("".join(json.dumps(event) + "\n" for event in events))
+    result = summarize([trace])
+    assert result["diagnostics"]["invalid_video_starts"] == 1
+    assert not next(item for item in validate_summary(result)["checks"] if item["name"] == "invalid_video_starts")["passed"]

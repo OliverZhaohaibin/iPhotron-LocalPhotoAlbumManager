@@ -977,13 +977,34 @@ release retains the existing 150 ms close delay. Cached source-revision changes,
 invalidation of the pressed row, model resets, library epochs and session
 replacement retire the request.
 
-Windows uses the normal Qt probe by default. The limited-probe experiment is
-restricted to unedited standalone MP4/MOV with versioned, validated SDR AVC facts
-and a bounded check for a front-loaded index. Its 64 KiB probe may retry once with
-normal settings after load failure, a missing track, or one second without an
-eligible frame. The old source retires first. A bounded, process-local record
-keeps that version on the normal route for subsequent presses. Release cancels
-the retry. Muted Windows previews disable the audio track before playback.
+For local standalone MOV/MP4 on macOS and Windows with Qt FFmpeg, preview and
+Detail share the session's original-video opening policy. A worker walks at most
+256 ISO BMFF box headers and seeks over media data, including for a tail index.
+A first audio chunk more than 64 KiB beyond the video start and beyond its first
+sample qualifies for further validation. The versioned header cache keeps this
+decision separate from full stream probes. Indexed facts or an FFprobe header
+must establish a single self-describing SDR AVC/HEVC track, PCM/AAC audio,
+orientation, a zero origin and consistent movie and track durations.
+Ordinary files, ambiguous layouts, Live Photo and Linux retain normal probing.
+The older Windows front-index AVC experiment remains opt-in and independent.
+
+Detail suppresses both surfaces immediately. A worker can overlap normal Qt
+opening with metadata preparation. The coordinator retains up to 128 ordinary
+open hints for its library. A matching Gallery revision may start Qt with
+default options immediately. Only the worker's full identity check can authorize
+reduced probing. For a verified late audio layout, the same
+player receives a 64 KiB probe budget before opening the original file URL.
+This is a stream-analysis budget, not a byte limit on individual packets.
+The budget never changes the render format, edit sidecar or trim. Muted
+previews disable audio after track verification. Detail keeps the audio track
+and prerolls paused until the first eligible frame so a retry cannot replay audio.
+On a load, track or timeline failure, or one second without an eligible frame,
+retire the source, recheck file and edit versions on a worker and retry once
+with normal options in the same transaction. Cancellation invalidates retries.
+Both players share a 128-entry process-local failure history keyed by full
+file identity, Qt version and backend. `IPHOTO_VIDEO_FAST_OPEN=0` disables the
+automatic route for diagnostics. No derivative media or persistent index is created.
+
 While the left button is held, Windows hover changes from the preview tools
 keep the confirmed gesture active. Dragging off the tile still cancels it.
 During a video or Live Photo press, Gallery keeps the tile in place when Qt

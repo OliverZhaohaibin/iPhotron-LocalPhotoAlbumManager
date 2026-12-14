@@ -10,7 +10,7 @@ from types import MappingProxyType
 from typing import Any
 
 from ..ports.media import EditServicePort, VideoMetadataPort
-from ...domain.video_metadata import FileRevision, SDR_VIDEO_TRANSFERS, VideoMetadata
+from ...domain.video_metadata import FileRevision, SDR_VIDEO_TRANSFERS, VideoMetadata, VideoOpenPolicy
 
 
 def _frozen(values: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -47,6 +47,8 @@ class VideoPreparationRequest:
     duration_hint: float | None = None
     prefer_preview_header: bool = False
     try_limited_preview_probe: bool = False
+    try_fast_open: bool = False
+    fast_open_exclusions: frozenset[tuple[Path, FileRevision]] = frozenset()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "info", _frozen(self.info))
@@ -60,6 +62,7 @@ class ResolvedVideoSource:
     adjustment_path: Path
     revision: FileRevision
     limited_probe: bool = False
+    open_policy: VideoOpenPolicy | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +81,7 @@ class PreparedVideo:
     sidecar_revision: FileRevision | None = None
     preview_header_verified: bool = False
     source_revision: FileRevision | None = None
+    open_policy: VideoOpenPolicy | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "adjustments", _frozen(self.adjustments))
@@ -175,8 +179,11 @@ class VideoPreparationService:
         header = None
         limited_verified = False
         source_revision = None
+        open_policy = None
+        fast_candidate = request.try_fast_open and not request.is_live and path.suffix.lower() in {".mov", ".mp4"}
         if (
             on_source_resolved is None
+            and not fast_candidate
             and request.prefer_preview_header
             and not request.is_live
             and not request.allow_qt_metadata_fallback
@@ -184,23 +191,40 @@ class VideoPreparationService:
             and (persisted_edits is None or not persisted_edits.sidecar_exists(request.adjustment_path))
         ):
             header = self._metadata.prepare_preview_header(path, cancelled=is_cancelled)
-        if on_source_resolved is None:
+        if on_source_resolved is None and not fast_candidate:
             resolved_path, size, mtime_ns, metadata = header or self._metadata.prepare(path, hints, **options)
         else:
             resolved_path, source_revision, can_open = self._metadata.identify_source(path)
             check()
+            fast_facts = None
+            if can_open and fast_candidate and (resolved_path, source_revision) not in request.fast_open_exclusions:
+                fast_facts = self._metadata.fast_open_metadata(
+                    resolved_path, source_revision, cancelled=is_cancelled,
+                )
+                if fast_facts is not None and fast_facts.duration_sec:
+                    open_policy = VideoOpenPolicy(
+                        round(fast_facts.duration_sec * 1000), fast_facts.natural_zero_start,
+                    )
+                else:
+                    fast_facts = None
             limited_verified = (
-                can_open and request.try_limited_preview_probe and not request.is_live
+                not open_policy and can_open and request.try_limited_preview_probe and not request.is_live
                 and not (visible or adjusted)
                 and self._metadata.supports_limited_preview_probe(resolved_path, source_revision)
                 and (persisted_edits is None or not persisted_edits.sidecar_exists(request.adjustment_path))
             )
             check()
-            if can_open:
+            if can_open and on_source_resolved is not None:
                 on_source_resolved(ResolvedVideoSource(
                     request.asset_id, resolved_path, request.adjustment_path, source_revision, limited_verified,
+                    open_policy,
                 ))
-            metadata = self._metadata.prepare_resolved(resolved_path, source_revision, hints, cancelled=is_cancelled)
+            if fast_facts is not None:
+                metadata = fast_facts
+            elif request.allow_qt_metadata_fallback:
+                _, _, _, metadata = self._metadata.prepare(resolved_path, hints, **options)
+            else:
+                metadata = self._metadata.prepare_resolved(resolved_path, source_revision, hints, cancelled=is_cancelled)
             size, mtime_ns = source_revision.size_bytes, source_revision.mtime_ns
         check()
         sidecar_path = sidecar_revision = None
@@ -246,6 +270,7 @@ class VideoPreparationService:
             sidecar_revision,
             preview_header_verified=header is not None or limited_verified,
             source_revision=source_revision,
+            open_policy=open_policy,
         )
         if source_revision is not None:
             # Also cover a resolved notification whose playback route was declined.

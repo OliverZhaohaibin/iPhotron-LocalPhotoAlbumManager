@@ -1190,3 +1190,35 @@ def test_macos_unexposed_speculation_can_rebind_before_native_profile_activation
         assert popup._active_render_profile == "edited"
         with pytest.raises(RuntimeError, match="fresh native popup shell"):
             popup._prepare_video_area_for_profile("raw")
+
+
+def test_fast_edited_preview_retries_without_hiding_single_surface(windows_preview, monkeypatch):
+    from iPhoto.domain.video_metadata import FileRevision, VideoOpenPolicy
+    from iPhoto.gui import video_open
+
+    window, popup, prepared = windows_preview
+    monkeypatch.setattr(window, "_requires_gpu_reveal_barrier", False)
+    popup.prepare_media = Mock()
+    popup._video_area.stop = Mock()
+    popup.setWindowOpacity = Mock()
+    prepared = replace(
+        prepared, open_policy=VideoOpenPolicy(2000, True), source_revision=FileRevision(42, 99, 101, 2, 3),
+        trim_range_ms=(750, 1500), adjusted_preview=True, adjustments={"Exposure": 0.3},
+    )
+    key = video_open.probe_key(prepared.media_path, prepared.source_revision)
+    try:
+        window._request_is_current = lambda generation: generation == 1
+        window.prepare_preview(prepared, _transaction(prepared))
+        options = popup.prepare_media.call_args.kwargs
+        assert options["preview_probe_bytes"] == 65536
+        assert options["presentation_state"].open_policy == prepared.open_policy
+        window._limited_probe_timeout()
+        assert key in video_open.probe_failures
+        assert window.resume_verified_retry(1, prepared)
+        options = popup.prepare_media.call_args.kwargs
+        assert "preview_probe_bytes" not in options and options["presentation_state"].open_policy is None
+        assert options["trim_range_ms"] == (750, 1500)
+        assert options["adjustments"] == {"Exposure": 0.3}
+        popup.setWindowOpacity.assert_not_called()
+    finally:
+        video_open.probe_failures.pop(key, None)

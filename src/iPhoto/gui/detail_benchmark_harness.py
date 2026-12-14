@@ -1,4 +1,4 @@
-"""Opt-in packaged Detail benchmark driver using production Gallery actions."""
+"""Opt-in Detail benchmark driver using production Gallery actions."""
 
 from __future__ import annotations
 
@@ -78,6 +78,9 @@ class PackagedDetailBenchmarkHarness(QObject):
             return
 
         self._library_root = library_root
+        if plan.get("mute_output"):
+            # Keep audio decoding and track selection active in unattended runs.
+            self._runtime._playback._player_view.video_area.set_muted(True)
         self._sample_manifest = [
             {
                 "category": sample.category,
@@ -129,11 +132,9 @@ class PackagedDetailBenchmarkHarness(QObject):
                 self._finish("complete", exit_code=0)
             return
         item = self._queue.pop(0)
-        indexed_rows = [
-            self._runtime._gallery_store.row_for_path(path)
-            for path in (item.path, *item.switch_paths)
-        ]
-        if any(row is None or int(row) < 0 for row in indexed_rows):
+        # A scan can publish SQL positions before the visible Gallery window
+        # reflects that revision. Only issue a click on the intended asset.
+        if any(self._ready_row(path) is None for path in (item.path, *item.switch_paths)):
             self._attempts += 1
             if self._attempts > 300:
                 self._finish(f"asset_not_indexed:{item.path.name}", exit_code=2)
@@ -162,6 +163,17 @@ class PackagedDetailBenchmarkHarness(QObject):
                 self._open_benchmark_path(path, item.category, is_final=is_final),
             )
 
+    def _ready_row(self, path: Path) -> int | None:
+        store = self._runtime._gallery_store
+        row = store.row_for_path(path)
+        if row is None or row < 0:
+            return None
+        asset = store.asset_at(row)
+        if asset is None:
+            store.ensure_row_loaded(row)
+            asset = store.asset_at(row)
+        return row if asset is not None and asset.abs_path == path else None
+
     def _open_benchmark_path(
         self,
         path: Path,
@@ -169,7 +181,7 @@ class PackagedDetailBenchmarkHarness(QObject):
         *,
         is_final: bool,
     ) -> None:
-        row = self._runtime._gallery_store.row_for_path(path)
+        row = self._ready_row(path)
         if row is None or int(row) < 0:
             self._finish(f"asset_not_indexed:{path.name}", exit_code=2)
             return
@@ -186,21 +198,30 @@ class PackagedDetailBenchmarkHarness(QObject):
     def _prepare_cache_group(self, item: _BenchmarkItem) -> None:
         player = self._runtime._playback._player_view
         if item.cache_group == "cold":
-            player.clear_frame_cache()
-            root = player._decode_backend.store.root
-            library_root = self._library_root
-            if (
-                root is not None
-                and library_root is not None
-                and root.is_relative_to(library_root)
-                and root.exists()
-            ):
-                shutil.rmtree(root)
+            from iPhoto.utils import ffmpeg
+
+            ffmpeg._probe_video_rotation_info_cached.cache_clear()
+            ffmpeg._probe_video_header_cached.cache_clear()
+            ffmpeg.clear_indexed_video_facts()
+            # A video metadata miss must not remove the open still-cache index
+            # (including its live lock file) in the benchmark process.
+            asset = self._runtime._gallery_store.find_dto_by_path(item.path)
+            if asset is None or not asset.is_video:
+                player.clear_frame_cache()
+                root = player._decode_backend.store.root
+                library_root = self._library_root
+                if (
+                    root is not None
+                    and library_root is not None
+                    and root.is_relative_to(library_root)
+                    and root.exists()
+                ):
+                    shutil.rmtree(root)
         elif item.cache_group == "disk":
             player.clear_frame_cache()
         elif item.cache_group == "memory":
             player.image_viewer.clear_still_residency()
-        elif item.cache_group not in {"gpu", "preserve"}:
+        elif item.cache_group not in {"gpu", "preserve", "hot"}:
             raise OSError(f"unknown cache group: {item.cache_group}")
         if item.scenario == "sidecar-only":
             sidecar = item.path.with_suffix(".ipo")
@@ -237,7 +258,7 @@ class PackagedDetailBenchmarkHarness(QObject):
 
     def _run_post_present_scenario(self, item: _BenchmarkItem) -> int:
         scenario = item.scenario
-        if scenario in {"open", "sidecar-only", "rapid-switch"}:
+        if scenario in {"open", "gallery-open", "sidecar-only", "rapid-switch"}:
             return 0
         if scenario == "fullscreen":
             self._runtime._window.enter_fullscreen()
@@ -283,6 +304,9 @@ class PackagedDetailBenchmarkHarness(QObject):
         self._completed += 1
         self._active = None
         self._active_final_transaction = None
+        if item.scenario == "gallery-open":
+            # Keep the cost of returning to Gallery separate from a fresh click.
+            self._runtime._detail_vm.back_to_gallery()
         QTimer.singleShot(self._interval_ms, self._dispatch_next)
 
     def _on_failed(self, snapshot: object) -> None:

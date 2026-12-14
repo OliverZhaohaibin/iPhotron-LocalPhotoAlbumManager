@@ -4,6 +4,30 @@
 
 ## 采集
 
+### 源码运行与原始视频对照
+
+在原生桌面使用项目解释器运行源码。临时图库、设置及着色器目录与日常图库隔离。
+同一素材在 manifest 中依次放入 `cold` 和 `hot`，category 包含 `video` 和对应的缓存组。
+冷组清除应用内视频探测和布局缓存，热组复用元数据。两者都重新打开原文件。
+设置 `scenario: gallery-open` 可在每次呈现后通过 Detail 返回图库，再发起下一次点击。
+默认的 `open` 场景连续切换，计时包含上一个视频的播放器释放开销。
+可在 manifest 顶层指定 `"mute_output": true`，此时只静音输出设备，音轨依然参与解码。
+
+```bash
+.venv/bin/python tools/run_detail_packaged_benchmark.py --source-tree . \
+  --library /absolute/test/corpus --manifest /absolute/test/manifest.json \
+  --output-dir benchmark-output/detail/source-candidate --repetitions 30 \
+  --baseline-summary benchmark-output/detail/source-baseline/summary.json
+```
+
+使用 `video_open_policy`、`video_preparation_ready`、`video_source_set`、
+`media_loaded`、`first_valid_frame_decoded`、`video_first_frame_staged` 和
+`video_first_frame_presented` 区分策略判定、探测、解码和首次提交。
+检查帧的起止时间与剪辑区间是否重叠，要求 `invalid_video_starts` 为零，并统计 `video_fast_open_retry`。
+对照组可通过 `IPHOTO_VIDEO_FAST_OPEN=0` 关闭自动加速。
+源码运行保留 `packaged=false`，完成数、绝对门槛和相对改善分开报告。
+即使所有交互完成，未达到延迟门槛时工具也会返回 2。
+
 ### 自动 packaged harness（Phase 5）
 
 先复制示例 manifest，并为每个平台补齐专用 JPEG/PNG/HEIC/RAW、MP4/MOV/MKV、H.264/H.265、4K/HDR

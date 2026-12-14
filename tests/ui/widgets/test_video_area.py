@@ -3283,3 +3283,109 @@ def test_native_renderer_initialization_failure_notifies_owner(qapp, mocker):
     renderer.initialize(mocker.Mock())
     assert failed.count() == 1 and not renderer._initialized
     renderer.close()
+
+
+def _open_trial(area, *, trim=None, audio=True, duration=3000):
+    from iPhoto.domain.video_metadata import VideoOpenPolicy
+
+    area.begin_load(Path("/fake/late.mov"), 17, defer_source=True)
+    assert area._player.source_probe_sizes == []
+    player = area._player
+    player.videoTracks = lambda: [1]
+    player.audioTracks = lambda: [1] if audio else []
+    player.activeAudioTrack = lambda: player.active_audio_track
+    player.isSeekable = lambda: True
+    area.open_pending_source(16)
+    area.open_pending_source(17, VideoOpenPolicy(3000, True))
+    area.open_pending_source(17)
+    assert player.source_probe_sizes == [65536]
+    area.commit_presentation(VideoPresentationState(17, {}, trim, False, 0, 64, 64, False))
+    if area._profile_scope == "long_press_preview":
+        area.prepare_preview_frame()
+    else:
+        area.play()
+    player._duration = duration
+    player._media_status = QMediaPlayer.MediaStatus.LoadedMedia
+    area._on_media_status_changed(player._media_status)
+
+
+@pytest.mark.parametrize("scope", ["detail", "long_press_preview"])
+@pytest.mark.parametrize("trim", [None, (1000, 2500)])
+def test_fast_open_waits_for_tracks_and_seeks_once(qapp, mocker, scope, trim):
+    area = VideoArea(profile_scope=scope)
+    seeks = mocker.patch.object(area._player, "setPosition", wraps=area._player.setPosition)
+    _open_trial(area, trim=trim)
+    assert [call.args[0] for call in seeks.call_args_list] == ([] if trim is None else [1000])
+    assert area._player.active_audio_track == (-1 if scope == "long_press_preview" else 0)
+    assert area.is_playing() == (scope == "long_press_preview")
+    fmt = QVideoFrameFormat(QSize(64, 64), QVideoFrameFormat.PixelFormat.Format_RGBA8888)
+    frame = QVideoFrame(fmt)
+    if trim:
+        frame.setStartTime(300000)
+        frame.setEndTime(333000)
+        area._queue_video_frame(frame)
+        assert area._pending_video_frame is None
+    frame.setStartTime(990000 if trim else 0)
+    frame.setEndTime(1023000 if trim else 33000)
+    area._queue_video_frame(frame)
+    assert area.is_playing() == (scope == "detail")
+    assert area._open_policy is None and not area._fast_open_timer.isActive()
+    area.stop()
+
+
+@pytest.mark.parametrize("failure", ["missing_track", "timeline_mismatch", "load_error", "first_valid_frame_timeout"])
+def test_fast_detail_error_requests_one_retry_before_audio(qapp, failure):
+    area = VideoArea()
+    retries, errors = [], []
+    area.fastOpenRetryRequested.connect(lambda *args: retries.append(args))
+    area.mediaLoadFailed.connect(lambda *args: errors.append(args))
+    _open_trial(area, audio=failure != "missing_track", duration=1000 if failure == "timeline_mismatch" else 3000)
+    if failure == "first_valid_frame_timeout":
+        area._fast_open_timeout()
+    area._on_error_occurred(None, "failed")
+    area._fast_open_timeout()
+    assert not area.is_playing()
+    qapp.processEvents()
+    assert not errors and retries == [(17, failure)]
+    area.stop()
+    area.begin_load(Path("/fake/late.mov"), 17)
+    assert area._player.source_probe_sizes[-1] == -1
+    area._on_error_occurred(None, "default failed")
+    assert errors == [(Path("/fake/late.mov"), "default failed")]
+    area.stop()
+
+
+def test_fast_detail_retry_discarded_after_cancellation(qapp):
+    area = VideoArea()
+    retries = []
+    area.fastOpenRetryRequested.connect(lambda *args: retries.append(args))
+    _open_trial(area, audio=False)
+    area.stop()
+    qapp.processEvents()
+    assert not retries
+
+
+def test_default_detail_retry_waits_for_loaded_before_trim_seek(qapp, mocker):
+    area = VideoArea()
+    player = area._player
+    seeks = mocker.patch.object(player, "setPosition", wraps=player.setPosition)
+    area.begin_load(Path("/fake/edited.mov"), 9)
+    player._media_status = QMediaPlayer.MediaStatus.LoadingMedia
+    area.commit_presentation(VideoPresentationState(9, {}, (5700, 20000), False, 0, 64, 64, False))
+    area.play()
+    seeks.assert_not_called()
+    assert not area.is_playing()
+    player._media_status = QMediaPlayer.MediaStatus.LoadedMedia
+    area._on_media_status_changed(player._media_status)
+    seeks.assert_called_once_with(5700)
+    assert area.is_playing()
+    frame = QVideoFrame(QVideoFrameFormat(QSize(64, 64), QVideoFrameFormat.PixelFormat.Format_RGBA8888))
+    frame.setStartTime(0)
+    frame.setEndTime(16683)
+    area._queue_video_frame(frame)
+    assert area._pending_video_frame is None
+    frame.setStartTime(5689017)
+    frame.setEndTime(5705700)
+    area._queue_video_frame(frame)
+    assert area._pending_video_frame.startTime() == 5689017
+    area.stop()

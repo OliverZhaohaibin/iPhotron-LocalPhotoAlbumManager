@@ -1689,7 +1689,8 @@ class VideoArea(QWidget):
             return
         if frame is None or not frame.isValid():
             return
-        check_trim = self._trim_in_ms > 0 and self._preview_first_valid_generation != frame_generation
+        first_frame = self._preview_first_valid_generation != frame_generation
+        check_trim = self._trim_in_ms > 0 and first_frame
         if self._profile_scope == "long_press_preview" or self._open_policy is not None or check_trim:
             if self._fast_retry_pending or self._play_trim_when_loaded:
                 return
@@ -1721,21 +1722,22 @@ class VideoArea(QWidget):
                 starts_after_trim = trim_out_us > trim_in_us and pts >= trim_out_us
                 if ends_before_trim or starts_after_trim:
                     return
-            if self._preview_first_valid_generation != frame_generation:
-                self._preview_first_valid_generation = frame_generation
+        if first_frame:
+            self._preview_first_valid_generation = frame_generation
+            self._emit_profile_event(
+                "first_valid_frame_decoded", generation=self._detail_request_generation,
+                pts_us=frame.startTime(), media_generation=frame_generation,
+            )
+            if self._open_policy is not None:
                 self._fast_open_timer.stop()
                 self._open_policy = None
-                if self._detail_preroll:
-                    self._detail_preroll = False
-                    self._player.play()
-                self._emit_profile_event(
-                    "first_valid_frame_decoded", generation=self._detail_request_generation,
-                    pts_us=pts, media_generation=frame_generation,
-                )
-                if self._preview_priming_generation == frame_generation and not self._preview_activated:
-                    self._preview_primed = True
-                    self._player.pause()
-                    self._emit_profile_event("speculative_frame_paused", generation=self._detail_request_generation)
+            if self._detail_preroll:
+                self._detail_preroll = False
+                self._player.play()
+            if self._preview_priming_generation == frame_generation and not self._preview_activated:
+                self._preview_primed = True
+                self._player.pause()
+                self._emit_profile_event("speculative_frame_paused", generation=self._detail_request_generation)
         queued_frame = frame
         if QVideoFrame is not None:
             try:

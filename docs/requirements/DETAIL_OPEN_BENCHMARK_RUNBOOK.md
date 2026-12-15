@@ -23,6 +23,8 @@
 使用 `video_open_policy`、`video_preparation_ready`、`video_source_set`、
 `media_loaded`、`first_valid_frame_decoded`、`video_first_frame_staged` 和
 `video_first_frame_presented` 区分策略判定、探测、解码和首次提交。
+默认探测与快速打开都应在每次加载的首个有效帧通过筛选后记录一次
+`first_valid_frame_decoded`。确认两组均有 `loaded_to_decoded` 和 `decoded_to_presented` 样本。
 检查帧的起止时间与剪辑区间是否重叠，要求 `invalid_video_starts` 为零，并统计 `video_fast_open_retry`。
 对照组可通过 `IPHOTO_VIDEO_FAST_OPEN=0` 关闭自动加速。
 源码运行保留 `packaged=false`，完成数、绝对门槛和相对改善分开报告。

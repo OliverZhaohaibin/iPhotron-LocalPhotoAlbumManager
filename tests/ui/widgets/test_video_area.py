@@ -3520,6 +3520,33 @@ def test_fast_detail_retry_discarded_after_cancellation(qapp):
     assert not retries
 
 
+@pytest.mark.parametrize("trim", [None, (0, 2500), (1000, 2500)])
+def test_default_detail_profiles_only_the_first_eligible_frame_per_load(qapp, mocker, trim):
+    area = VideoArea()
+    emit = mocker.patch.object(video_area_module, "emit_detail_event")
+    frame = QVideoFrame(QVideoFrameFormat(QSize(64, 64), QVideoFrameFormat.PixelFormat.Format_RGBA8888))
+    for generation in (17, 18):
+        media = area.begin_load(Path("/fake/default.mp4"), generation)
+        area.commit_presentation(VideoPresentationState(generation, {}, trim, False, 0, 64, 64, False))
+        emit.reset_mock()
+        area._queue_video_frame(frame, generation=media - 1)
+        area._queue_video_frame(QVideoFrame())
+        frame.setStartTime(0)
+        frame.setEndTime(33000)
+        if trim and trim[0]:
+            area._queue_video_frame(frame)
+            frame.setStartTime(990000)
+            frame.setEndTime(1023000)
+        emit.assert_not_called()
+        area._queue_video_frame(frame)
+        area._queue_video_frame(frame)
+        emit.assert_called_once_with(
+            "first_valid_frame_decoded", generation=generation,
+            pts_us=frame.startTime(), media_generation=media,
+        )
+    area.stop()
+
+
 def test_default_detail_retry_waits_for_loaded_before_trim_seek(qapp, mocker):
     area = VideoArea()
     player = area._player

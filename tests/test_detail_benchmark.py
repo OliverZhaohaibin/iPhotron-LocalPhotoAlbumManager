@@ -29,6 +29,36 @@ def test_detail_benchmark_summarizes_completed_and_cancelled(tmp_path) -> None:
     assert result["metrics"]["image_to_face"]["p50_ms"] == 20.0
 
 
+def test_gallery_click_times_include_release_and_original_preloaded_source(tmp_path):
+    trace = tmp_path / "events.jsonl"
+    events = [
+        ("click_received", 105, {}),
+        ("benchmark_sample_started", 106, {"category": "raw", "press_at_ms": 30, "release_at_ms": 100}),
+        ("video_preload_adopted", 108, {"source_at_ms": 10, "loaded_at_ms": 90}),
+        ("media_loaded", 109, {}),
+        ("first_valid_frame_decoded", 185, {}),
+        ("video_first_frame_presented", 200, {}),
+        ("desktop_video_visible", 250, {"clock": "dxgi_last_present", "present_ms": 214}),
+        ("benchmark_video_cost", 201, {"process_cpu_ms": 202, "process_read_bytes": 100}),
+    ]
+    trace.write_text("\n".join(
+        json.dumps(dict(stage=stage, generation=1, monotonic_ms=t, details=details))
+        for stage, t, details in events
+    ))
+    result = summarize([trace])
+    counters = result["diagnostics"]["video_open"]
+    assert counters["process_cpu_ms"]["p50"] == 202
+    assert counters["process_read_bytes"]["p95"] == 100
+    assert counters["events"] == {"video_preload_adopted": 1}
+    metrics = result["categories"]["raw"]
+    assert metrics["release_to_click"]["p50_ms"] == 5
+    assert metrics["release_to_presented"]["p50_ms"] == 100
+    assert metrics["release_to_desktop_video_visible"]["p50_ms"] == 114
+    assert metrics["press_to_presented"]["p50_ms"] == 170
+    assert metrics["source_to_loaded"]["p50_ms"] == 80
+    assert metrics["loaded_to_decoded"]["p50_ms"] == 95
+
+
 def test_detail_benchmark_compares_percent_improvement() -> None:
     baseline = {"metrics": {"click_to_image": {"p50_ms": 100, "p95_ms": 200}}}
     candidate = {"metrics": {"click_to_image": {"p50_ms": 50, "p95_ms": 150}}}

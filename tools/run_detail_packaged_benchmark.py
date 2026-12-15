@@ -18,6 +18,7 @@ from tools.detail_benchmark import (
     compare,
     summarize,
     validate_comparison,
+    validate_desktop_probe,
     validate_summary,
 )
 
@@ -54,6 +55,8 @@ def _load_manifest(path: Path) -> dict:
         for relative in relatives:
             if relative.is_absolute() or ".." in relative.parts:
                 raise ValueError(f"sample path must remain within the library: {relative}")
+        if "desktop_probe" in item:
+            validate_desktop_probe(item["desktop_probe"])
     return payload
 
 
@@ -103,6 +106,8 @@ def run(args: argparse.Namespace) -> int:
             **manifest,
             "library_root": str(library_copy),
             "repetitions": max(1, int(args.repetitions)),
+            "desktop_timestamp_exe": str(args.desktop_timestamp_exe.resolve(strict=True))
+            if getattr(args, "desktop_timestamp_exe", None) else None,
         }
         plan_path = Path(temporary) / "plan.json"
         plan_path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
@@ -166,6 +171,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--repetitions", type=int, default=30)
     parser.add_argument("--timeout-seconds", type=int, default=3600)
+    parser.add_argument("--desktop-timestamp-exe", type=Path, help="DXGI helper for gallery-click samples")
     parser.add_argument("--baseline-summary", type=Path)
     parser.add_argument("--commit", default="unknown")
     parser.add_argument("--build-label", choices=("baseline", "candidate"), default="candidate")

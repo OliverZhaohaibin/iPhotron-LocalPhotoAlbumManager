@@ -163,3 +163,95 @@ def test_failed_version_does_not_repeat_lightweight_probe(tmp_path, monkeypatch)
     path.write_bytes(_movie(wide=True))
     assert service.prepare(request).open_policy is not None
     assert probe.call_args.kwargs == {"find_stream_info": False}
+
+
+@pytest.mark.parametrize("reason", ["disabled", "live", "cancel", "offline", "ordinary", "failed"])
+def test_hover_never_falls_through_to_full_probe_or_sidecar(tmp_path, monkeypatch, reason):
+    path = tmp_path / "source.mov"
+    path.write_bytes(_movie(gap=1024 if reason == "ordinary" else 90000))
+    metadata = FileVideoMetadataService()
+    monkeypatch.setattr(metadata, "can_preload", lambda path: reason != "offline")
+    probe = Mock(side_effect=AssertionError("unexpected external probe"))
+    monkeypatch.setattr(ffmpeg, "probe_media", probe)
+    exclusions = frozenset({(path.resolve(), FileRevision.from_stat(path.stat()))})
+    request = VideoPreparationRequest(
+        "video", path, path, is_live=reason == "live", try_fast_open=reason != "disabled",
+        fast_open_exclusions=exclusions if reason == "failed" else frozenset(),
+    )
+    edit = Mock()
+    service = VideoPreparationService(metadata=metadata, edit=edit)
+    assert service.resolve_fast_source(request, cancelled=lambda: reason == "cancel") is None
+    edit.describe_adjustments.assert_not_called()
+    probe.assert_not_called()
+
+
+def test_hover_and_press_share_inflight_header_but_not_edits(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    path = tmp_path / "shared.mov"
+    path.write_bytes(_movie())
+    metadata = FileVideoMetadataService()
+    monkeypatch.setattr(metadata, "can_preload", lambda path: True)
+    started, release = Event(), Event()
+
+    def header(*args, **kwargs):
+        started.set()
+        assert release.wait(5)
+        return _header()
+
+    probe = Mock(side_effect=header)
+    monkeypatch.setattr(ffmpeg, "probe_media", probe)
+    service = VideoPreparationService(metadata=metadata, edit=None)
+    request = VideoPreparationRequest("video", path, path, try_fast_open=True)
+    with ThreadPoolExecutor(2) as pool:
+        hover = pool.submit(service.resolve_fast_source, request, cancelled=lambda: False)
+        assert started.wait(5)
+        press = pool.submit(service.prepare, request)
+        release.set()
+        assert hover.result().open_policy == press.result().open_policy
+    probe.assert_called_once_with(path.resolve(), find_stream_info=False)
+    path.write_bytes(_movie(gap=8000))
+    assert service.resolve_fast_source(request, cancelled=lambda: False) is None
+
+
+@pytest.mark.parametrize("drive, attributes, allowed", [
+    (3, 0x20, True), (3, 0x400, True), (4, 0, False),
+    (3, 0x1000, False), (3, 0x40000, False), (3, 0x400000, False), (3, 0x10, False),
+])
+def test_windows_residency_checks_directory_entry_before_open(monkeypatch, drive, attributes, allowed):
+    import ctypes
+    from pathlib import PureWindowsPath
+    from types import SimpleNamespace
+    from iPhoto.infrastructure.services import video_metadata_service as adapter
+
+    def find(path, data):
+        data._obj.dwFileAttributes = attributes
+        return 42
+
+    kernel = Mock()
+    kernel.GetDriveTypeW.return_value = drive
+    kernel.FindFirstFileW.side_effect = find
+    monkeypatch.setattr(adapter, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(ctypes, "WinDLL", Mock(return_value=kernel), raising=False)
+    assert not FileVideoMetadataService.can_preload(PureWindowsPath("//server/share/source.mov"))
+    kernel.GetDriveTypeW.assert_not_called()
+    assert FileVideoMetadataService.can_preload(PureWindowsPath("C:/sync/source.mov")) is allowed
+    if drive == 3:
+        kernel.FindClose.assert_called_once_with(42)
+    else:
+        kernel.FindFirstFileW.assert_not_called()
+
+
+def test_hover_rejects_replacement_during_probe(tmp_path, monkeypatch):
+    path = tmp_path / "replaced.mov"
+    path.write_bytes(_movie())
+    metadata = FileVideoMetadataService()
+    monkeypatch.setattr(metadata, "can_preload", lambda path: True)
+    def replace_file(*args, **kwargs):
+        path.write_bytes(b"replacement")
+        return _header()
+    monkeypatch.setattr(ffmpeg, "probe_media", replace_file)
+    service = VideoPreparationService(metadata=metadata, edit=None)
+    request = VideoPreparationRequest("video", path, path, try_fast_open=True)
+    assert service.resolve_fast_source(request, cancelled=lambda: False) is None

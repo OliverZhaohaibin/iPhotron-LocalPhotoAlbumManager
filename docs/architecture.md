@@ -1005,6 +1005,34 @@ Both players share a 128-entry process-local failure history keyed by full
 file identity, Qt version and backend. `IPHOTO_VIDEO_FAST_OPEN=0` disables the
 automatic route for diagnostics. No derivative media or persistent index is created.
 
+On Windows, `IPHOTO_WINDOWS_VIDEO_PRELOAD=1` opts into a single speculative
+source owned by the desktop coordinator. It requires Qt FFmpeg, OpenGL, the
+early-source path and the ordinary preview decoder. The default is off until
+the [Windows handoff measurements](finished/performance/WINDOWS_VIDEO_PRELOAD.md)
+pass the release gates. Setting the switch to `0` preserves automatic fast open.
+
+The Gallery viewport starts a 200 ms dwell timer on a stationary tile. Photo
+prefetch retains its independent 150 ms timer. A worker calls
+`VideoPreparationPort.resolve_fast_source` with the in-memory video descriptor.
+It checks the fixed drive and directory-entry residency before file access,
+then verifies full file identity around the shared layout and track probe.
+Offline and recall entries, remote drives and Live Photos cannot create a
+speculative player. A press reuses the pending check or starts one immediately.
+Preview and Playback workers share the existing versioned probe lease.
+
+Only a qualifying result creates a stopped Qt player and sink. Hover owns no
+audio output, preview window, decoder playback or texture upload. Idle sources
+expire after two seconds. Gallery reserves a normal click before cancelling
+preview preparation. The matching Detail transaction or confirmed hold can
+consume the pair once. VideoArea keeps its own audio output, surfaces and
+generation checks. It handles an already loaded source immediately and checks
+tracks, timeline and the current original and sidecar versions before seeking,
+decoding or accepting frames. The existing first-frame watchdog starts at
+handoff. A cancelled loading pair loses presentation rights immediately. It
+occupies the slot until Qt finishes loading or fails, preventing overlapping
+hover players. File mutations and shutdown synchronously drain outstanding
+handles. No QRhi widget is reparented.
+
 While the left button is held, Windows hover changes from the preview tools
 keep the confirmed gesture active. Dragging off the tile still cancels it.
 During a video or Live Photo press, Gallery keeps the tile in place when Qt

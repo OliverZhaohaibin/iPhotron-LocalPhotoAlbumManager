@@ -238,6 +238,7 @@ class VideoArea(QWidget):
         self._preview_natural_start = False
         self._probe_bytes = 0
         self._source_pending = False
+        self._preload_check = None
         self._open_policy: VideoOpenPolicy | None = None
         self._fast_open_timer = QTimer(self)
         self._fast_open_timer.setSingleShot(True)
@@ -428,6 +429,9 @@ class VideoArea(QWidget):
 
         self._video_sink = QVideoSink(self)
         self._attach_video_output()
+        self._connect_player()
+
+    def _connect_player(self) -> None:
         self._bind_video_sink_generation(self._media_generation)
         self._player.durationChanged.connect(self._on_duration_changed)
         self._player.playbackStateChanged.connect(self._on_playback_state_changed)
@@ -939,6 +943,7 @@ class VideoArea(QWidget):
         presentation_state: VideoPresentationState | None = None,
         preview_probe_bytes: int = 0,
         threaded_preview=None,
+        preloaded=None,
     ) -> None:
         """Present a non-Detail video through the shared transaction contract."""
 
@@ -946,6 +951,8 @@ class VideoArea(QWidget):
             options = {"preview_probe_bytes": preview_probe_bytes} if preview_probe_bytes else {}
             if presentation_state.open_policy is not None:
                 options["open_policy"] = presentation_state.open_policy
+            if preloaded is not None:
+                options["preloaded"] = preloaded
             if threaded_preview is not None:
                 options["threaded_preview"] = threaded_preview
             self.begin_load(
@@ -980,7 +987,7 @@ class VideoArea(QWidget):
     def begin_load(
         self, path: Path, request_generation: int, *, adjusted_preview: bool = False,
         preview_probe_bytes: int = 0, threaded_preview=None, early_preview: bool = False,
-        defer_source: bool = False, open_policy: VideoOpenPolicy | None = None,
+        defer_source: bool = False, open_policy: VideoOpenPolicy | None = None, preloaded=None,
     ) -> int:
         """Suppress old frames and optionally wait for the worker's open policy."""
 
@@ -1039,11 +1046,83 @@ class VideoArea(QWidget):
             return media_generation  # The worker opens the source after metadata commits.
         self._source_pending = True
         if not defer_source:
-            self.open_pending_source(request_generation, open_policy, preview_probe_bytes=preview_probe_bytes)
+            self.open_pending_source(request_generation, open_policy, preview_probe_bytes=preview_probe_bytes,
+                                     preloaded=preloaded)
         return media_generation
+
+    @property
+    def source_pending(self) -> bool:
+        return self._source_pending
+
+    def _disconnect_player(self) -> None:
+        self._retire_video_frame_delivery()
+        old = self._player
+        old.setAudioOutput(None)
+        old.durationChanged.disconnect(self._on_duration_changed)
+        old.playbackStateChanged.disconnect(self._on_playback_state_changed)
+        old.positionChanged.disconnect(self._position_changed_handler)
+        old.mediaStatusChanged.disconnect(self._media_status_changed_handler)
+        old.errorOccurred.disconnect(self._error_occurred_handler)
+        self._position_changed_handler = self._media_status_changed_handler = self._error_occurred_handler = None
+
+    def _adopt_preloaded(self, video) -> None:
+        """Swap only non-widget multimedia objects. The QRhi surfaces never move."""
+        self._disconnect_player()
+        self._detach_video_output()
+        self._player.deleteLater()
+        self._video_sink.deleteLater()
+        self._player, self._video_sink = video.player, video.sink
+        self._player.setParent(self)
+        self._video_sink.setParent(self)
+        self._video_output_attached = True
+        self._player.setAudioOutput(self._audio_output)
+        self._connect_player()
+        video.setParent(self)
+        self._preload_check = video
+        video.verified.connect(self._preload_verified, Qt.ConnectionType.QueuedConnection)
+        self._emit_profile_event(
+            "video_preload_adopted", generation=self._detail_request_generation,
+            source_at_ms=video.started * 1000, loaded_at_ms=video.loaded * 1000 if video.loaded else None,
+            media_generation=self._media_generation, probe_bytes=self._probe_bytes,
+        )
+        if self._player.mediaStatus() == QMediaPlayer.MediaStatus.LoadedMedia:
+            self._on_media_status_changed(QMediaPlayer.MediaStatus.LoadedMedia)
+
+    def _clear_preload_check(self) -> None:
+        check, self._preload_check = self._preload_check, None
+        if check is not None:
+            check.cancelled.set()
+            if (self._player.mediaStatus() == QMediaPlayer.MediaStatus.LoadingMedia
+                    and not check.owner.busy):
+                # Returning the intact pair avoids joining FFmpeg on the GUI thread.
+                self._disconnect_player()
+                self._player.setParent(check)
+                self._video_sink.setParent(check)
+                check.owner.retire(check)
+                self._player = QMediaPlayer(self)
+                self._video_sink = QVideoSink(self)
+                self._video_output_attached = False
+                self._probe_bytes = 0
+                self._player.setAudioOutput(self._audio_output)
+                self._connect_player()
+                return
+            check.deleteLater()
+
+    @Slot(bool)
+    def _preload_verified(self, ok: bool) -> None:
+        if self._preload_check is None or self.sender() is not self._preload_check:
+            return
+        self._clear_preload_check()
+        if not ok:
+            self._retry_fast_open("preload_changed")
+        elif self._profile_scope == "detail":
+            self._start_detail_preroll()
+        else:
+            self._start_preview_decoder()
 
     def open_pending_source(
         self, generation: int, policy: VideoOpenPolicy | None = None, *, preview_probe_bytes: int = 0,
+        preloaded=None,
     ) -> bool:
         """Attach once after the worker selects playback options, behind the existing cover."""
         path = self._current_source
@@ -1057,6 +1136,10 @@ class VideoArea(QWidget):
             preview_probe_bytes = policy.probe_bytes
             if self._profile_scope == "detail":
                 self._fast_open_timer.start(1000)
+        if preloaded is not None:
+            self._probe_bytes = preview_probe_bytes
+            self._adopt_preloaded(preloaded)
+            return True
         if self._probe_bytes != preview_probe_bytes:
             options = self._player.playbackOptions()
             if preview_probe_bytes:
@@ -1179,6 +1262,7 @@ class VideoArea(QWidget):
     def _start_detail_preroll(self) -> None:
         if (
             self._detail_preroll or self._fast_retry_pending or not self._presentation_committed
+            or self._preload_check is not None
             or self._player.mediaStatus() != QMediaPlayer.MediaStatus.LoadedMedia
         ):
             return
@@ -1252,7 +1336,7 @@ class VideoArea(QWidget):
         if (
             self._preview_priming_generation != self._media_generation
             or self._current_source is None or self._preview_primed or self._preview_decoder_started
-            or self._threaded_preview is not None or self._fast_retry_pending
+            or self._threaded_preview is not None or self._fast_retry_pending or self._preload_check is not None
         ):
             return
         if self._player.mediaStatus() in {
@@ -1391,6 +1475,7 @@ class VideoArea(QWidget):
         """Invalidate queued frames and release every downstream frame owner."""
 
         self._media_generation += 1
+        self._clear_preload_check()
         self._fast_open_timer.stop()
         self._source_pending = False
         self._open_policy = None
@@ -1578,7 +1663,8 @@ class VideoArea(QWidget):
         """Coalesce video-sink frames back onto the GUI event loop."""
 
         frame_generation = self._media_generation if generation is None else generation
-        if not self._accept_video_frames or frame_generation != self._media_generation:
+        if (not self._accept_video_frames or frame_generation != self._media_generation
+                or self._preload_check is not None):
             return
         if frame is None or not frame.isValid():
             return
@@ -1974,6 +2060,9 @@ class VideoArea(QWidget):
                     return
                 if abs(self._player.duration() - policy.duration_ms) > 2 or not self._player.isSeekable():
                     self._retry_fast_open("timeline_mismatch")
+                    return
+                if self._preload_check is not None:
+                    self._preload_check.verify()
                     return
                 if self._profile_scope == "detail":
                     self._start_detail_preroll()

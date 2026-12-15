@@ -26,6 +26,7 @@ class AssetGrid(QListView):
     itemClicked = Signal(QModelIndex)
     requestPreview = Signal(QModelIndex)
     previewProbeRequested = Signal(QModelIndex)
+    previewClickPending = Signal(QModelIndex)
     previewPreparationCancelled = Signal()
     previewReleased = Signal()
     previewCancelled = Signal()
@@ -99,6 +100,9 @@ class AssetGrid(QListView):
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
         was_long_press = self._long_press_active
         index = self._pressed_index
+        if (not was_long_press and event.button() == Qt.MouseButton.LeftButton
+                and index is not None and index.isValid() and self._preview_enabled):
+            self.previewClickPending.emit(QModelIndex(index))
         self._cancel_pending_long_press()
         if event.button() == Qt.MouseButton.LeftButton and index is not None:
             if was_long_press:

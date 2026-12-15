@@ -13,11 +13,12 @@ import weakref
 from collections import deque
 from pathlib import Path
 
-from PySide6.QtCore import QStandardPaths, QAbstractEventDispatcher, QEvent, QObject, QPointF, QTimer, Qt, qVersion
-from PySide6.QtGui import QCursor
+from PySide6.QtCore import QStandardPaths, QAbstractEventDispatcher, QEvent, QObject, QPoint, QPointF, QTimer, Qt, qVersion
+from PySide6.QtGui import QCursor, QMouseEvent
 from PySide6.QtTest import QTest
 
 from iPhoto.gui.detail_profile import emit_detail_event
+from iPhoto.gui.detail_benchmark_harness import counter_delta, process_counters
 from iPhoto.gui.preview_frame import PreviewNv12Frame
 from iPhoto.gui.ui.models.roles import Roles
 
@@ -747,6 +748,7 @@ class PreviewBenchmarkHarness(QObject):
             clear_indexed = getattr(ffmpeg, "clear_indexed_video_facts", None)
             if clear_indexed is not None:
                 clear_indexed()
+        self._before_hover = process_counters()
         self._start_desktop(item)
         self.timeout.start(15000 + self.hold_ms)
         QTimer.singleShot(50, self._press)
@@ -790,13 +792,25 @@ class PreviewBenchmarkHarness(QObject):
         cursor_target = self.grid.viewport().mapToGlobal(self.position.toPoint())
         if self._cursor_ready_target != cursor_target:
             self._cursor_ready_target = cursor_target
+            dwell = 0 if self._intermediate else max(0, int(self.active.get("hover_ms", 0)))
+            if dwell:
+                blank = self.grid.viewport().rect().bottomRight() - QPoint(5, 5)
+                QTest.mouseMove(self.grid.viewport(), blank, 0)
+                self.app.sync()
             QCursor.setPos(cursor_target)
+            if dwell:
+                # Windows can coalesce a round trip to the same tile underneath
+                # a parked popup. Dispatch the final move through the viewport too.
+                self.app.sendEvent(self.grid.viewport(), QMouseEvent(
+                    QEvent.Type.MouseMove, self.position, QPointF(cursor_target),
+                    Qt.NoButton, Qt.NoButton, Qt.NoModifier,
+                ))
             # Benchmark input only: drain the platform's cursor-warp events
             # before holding a button. Otherwise a delayed move from the prior
             # tile becomes an artificial drag cancellation during the next press.
-            # No preview/decoder request exists yet; timing still starts at press.
+            # Only the optional dwell can trigger production hover preloading.
             self.app.sync()
-            QTimer.singleShot(0, self._press)
+            QTimer.singleShot(dwell, self._press)
             return
         if not self._intermediate:
             event(
@@ -806,6 +820,7 @@ class PreviewBenchmarkHarness(QObject):
                 cache_group=str(self.active.get("cache_group", "hot")),
                 platform=sys.platform,
                 scenario=str(self.active.get("scenario", "open")),
+                hover_ms=int(self.active.get("hover_ms", 0)),
             )
             event("press", self.generation)
         else:
@@ -885,6 +900,8 @@ class PreviewBenchmarkHarness(QObject):
             getattr(popup, "_shadow_cache", None), "generations", None
         )
         event("gpu_presented", self.generation, backend=self.backend)
+        if hasattr(self, "_before_hover"):
+            event("video_cost", self.generation, **counter_delta(self._before_hover))
         QTimer.singleShot(self.hold_ms, self._release)
 
     def _frame(self, area, serial):
@@ -960,7 +977,8 @@ class PreviewBenchmarkHarness(QObject):
             return
         window = getattr(self.controller, "_preview_window", None)
         playback = getattr(window, "_threaded_playback", None)
-        if playback is not None and playback.busy:
+        preload = getattr(self.runtime, "_video_preload", None)
+        if (playback is not None and playback.busy) or (preload is not None and preload.busy):
             # The close delay can end before the decoder acknowledges source
             # retirement. Keep the watchdog and the current sample active.
             QTimer.singleShot(20, self._after_close)

@@ -497,6 +497,7 @@ class _RhiPreviewPopup(QWidget):
         presentation_state: VideoPresentationState | None = None, speculative: bool = True,
         defer_upload: bool = False, preview_probe_bytes: int = 0,
         threaded_preview=None, source_open: bool = False, natural_start: bool = False,
+        preloaded=None,
     ) -> None:
         if presentation_state is not None:
             self._profile_request_generation = presentation_state.generation
@@ -526,6 +527,8 @@ class _RhiPreviewPopup(QWidget):
             prepared_options["preview_probe_bytes"] = preview_probe_bytes
         if threaded_preview is not None:
             prepared_options["threaded_preview"] = threaded_preview
+        if preloaded is not None:
+            prepared_options["preloaded"] = preloaded
         if presentation_state is not None:
             prepared_options["presentation_state"] = replace(
                 presentation_state,
@@ -957,7 +960,7 @@ class PreviewWindow(QWidget):
 
     def prepare_preview(
         self, prepared: PreparedVideo, transaction: DetailRenderTransaction,
-        *, speculative: bool = True,
+        *, speculative: bool = True, video_preload=None,
     ) -> None:
         if (
             transaction.generation != self._request_generation
@@ -1003,7 +1006,7 @@ class PreviewWindow(QWidget):
                      or (self._requires_gpu_reveal_barrier and prepared.preview_header_verified))
                 and self._limited_probe_key() not in probe_failures
             )
-            self._load_prepared_media(speculative=speculative, limited_probe=limited_probe)
+            self._load_prepared_media(speculative=speculative, limited_probe=limited_probe, video_preload=video_preload)
             if self._activated and not self._requires_gpu_reveal_barrier:
                 preview_event("popup_visible", transaction.generation)
         except Exception:  # noqa: BLE001 - optional GPU initialization boundary
@@ -1012,6 +1015,7 @@ class PreviewWindow(QWidget):
 
     def _load_prepared_media(
         self, *, speculative: bool, limited_probe: bool, allow_threaded: bool = True,
+        video_preload=None,
     ) -> None:
         prepared, transaction, popup = self._prepared, self._transaction, self._rhi_popup
         if self._threaded_playback is not None and self._threaded_playback.busy:
@@ -1042,6 +1046,10 @@ class PreviewWindow(QWidget):
         if limited_probe:
             self._limited_probe_generation = transaction.generation
             options["preview_probe_bytes"] = FAST_VIDEO_PROBE_BYTES
+            if video_preload is not None:
+                incoming = video_preload.take(prepared, detail=False)
+                if incoming is not None:
+                    options["preloaded"] = incoming
         preview_event("media_prepare_start", transaction.generation)
         popup.prepare_media(
             prepared.media_path,

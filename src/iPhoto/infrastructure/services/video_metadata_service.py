@@ -16,6 +16,7 @@ from ...utils.ffmpeg import indexed_video_facts, probe_late_audio_header, probe_
 
 _WINDOWS_RECALL_ON_OPEN = 0x00040000
 _WINDOWS_RECALL_ON_DATA_ACCESS = 0x00400000
+_WINDOWS_RECALL = stat.FILE_ATTRIBUTE_OFFLINE | _WINDOWS_RECALL_ON_OPEN | _WINDOWS_RECALL_ON_DATA_ACCESS
 # macOS sys/stat.h, absent from Python's stat constants on some builds.
 _MACOS_SF_DATALESS = 0x40000000
 
@@ -24,14 +25,36 @@ class FileVideoMetadataService:
     fast_open_metadata = staticmethod(probe_late_audio_header)
 
     @staticmethod
+    def can_preload(path: Path) -> bool:
+        if sys.platform != "win32" or not path.is_absolute() or path.drive.startswith("\\\\"):
+            return False
+        import ctypes
+        from ctypes import wintypes
+
+        # RECALL_ON_OPEN is only reported by directory enumeration. Query the
+        # exact name before resolving/opening the file, including on OneDrive.
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
+        if kernel.GetDriveTypeW(path.anchor) != 3:  # DRIVE_FIXED, excludes mapped network drives
+            return False
+        data = wintypes.WIN32_FIND_DATAW()
+        kernel.FindFirstFileW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.WIN32_FIND_DATAW)]
+        kernel.FindFirstFileW.restype = wintypes.HANDLE
+        kernel.FindClose.argtypes = [wintypes.HANDLE]
+        handle = kernel.FindFirstFileW(str(path), ctypes.byref(data))
+        if handle == wintypes.HANDLE(-1).value:
+            return False
+        kernel.FindClose(handle)
+        return not data.dwFileAttributes & (_WINDOWS_RECALL | stat.FILE_ATTRIBUTE_DIRECTORY)
+
+    @staticmethod
     def identify_source(path: Path) -> tuple[Path, FileRevision, bool]:
         resolved = path.expanduser().resolve(strict=True)
         info = resolved.stat()
         if not stat.S_ISREG(info.st_mode):
             raise OSError("Video source is not a regular file")
-        recall = stat.FILE_ATTRIBUTE_OFFLINE | _WINDOWS_RECALL_ON_OPEN | _WINDOWS_RECALL_ON_DATA_ACCESS
         can_open = bool(info.st_ino) and not (
-            resolved.drive.startswith("\\\\") or getattr(info, "st_file_attributes", 0) & recall
+            resolved.drive.startswith("\\\\") or getattr(info, "st_file_attributes", 0) & _WINDOWS_RECALL
             or (sys.platform == "darwin" and getattr(info, "st_flags", 0) & _MACOS_SF_DATALESS)
         )
         return resolved, FileRevision.from_stat(info), can_open

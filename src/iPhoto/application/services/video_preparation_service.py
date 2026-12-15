@@ -152,6 +152,33 @@ class VideoPreparationService:
         if self._closed.is_set() or cancelled():
             raise InterruptedError("Video preparation cancelled")
 
+    def _fast_facts(self, request, path, revision, cancelled):
+        if (path, revision) in request.fast_open_exclusions:
+            return None, None
+        facts = self._metadata.fast_open_metadata(path, revision, cancelled=cancelled)
+        if facts is None or not facts.duration_sec:
+            return None, None
+        return facts, VideoOpenPolicy(round(facts.duration_sec * 1000), facts.natural_zero_start)
+
+    def resolve_fast_source(
+        self, request: VideoPreparationRequest, *, cancelled: Callable[[], bool],
+    ) -> ResolvedVideoSource | None:
+        """Worker-only hover check. Never look up Live partners, edits or full metadata."""
+        def stopped() -> bool:
+            return self._closed.is_set() or cancelled()
+
+        path = request.media_path
+        if (stopped() or request.is_live or not request.try_fast_open or path is None
+                or path.suffix.lower() not in {".mov", ".mp4"} or not self._metadata.can_preload(path)):
+            return None
+        resolved, revision, local = self._metadata.identify_source(path)
+        if not local or stopped() or (resolved != path and not self._metadata.can_preload(resolved)):
+            return None
+        _, policy = self._fast_facts(request, resolved, revision, stopped)
+        if not policy or stopped() or self._metadata.identify_source(path) != (resolved, revision, True):
+            return None
+        return ResolvedVideoSource(request.asset_id, resolved, request.adjustment_path, revision, open_policy=policy)
+
     def prepare(
         self,
         request: VideoPreparationRequest,
@@ -197,16 +224,10 @@ class VideoPreparationService:
             resolved_path, source_revision, can_open = self._metadata.identify_source(path)
             check()
             fast_facts = None
-            if can_open and fast_candidate and (resolved_path, source_revision) not in request.fast_open_exclusions:
-                fast_facts = self._metadata.fast_open_metadata(
-                    resolved_path, source_revision, cancelled=is_cancelled,
+            if can_open and fast_candidate:
+                fast_facts, open_policy = self._fast_facts(
+                    request, resolved_path, source_revision, is_cancelled,
                 )
-                if fast_facts is not None and fast_facts.duration_sec:
-                    open_policy = VideoOpenPolicy(
-                        round(fast_facts.duration_sec * 1000), fast_facts.natural_zero_start,
-                    )
-                else:
-                    fast_facts = None
             limited_verified = (
                 not open_policy and can_open and request.try_limited_preview_probe and not request.is_live
                 and not (visible or adjusted)

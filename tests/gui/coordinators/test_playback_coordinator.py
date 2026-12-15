@@ -1091,7 +1091,7 @@ def test_render_presentation_stops_video_area_before_showing_still() -> None:
 
 def test_still_edit_enables_only_after_surface_is_presented() -> None:
     coordinator = PlaybackCoordinator.__new__(PlaybackCoordinator)
-    still = Path("/fake/photo.jpg")
+    still = Path("/fake/photo.jpg").absolute()
     presentation = _make_presentation(path=str(still), is_video=False)
     transaction = PlaybackCoordinator._transaction_for_presentation(presentation)
     lifecycle = DetailRenderCoordinator()
@@ -1118,7 +1118,7 @@ def test_still_edit_enables_only_after_surface_is_presented() -> None:
 
 def test_still_loading_failure_marks_transaction_terminal_and_disables_edit() -> None:
     coordinator = PlaybackCoordinator.__new__(PlaybackCoordinator)
-    still = Path("/fake/photo.jpg")
+    still = Path("/fake/photo.jpg").absolute()
     presentation = _make_presentation(path=str(still), is_video=False)
     transaction = PlaybackCoordinator._transaction_for_presentation(presentation)
     lifecycle = DetailRenderCoordinator()
@@ -1142,8 +1142,8 @@ def test_still_loading_failure_marks_transaction_terminal_and_disables_edit() ->
 
 def test_live_photo_fallback_reuses_the_asset_identity() -> None:
     coordinator = PlaybackCoordinator.__new__(PlaybackCoordinator)
-    still = Path("/fake/photo.heic")
-    motion = Path("/fake/photo.mov")
+    still = Path("/fake/photo.heic").absolute()
+    motion = Path("/fake/photo.mov").absolute()
     coordinator._detail_request_generation = 7
     coordinator._active_live_motion = motion
     coordinator._active_live_still = still
@@ -1218,8 +1218,8 @@ def test_live_photo_finish_rejects_previous_replay_of_same_motion() -> None:
 
 def test_live_photo_motion_preparation_failure_restores_pending_still() -> None:
     coordinator = PlaybackCoordinator.__new__(PlaybackCoordinator)
-    still = Path("/fake/photo.heic")
-    motion = Path("/fake/photo.mov")
+    still = Path("/fake/photo.heic").absolute()
+    motion = Path("/fake/photo.mov").absolute()
     transaction = DetailRenderTransaction(
         generation=7,
         asset_id="asset-1",
@@ -1462,8 +1462,8 @@ def test_live_photo_motion_to_still_runs_overlay_and_prefetch(
     has_pending_still: bool,
 ) -> None:
     coordinator = PlaybackCoordinator.__new__(PlaybackCoordinator)
-    still = Path("/fake/photo.heic")
-    motion = Path("/fake/photo.mov")
+    still = Path("/fake/photo.heic").absolute()
+    motion = Path("/fake/photo.mov").absolute()
     transaction = DetailRenderTransaction(
         generation=7,
         asset_id="asset-1",
@@ -1525,8 +1525,8 @@ def test_live_photo_second_replay_restores_overlay_without_reopening_transaction
     qapp,
 ) -> None:
     coordinator = PlaybackCoordinator.__new__(PlaybackCoordinator)
-    still = Path("/fake/photo.heic")
-    motion = Path("/fake/photo.mov")
+    still = Path("/fake/photo.heic").absolute()
+    motion = Path("/fake/photo.mov").absolute()
     transaction = DetailRenderTransaction(
         generation=7,
         asset_id="asset-1",
@@ -1604,8 +1604,8 @@ def test_live_photo_second_replay_restores_overlay_without_reopening_transaction
 
 def test_live_photo_replay_preparation_failure_restores_overlay() -> None:
     coordinator = PlaybackCoordinator.__new__(PlaybackCoordinator)
-    still = Path("/fake/photo.heic")
-    motion = Path("/fake/photo.mov")
+    still = Path("/fake/photo.heic").absolute()
+    motion = Path("/fake/photo.mov").absolute()
     transaction = DetailRenderTransaction(
         generation=7,
         asset_id="asset-1",
@@ -1717,7 +1717,7 @@ def test_old_video_preparation_result_is_rejected_after_rebind() -> None:
 
 
 def test_current_video_preparation_token_commits_result() -> None:
-    path = Path("/shared/video.mov")
+    path = Path("/shared/video.mov").absolute()
     identity = AssetSourceIdentity.create(path, size_bytes=10, source_mtime_ns=11)
     token = PlaybackAsyncToken.create(
         library_epoch=2,
@@ -1801,7 +1801,7 @@ def test_old_deferred_geocode_result_is_rejected_after_rebind() -> None:
 
 
 def test_current_deferred_geocode_token_updates_current_header() -> None:
-    path = Path("/shared/photo.jpg")
+    path = Path("/shared/photo.jpg").absolute()
     identity = AssetSourceIdentity.create(path, size_bytes=10, source_mtime_ns=11)
     token = PlaybackAsyncToken.create(
         library_epoch=2,

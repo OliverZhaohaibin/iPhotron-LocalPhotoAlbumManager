@@ -362,6 +362,7 @@ class PlaybackCoordinator(QObject):
         self._video_cancel = Event()
         self._fast_video: tuple[PlaybackAsyncToken, PreparedVideo] | None = None
         self._normal_video_hints: OrderedDict[tuple, None] = OrderedDict()
+        self._video_preload = None
         self._pending_location_token: PlaybackAsyncToken | None = None
 
         self._is_playing = False
@@ -473,6 +474,9 @@ class PlaybackCoordinator(QObject):
 
     def set_recognition_edit_service(self, service: object | None) -> None:
         self._recognition_edit_service = service
+
+    def set_video_preload(self, preload) -> None:
+        self._video_preload = preload
 
     def set_recognition_merge_service(self, service: object | None) -> None:
         self._recognition_merge_service = service
@@ -1560,7 +1564,12 @@ class PlaybackCoordinator(QObject):
             if policy is not None and prepared.source_revision is not None:
                 if probe_key(prepared.media_path, prepared.source_revision) in probe_failures:
                     policy = None
-            opened = self._player_view.video_area.open_pending_source(state.generation, policy)
+            area = self._player_view.video_area
+            preload = getattr(self, "_video_preload", None)
+            options = {}
+            if preload is not None and policy is not None and area.source_pending:
+                options["preloaded"] = preload.take(prepared, detail=True)
+            opened = area.open_pending_source(state.generation, policy, **options)
             if opened and policy is not None:
                 self._fast_video = (token, prepared)
         if not self._player_view.video_area.commit_presentation(state):
@@ -3137,15 +3146,16 @@ class PlaybackCoordinator(QObject):
         self._location_write_jobs_by_path[path] = job.job_id
         already_inflight = self._is_location_video_write_inflight(path)
         self._defer_location_video_loading(path)
-        if already_inflight:
-            return
         presentation = getattr(self, "_current_presentation", None)
         if (
-            presentation is not None
+            not already_inflight
+            and presentation is not None
             and presentation.path == path
             and presentation.is_video
         ):
             self._release_current_video_for_location_write(presentation)
+        if getattr(self, "_video_preload", None) is not None:
+            self._video_preload.flush()
 
     @Slot(object)
     def _handle_location_file_write_verified(self, result: object) -> None:

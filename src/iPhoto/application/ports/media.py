@@ -15,6 +15,12 @@ if TYPE_CHECKING:
 
 
 class VideoPreparationPort(Protocol):
+    def resolve_fast_source(
+        self, request: VideoPreparationRequest, *, cancelled: Callable[[], bool],
+    ) -> ResolvedVideoSource | None:
+        """Check eligibility only. Do not prepare edits or fall back to a full probe."""
+        ...
+
     def prepare(
         self, request: VideoPreparationRequest, *, cancelled: Callable[[], bool] = lambda: False,
         on_source_resolved: Callable[[ResolvedVideoSource], None] | None = None,
@@ -31,6 +37,10 @@ class VideoPreparationPort(Protocol):
 
 
 class VideoMetadataPort(Protocol):
+    def can_preload(self, path: Path) -> bool:
+        """Reject remote or non-resident files before speculative file access."""
+        ...
+
     def fast_open_metadata(
         self, path: Path, revision: FileRevision, *, cancelled: Callable[[], bool] | None = None,
     ) -> VideoMetadata | None:

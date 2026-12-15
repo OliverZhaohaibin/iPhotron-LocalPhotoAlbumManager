@@ -8,7 +8,7 @@ import time
 from typing import TYPE_CHECKING, Callable
 from weakref import WeakMethod
 
-from PySide6.QtCore import QMetaObject, QModelIndex, QPersistentModelIndex, QObject, QRect, Signal, Slot
+from PySide6.QtCore import QMetaObject, QModelIndex, QPersistentModelIndex, QObject, QRect, QTimer, Signal, Slot
 from PySide6.QtGui import QImage, QPixmap
 
 from ....application.ports import EditServicePort
@@ -43,6 +43,7 @@ class PreviewController(QObject):
         session_getter: Callable | None = None,
         library_epoch_getter: Callable[[], int] = lambda: 0,
         scheduler: PreviewPreparationScheduler | None = None,
+        video_preload=None,
     ) -> None:
         super().__init__(parent)
         self._preview_window = preview_window
@@ -51,6 +52,7 @@ class PreviewController(QObject):
         self._session_getter = session_getter
         self._library_epoch_getter = library_epoch_getter
         self._scheduler = scheduler or PreviewPreparationScheduler(self)
+        self._video_preload = video_preload
         self._scheduler.ready.connect(self._prepared_ready)
         self._scheduler.failed.connect(self._preparation_failed)
         self._scheduler.source_resolved.connect(self._source_resolved)
@@ -167,6 +169,8 @@ class PreviewController(QObject):
         self.transactions.mark_routed(self._generation, row=index.row())
         self.transactions.mark_preparing(self._generation)
         preview_event("press", self._generation)
+        if self._video_preload is not None:
+            self._video_preload.press(request)
         if self._session is not None:
             self._scheduler.request(
                 self._token, request, self._session.media_preparation, foreground=False,
@@ -255,7 +259,16 @@ class PreviewController(QObject):
         self._set_active(True)
         window.activate_preview(token.request_generation)
         if self._prepared is not None:
-            self._present(self._prepared)
+            prepared = self._prepared
+            if self._video_preload is not None and self._video_preload.waiting_for_gesture(prepared):
+                # Let the thumbnail feedback paint before binding the player.
+                def adopt():
+                    if self._is_current(token) and self._prepared is prepared:
+                        self._present(prepared)
+
+                QTimer.singleShot(0, self, adopt)
+            else:
+                self._present(prepared)
         elif self._preparation_error is not None:
             self._preparation_failed(token, self._preparation_error)
         elif self._session is None:
@@ -272,6 +285,9 @@ class PreviewController(QObject):
         if source.asset_id != token.asset_id or source.adjustment_path != self._request.adjustment_path:
             return
         window = self._begin_window_request()
+        if self._video_preload is not None and self._video_preload.waiting_for_gesture(source):
+            # Prepare only the hidden placeholder. A short click still owns the source.
+            return
         self._early_source = source
         if not window.open_preview_source(source, token.request_generation):
             self._early_source = None
@@ -310,6 +326,9 @@ class PreviewController(QObject):
                 and self._preview_window.resume_verified_retry(token.request_generation, prepared)):
             return
         self._prepared = prepared
+        if (not self._triggered and self._video_preload is not None
+                and self._video_preload.waiting_for_gesture(prepared)):
+            return
         if self._triggered or speculative_media_enabled():
             self._present(prepared)
 
@@ -337,7 +356,8 @@ class PreviewController(QObject):
         window = self._begin_window_request()
         self._media_prepared_generation = token.request_generation
         if speculative_media_enabled():
-            window.prepare_preview(prepared, transaction)
+            options = {"video_preload": self._video_preload} if self._video_preload is not None else {}
+            window.prepare_preview(prepared, transaction, **options)
         else:
             window.show_prepared(prepared, transaction)
 
@@ -440,6 +460,8 @@ class PreviewController(QObject):
         self.close_preview(True)
 
     def cancel_preview(self) -> None:
+        if self._video_preload is not None:
+            self._video_preload.cancel_gesture()
         if self._token is not None:
             preview_event("cancellation", self._generation, reason="view_or_session")
         self.close_preview(False)

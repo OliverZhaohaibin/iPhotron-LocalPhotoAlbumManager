@@ -28,6 +28,31 @@
 源码运行保留 `packaged=false`，完成数、绝对门槛和相对改善分开报告。
 即使所有交互完成，未达到延迟门槛时工具也会返回 2。
 
+### Windows 图库点击与播放器接管
+
+保留原来的 `open` 和 `gallery-open` 作为 `open_row()` 对照。要测量按下准备、松开取消和
+Playback 接管，在两组使用相同的采集器和 `gallery-click` 样本。只切换
+`IPHOTO_WINDOWS_VIDEO_PRELOAD`，对照组设为 `0`，候选组设为 `1`。保持快速探测开启。
+
+```json
+{"path":"late.mov","category":"video-heavy-500-hot","scenario":"gallery-click",
+ "cache_group":"hot","hover_ms":500,"press_ms":65}
+```
+
+采集器移动光标并向实际 Gallery viewport 发送 Qt 按下和释放事件。无停留时先留出
+20 ms 排空光标移动事件。分别采集 0、250、500 ms 停留与 cold、hot 组合，每组至少 30 次。
+`release_to_presented` 包含取消预览的开销，`release_to_click` 隔离松开至路由的耗时。
+`click_to_video_first_frame` 继续用于仓库原有门槛。`video_preload_adopted` 带有真实
+源打开时间及已收到的加载完成时间，提前打开时 `click_to_source` 可为负值。
+`benchmark_video_cost` 记录悬停前至呈现的进程 CPU 时间和 Windows 逻辑读取量。
+汇总中的 `diagnostics.video_open` 列出实际打开和接管事件次数、CPU 毫秒数与读取字节数的分位数。
+预览和 Detail 的 generation 分开统计，检查短按的重复打开时应同时查看两类源事件。
+
+桌面采集使用单独的 `--desktop-timestamp-exe` 运行。按
+[长按协议](LONG_PRESS_PREVIEW_BENCHMARK_RUNBOOK.md) 在 Detail 视频内部另行校准
+`desktop_probe`，校准时省略 `video_rgb`。采集器在 GPU 提交后保留窗口 250 ms。
+只有验证通过的 DXGI 时间戳进入 `release_to_desktop_video_visible`。保存失败的状态和批次。
+
 ### 自动 packaged harness（Phase 5）
 
 先复制示例 manifest，并为每个平台补齐专用 JPEG/PNG/HEIC/RAW、MP4/MOV/MKV、H.264/H.265、4K/HDR

@@ -20,6 +20,29 @@ successive previews and 100 pre-confirmation cancellations. Use
 the Windows front-index and threaded experiments disabled during comparisons.
 Source observations retain `performance_evidence=false`.
 
+## Windows hover and handoff
+
+Use the same observers on `238ec791` and the candidate. Keep automatic fast
+open enabled. Set `IPHOTO_WINDOWS_VIDEO_PRELOAD` to `0` for the control and
+`1` for the candidate. Give each sample a distinct category for each
+`hover_ms` value (0, 250, 500) and cache state. Alternate the arms and record
+at least 30 gestures per cell. Cold clears application metadata, including
+indexed facts. Report the Windows filesystem cache separately.
+
+The driver moves the pointer through the real viewport before the press.
+Count `video_preload_started`, `preview_video_preload_adopted` and
+`preview_video_source_set` separately. The adoption event supplies the
+original source and load times. A matching handoff has one open, one adoption
+and zero ordinary opens. Check `trigger_to_video_visible` against
+`trigger_to_gpu_presented` and use the independent DXGI pass below for
+desktop timing. `preview_benchmark_video_cost` measures process CPU and
+logical read bytes from before hover through presentation. Confirm that
+the slot drains before recording close counters. The summary includes open
+counts and process percentiles under `diagnostics.video_open`. Include 100 holds, 100
+`cancel` gestures and 100 A/B/A gestures using `switch_paths`. Keep the
+existing release gates separate from the
+[Windows comparison](../finished/performance/WINDOWS_VIDEO_PRELOAD.md).
+
 ## V4 Windows original-source validation
 
 Use `3909ccf3` as the implementation baseline and backport the same benchmark

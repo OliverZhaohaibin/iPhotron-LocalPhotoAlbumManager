@@ -51,6 +51,21 @@ def test_preview_metrics_exclude_hold_threshold_and_separate_stale(tmp_path):
     assert summarize([path])["diagnostics"]["stale_presented"] == 1
 
 
+def test_preload_timing_uses_real_source_and_load_even_if_adopted_after_trigger(tmp_path):
+    path = tmp_path / "events.jsonl"
+    _events(path)
+    with path.open("a") as stream:
+        for stage, stamp, details in (
+            ("video_preload_adopted", 135, {"source_at_ms": -50, "loaded_at_ms": 110}),
+            ("media_loaded", 136, {}),
+        ):
+            stream.write("\n" + json.dumps(dict(stage="preview_benchmark_" + stage,
+                                                   generation=1, monotonic_ms=stamp, details=details)))
+    metrics = summarize([path])["metrics"]
+    assert metrics["media_load"]["p50_ms"] == 160
+    assert metrics["pretrigger_media_preparation"]["p50_ms"] == 180
+
+
 def test_desktop_latency_uses_verified_present_timestamp_instead_of_writer_time(tmp_path):
     path = tmp_path / "events.jsonl"
     _events(path)

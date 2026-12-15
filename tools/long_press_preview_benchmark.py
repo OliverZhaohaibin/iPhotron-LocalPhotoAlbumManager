@@ -15,7 +15,7 @@ from collections import defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from tools.detail_benchmark import _percentile
+from tools.detail_benchmark import VideoOpenCounters, _percentile, validate_desktop_probe
 from tools.run_detail_packaged_benchmark import _copy_benchmark_library, _resolve_executable
 
 PREFIX = "preview_benchmark_"
@@ -40,12 +40,14 @@ def _presentation_group(sample, *, platform="unknown"):
 
 
 def summarize(paths):
+    video_counters = VideoOpenCounters()
     samples = defaultdict(list)
     for path in paths:
         records = []
         for line in Path(path).read_text().splitlines():
             try:
                 value = json.loads(line)
+                video_counters.record(value.get("stage"), value.get("details") or {})
                 records.append(value)
                 if str(value.get("stage", "")).startswith(PREFIX):
                     samples[(str(path), int(value["generation"]))].append(value)
@@ -102,6 +104,11 @@ def summarize(paths):
             stamp = float(value["monotonic_ms"])
             details = value.get("details", {})
             stages.setdefault(stage, stamp)
+            if stage == "video_preload_adopted":
+                stages["source_set"] = float(details["source_at_ms"])
+                if details.get("loaded_at_ms") is not None:
+                    stages["media_loaded"] = float(details["loaded_at_ms"])
+                interval_details["preload_to_adoption"].append(stamp - stages["source_set"])
             if stage == "sample_started":
                 category = str(details.get("category", "unknown"))
                 sample_details = details
@@ -279,6 +286,7 @@ def summarize(paths):
             for (category, cache_group, platform), timings in sorted(groups.items())
         ],
         diagnostics=dict(
+            video_open=video_counters.summary(),
             gui_io=dict(io),
             ffprobe_calls=probe_count,
             gui_ffprobe_calls=gui_probes,
@@ -396,16 +404,7 @@ def _manifest(path):
                 raise ValueError("sample paths must remain inside the corpus")
         probe = item.get("desktop_probe")
         if probe is not None:
-            region = probe.get("region") if isinstance(probe, dict) else None
-            if (not isinstance(region, list) or len(region) != 3
-                    or not all(type(value) is int for value in region) or not 5 <= region[2] <= 4096):
-                raise ValueError("desktop_probe.region requires physical x, y, and scanline width")
-            signature = probe.get("video_rgb")
-            if signature is not None and (
-                not isinstance(signature, list) or len(signature) != 15
-                or not all(type(value) is int and 0 <= value <= 255 for value in signature)
-            ):
-                raise ValueError("desktop_probe.video_rgb requires five RGB pixel triples")
+            validate_desktop_probe(probe)
     return data
 
 

@@ -79,6 +79,7 @@ class PreviewController(QObject):
         self._anchor = None
         self._thumbnail = None
         self._pressed_index = None
+        self._pressed_view = None
         self._model_connections: tuple[QMetaObject.Connection, ...] = ()
 
     def bind_view(self, view: AssetGrid) -> None:
@@ -143,6 +144,7 @@ class PreviewController(QObject):
         self._generation += 1
         self._request = request
         self._pressed_index = QPersistentModelIndex(index)
+        self._pressed_view = view
         model = index.model()
         self._model_connections = (
             model.dataChanged.connect(self._source_changed),
@@ -261,6 +263,7 @@ class PreviewController(QObject):
     @Slot()
     def _revalidate_pressed_source(self) -> None:
         if self._token is not None and not self._pressed_source_matches():
+            self._pressed_view.clear_press()
             self.cancel_preview()
 
     @Slot(QModelIndex, QModelIndex, "QList<int>")
@@ -271,13 +274,14 @@ class PreviewController(QObject):
 
     def _handle_request_preview(self, view: AssetGrid, index: QModelIndex) -> None:
         started = time.perf_counter()
-        descriptor = self._descriptor(index)
-        if descriptor is None:
-            return
-        if self._request != descriptor or self._token is None:
-            self._prepare_press(view, index)
+        # A timeout can only confirm the original press, never create a new one
+        # from a row that was republished while the button was down.
         token = self._token
-        if token is None or not self._is_current(token) or self._triggered:
+        if token is None or self._triggered or view is not self._pressed_view or index != self._pressed_index:
+            return
+        if not self._is_current(token):
+            view.clear_press()
+            self.cancel_preview()
             return
         self._triggered = True
         self._scheduler.promote(token)
@@ -514,6 +518,7 @@ class PreviewController(QObject):
         self._early_source = self._awaiting_verification = None
         self._early_loaded = False
         self._pressed_index = None
+        self._pressed_view = None
         self._triggered = False
         self._release_activity()
         preview_event("resources_released", generation)

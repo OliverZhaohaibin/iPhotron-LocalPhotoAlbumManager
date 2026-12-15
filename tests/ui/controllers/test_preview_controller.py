@@ -6,8 +6,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from PySide6.QtCore import QModelIndex, QObject, QPoint, QRect, Signal
+from PySide6.QtCore import QModelIndex, QObject, QPoint, QRect, Qt, Signal
 from PySide6.QtGui import QStandardItemModel, QStandardItem
+from PySide6.QtTest import QTest
 
 from iPhoto.application.services.foreground_activity import ForegroundActivity
 from iPhoto.application.services.video_preparation_service import (
@@ -347,6 +348,34 @@ def test_changed_cached_source_revision_rejects_prepared_media(qapp, tmp_path):
     m.preview_descriptor = lambda _: replace(request, info={"index_revision": 2})
     s.ready.emit(token, p)
     w.prepare_preview.assert_not_called()
+    c.shutdown()
+
+
+@pytest.mark.parametrize("notify", [True, False])
+def test_changed_row_cannot_rearm_or_click_before_confirmation(qapp, tmp_path, qtbot, notify):
+    c, s, w, session, model, _, prepared, _ = setup_preview(qapp, tmp_path)
+    grid = AssetGrid()
+    qtbot.addWidget(grid)
+    grid.setModel(model)
+    c.bind_view(grid)
+    clicked = Mock()
+    grid.itemClicked.connect(clicked)
+    index = model.index(0, 0)
+    point = grid.visualRect(index).center()
+    QTest.mousePress(grid.viewport(), Qt.LeftButton, pos=point)
+    original = c._token
+    assert original is not None and grid._press_timer.isActive()
+    model.preview_descriptor = lambda _: VideoPreparationRequest("b", tmp_path / "b.mov", tmp_path / "b.mov")
+    if notify:
+        model.dataChanged.emit(index, index, [])
+        assert not grid._press_timer.isActive()
+    grid.requestPreview.emit(index)  # Also simulate an already queued timeout.
+    s.ready.emit(original, prepared)
+    QTest.mouseRelease(grid.viewport(), Qt.LeftButton, pos=point)
+    assert len(s.requests) == 1 and c._token is None
+    assert not session.foreground_activity.active
+    w.activate_preview.assert_not_called()
+    clicked.assert_not_called()
     c.shutdown()
 
 

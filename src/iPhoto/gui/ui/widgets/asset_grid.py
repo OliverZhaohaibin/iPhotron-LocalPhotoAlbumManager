@@ -291,6 +291,10 @@ class AssetGrid(QListView):
 
     def _cancel_pending_long_press(self) -> None:
         self.previewPreparationCancelled.emit()
+        self.clear_press()
+
+    def clear_press(self) -> None:
+        """Forget a retired gesture so neither timeout nor release can route it."""
         self._press_timer.stop()
         self._reset_state()
 

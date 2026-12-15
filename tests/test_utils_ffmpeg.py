@@ -782,8 +782,11 @@ def test_extract_with_opencv_scales_and_encodes(monkeypatch: pytest.MonkeyPatch,
     assert capture.released is True
 
 
-def test_extract_with_opencv_applies_display_rotation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """OpenCV fallback should rotate decoded frames using display-matrix metadata."""
+@pytest.mark.parametrize("auto, angle", [(False, 90), (True, 0), (True, 90), (True, 180), (True, 270)])
+def test_extract_with_opencv_applies_display_rotation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, auto: bool, angle: int,
+) -> None:
+    """Only apply the probed rotation when the capture did not apply it."""
 
     input_path = tmp_path / "video.mp4"
     input_path.touch()
@@ -796,10 +799,15 @@ def test_extract_with_opencv_applies_display_rotation(monkeypatch: pytest.Monkey
         def isOpened(self) -> bool:
             return True
 
+        def get(self, prop: int) -> float:
+            return float(auto if prop == FakeCV2.CAP_PROP_ORIENTATION_AUTO else angle)
+
         def set(self, prop: int, value: float) -> bool:
             return True
 
         def read(self) -> tuple[bool, FakeFrame]:
+            if auto and angle in (90, 270):
+                return True, FakeFrame(90, 160)
             return True, FakeFrame(160, 90)
 
         def release(self) -> None:
@@ -809,6 +817,8 @@ def test_extract_with_opencv_applies_display_rotation(monkeypatch: pytest.Monkey
     encoded_shapes: list[tuple[int, int]] = []
 
     class FakeCV2:
+        CAP_PROP_ORIENTATION_AUTO = 48
+        CAP_PROP_ORIENTATION_META = 49
         CAP_PROP_POS_MSEC = 0
         CAP_PROP_FPS = 1
         CAP_PROP_POS_FRAMES = 2
@@ -848,8 +858,8 @@ def test_extract_with_opencv_applies_display_rotation(monkeypatch: pytest.Monkey
     data = ffmpeg._extract_with_opencv(input_path, at=None, scale=None, format="jpeg")
 
     assert data == b"encoded"
-    assert rotate_calls == [FakeCV2.ROTATE_90_CLOCKWISE]
-    assert encoded_shapes == [(160, 90)]
+    assert rotate_calls == ([] if auto and angle else [FakeCV2.ROTATE_90_CLOCKWISE])
+    assert encoded_shapes == ([(90, 160)] if angle == 180 else [(160, 90)])
 
 
 def test_cancelled_media_command_kills_and_reaps_child(monkeypatch):

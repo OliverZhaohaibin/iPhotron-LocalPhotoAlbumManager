@@ -404,6 +404,18 @@ def _extract_with_opencv(
         return None
 
     try:
+        # FFmpeg-backed OpenCV can apply the display matrix during read(),
+        # including half turns that cannot be detected from the frame shape.
+        auto_rotation = getattr(cv2_module, "CAP_PROP_ORIENTATION_AUTO", None)
+        orientation = getattr(cv2_module, "CAP_PROP_ORIENTATION_META", None)
+        try:
+            oriented = (
+                auto_rotation is not None and orientation is not None
+                and capture.get(auto_rotation) == 1
+                and capture.get(orientation) % 360 in (90, 180, 270)
+            )
+        except Exception:  # Some capture backends reject optional properties.
+            oriented = False
         if at is not None and at >= 0:
             seconds = max(at, 0.0)
             try:
@@ -438,7 +450,7 @@ def _extract_with_opencv(
     if not ok or frame is None:
         return None
 
-    target_frame = _orient_opencv_frame_from_metadata(source, frame)
+    target_frame = frame if oriented else _orient_opencv_frame_from_metadata(source, frame)
     try:
         height, width = target_frame.shape[:2]
     except Exception:

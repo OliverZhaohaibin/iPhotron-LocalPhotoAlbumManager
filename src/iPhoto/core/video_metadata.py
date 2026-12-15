@@ -9,7 +9,8 @@ from collections.abc import Mapping
 from ..domain.video_metadata import SDR_VIDEO_TRANSFERS, VideoMetadata
 
 
-def _primary_video_stream(streams: object) -> tuple[dict, int, int]:
+def primary_video_stream(streams: object, *, require_geometry: bool = True) -> tuple[dict, int, int]:
+    """Select the default motion track, allowing duration-only probes to omit geometry."""
     selected = None
     for stream in streams if isinstance(streams, list) else ():
         if not isinstance(stream, dict) or stream.get("codec_type") != "video":
@@ -21,7 +22,7 @@ def _primary_video_stream(streams: object) -> tuple[dict, int, int]:
             width, height = int(stream.get("width") or 0), int(stream.get("height") or 0)
         except (TypeError, ValueError):
             continue
-        if width <= 0 or height <= 0:
+        if (require_geometry or "width" in stream or "height" in stream) and (width <= 0 or height <= 0):
             continue
         if disposition.get("default"):
             return stream, width, height
@@ -53,7 +54,7 @@ def _stream_rotation_cw(stream: dict, *, require_quarter_turn: bool = False) -> 
 
 
 def video_metadata_from_probe(meta: Mapping, *, header_only: bool = False) -> VideoMetadata:
-    stream, width, height = _primary_video_stream(meta.get("streams"))
+    stream, width, height = primary_video_stream(meta.get("streams"))
     tags = stream.get("tags") or {}
     clockwise = _stream_rotation_cw(stream, require_quarter_turn=header_only)
     format_info = meta.get("format") or {}

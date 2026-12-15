@@ -945,7 +945,8 @@ Live Photo lookups match the still's library-relative path and asset ID together
 so identical stills in separate albums retain their own motion partners.
 All preparation routes recheck the full source identity, current motion pairing
 and edit sidecar revision after the edit read and before delivery.
-Probing prefers the default playable video track and skips attached cover art.
+Probing, PyAV frame extraction and edited video export prefer the default
+playable video track and skip attached cover art.
 The opening animation uses cached video dimensions and rotation when available.
 Square Gallery thumbnails supply the placeholder pixels independently of its size.
 The first eligible decoder frame confirms the popup's display size.

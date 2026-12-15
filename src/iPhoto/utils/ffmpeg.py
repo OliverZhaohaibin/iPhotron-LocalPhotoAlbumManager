@@ -153,6 +153,23 @@ def _run_command(
     return process
 
 
+def select_pyav_video_stream(streams: Sequence[Any]) -> Any | None:
+    """Use the default motion track, falling back to the first non-cover track."""
+    first = None
+    for stream in streams:
+        disposition = getattr(stream, "disposition", 0)
+        flags = int(getattr(disposition, "value", disposition))
+        if flags & _AV_DISPOSITION_ATTACHED_PICTURE:
+            continue
+        if getattr(stream, "width", None) == 0 or getattr(stream, "height", None) == 0:
+            continue
+        if flags & _AV_DISPOSITION_DEFAULT:
+            return stream
+        if first is None:
+            first = stream
+    return first
+
+
 def extract_frame_with_pyav(
     source: Path,
     *,
@@ -185,9 +202,9 @@ def extract_frame_with_pyav(
             str(source),
             timeout=(_PYAV_FRAME_TIMEOUT_SECONDS, _PYAV_FRAME_TIMEOUT_SECONDS),
         ) as container:
-            if not container.streams.video:
+            stream = select_pyav_video_stream(container.streams.video)
+            if stream is None:
                 return None
-            stream = container.streams.video[0]
             stream.thread_type = 'AUTO'  # Use multi-threading if available
 
             target_pts = 0
@@ -641,15 +658,9 @@ def _probe_video_metadata_pyav(source: Path) -> VideoMetadata:
     deadline = time.monotonic() + timeout
     try:
         with media_access.read(source), av_module.open(str(source), timeout=(timeout, timeout)) as container:
-            candidates = []
-            for stream in container.streams.video:
-                disposition = getattr(stream, "disposition", 0)
-                flags = getattr(disposition, "value", disposition)
-                if not flags & _AV_DISPOSITION_ATTACHED_PICTURE:
-                    candidates.append((bool(flags & _AV_DISPOSITION_DEFAULT), stream))
-            if not candidates:
+            stream = select_pyav_video_stream(container.streams.video)
+            if stream is None:
                 raise ValueError("No playable PyAV video stream")
-            _, stream = max(candidates, key=lambda candidate: candidate[0])
 
             # PyAV exposes the display matrix on decoded frames. Take one
             # frame, with the same cancellation and timeout budget as ffprobe.

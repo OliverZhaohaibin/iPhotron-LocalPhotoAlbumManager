@@ -1,5 +1,6 @@
 
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 import pytest
 from PIL import Image
@@ -12,6 +13,46 @@ def test_extract_frame_with_pyav_returns_none_when_av_missing(monkeypatch):
     monkeypatch.setattr(ffmpeg, "av", None)
     result = ffmpeg.extract_frame_with_pyav(Path("video.mp4"))
     assert result is None
+
+
+@pytest.mark.parametrize("has_default", [True, False])
+@patch("iPhoto.utils.ffmpeg.av")
+def test_extract_frame_uses_the_probed_motion_track(mock_av, tmp_path, monkeypatch, has_default):
+    source = tmp_path / "multitrack.mp4"
+    source.touch()
+    tracks = [
+        dict(codec_type="video", width=16, height=16, disposition={"default": 1, "attached_pic": 1}),
+        dict(codec_type="video", width=0, height=0, disposition={"default": 1}),
+        dict(codec_type="video", width=64, height=32),
+        dict(codec_type="video", width=100, height=50, disposition={"default": int(has_default)},
+             side_data_list=[{"side_data_type": "Display Matrix", "rotation": 90}]),
+    ]
+    monkeypatch.setattr(ffmpeg, "probe_media", lambda _: {"streams": tracks})
+    container = mock_av.open.return_value.__enter__.return_value
+    cover = SimpleNamespace(disposition=0x401)
+    alternate = SimpleNamespace(disposition=0, time_base=1 / 25)
+    main = SimpleNamespace(disposition=SimpleNamespace(value=int(has_default)), time_base=1 / 30)
+    container.streams.video = [cover, SimpleNamespace(disposition=1, width=0, height=0), alternate, main]
+
+    def decode(stream):
+        size = (100, 50) if stream is main else (64, 32)
+        return [SimpleNamespace(pts=30, to_image=lambda: Image.new("RGB", size))]
+
+    container.decode.side_effect = decode
+    result = ffmpeg.extract_frame_with_pyav(source, at=1)
+    expected = main if has_default else alternate
+    container.seek.assert_called_once_with(30 if has_default else 25, stream=expected)
+    container.decode.assert_called_once_with(expected)
+    assert result.size == ((50, 100) if has_default else (64, 32))
+
+
+@patch("iPhoto.utils.ffmpeg.av")
+def test_extract_frame_skips_a_cover_only_container(mock_av, tmp_path):
+    container = mock_av.open.return_value.__enter__.return_value
+    container.streams.video = [SimpleNamespace(disposition=0x401)]
+    assert ffmpeg.extract_frame_with_pyav(tmp_path / "cover.mov") is None
+    container.decode.assert_not_called()
+
 
 @patch("iPhoto.utils.ffmpeg.av")
 def test_extract_frame_with_pyav_opens_container(mock_av, tmp_path, monkeypatch):

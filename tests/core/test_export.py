@@ -1,6 +1,7 @@
 """Tests for the export engine."""
 
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -10,7 +11,9 @@ from iPhoto.core.export import (
     export_asset,
     get_unique_destination,
     render_image,
+    render_video,
     resolve_export_path,
+    _probe_frame_rate,
     _parse_hhmmss_duration,
     probe_duration_seconds,
 )
@@ -209,6 +212,27 @@ def test_export_asset_renders_edited_video(
     assert export_asset(video, export_root, library_root)
     mock_render_video.assert_called_once()
     mock_shutil.copy2.assert_not_called()
+
+
+def test_edited_export_uses_motion_track_for_frames_and_timing(tmp_path):
+    probe = {"streams": [
+        dict(index=0, codec_type="video", duration="1", avg_frame_rate="1/1", disposition={"attached_pic": 1}),
+        dict(index=1, codec_type="video", duration="2", avg_frame_rate="24/1"),
+        dict(index=2, codec_type="video", duration="3", avg_frame_rate="30/1", disposition={"default": 1}),
+    ]}
+    motion = SimpleNamespace(index=2, disposition=1)
+    assert probe_duration_seconds(probe) == 3.0
+    assert _probe_frame_rate(probe, motion) == 30.0
+    with (
+        patch("iPhoto.core.export._load_av") as load_av,
+        patch("iPhoto.core.export.probe_media", return_value=probe),
+        patch("iPhoto.core.export.probe_video_rotation", return_value=(90, 100, 50)),
+        patch("iPhoto.core.export._iter_export_frames", return_value=iter(())) as frames,
+    ):
+        container = load_av.return_value.open.return_value.__enter__.return_value
+        container.streams.video = [SimpleNamespace(disposition=0x400), SimpleNamespace(disposition=0), motion]
+        render_video(tmp_path / "source.mov", tmp_path / "out.mp4")
+    frames.assert_called_once_with(container, motion, trim_in_sec=0.0, trim_out_sec=3.0, rotation_cw=90)
 
 
 class TestParseHhmmss:

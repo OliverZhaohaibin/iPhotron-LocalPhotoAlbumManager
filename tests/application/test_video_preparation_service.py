@@ -117,7 +117,9 @@ def test_sidecar_appearing_during_header_probe_reloads_full_duration(tmp_path, m
 def test_live_uses_motion_facts_still_sidecar_and_motion_duration(tmp_path):
     still, motion = tmp_path / "still.heic", tmp_path / "motion.mov"
     metadata = Mock()
-    metadata.prepare.return_value = (motion, 42, 900, VideoMetadata(90, 1920, 1080, False, 2.0))
+    revision = FileRevision(42, 900, 901, 1, 2)
+    metadata.identify_source.return_value = (motion, revision, True)
+    metadata.prepare_resolved.return_value = VideoMetadata(90, 1920, 1080, False, 2.0)
     edit = Mock()
     edit.describe_adjustments.return_value = _edit_state()
     service = VideoPreparationService(
@@ -129,8 +131,9 @@ def test_live_uses_motion_facts_still_sidecar_and_motion_duration(tmp_path):
     prepared = service.prepare(
         VideoPreparationRequest("live", still, None, True, {"w": 100, "h": 200, "dur": 99})
     )
-    assert metadata.prepare.call_args.args == (motion, {})
-    assert metadata.prepare.call_args.kwargs["cancelled"]() is False
+    assert metadata.prepare_resolved.call_args.args == (motion, revision, {})
+    assert metadata.prepare_resolved.call_args.kwargs["cancelled"]() is False
+    assert prepared.source_revision == revision
     edit.describe_adjustments.assert_called_once_with(
         still, duration_hint=2.0, include_source_revision=True
     )
@@ -143,14 +146,17 @@ def test_live_uses_motion_facts_still_sidecar_and_motion_duration(tmp_path):
         prepared.adjustments["Crop_Rotate90"] = 0
 
 
-def test_resolved_live_source_precedes_probe_and_rechecks_authoritative_pair(tmp_path, monkeypatch):
+@pytest.mark.parametrize("early", [False, True])
+def test_resolved_live_source_precedes_probe_and_rechecks_authoritative_pair(tmp_path, monkeypatch, early):
     still, motion = tmp_path / "still.heic", tmp_path / "motion.mov"
     motion.write_bytes(b"video")
     paired = {"rel": motion.name}
     observed = []
 
     def probe(path):
-        assert path == motion and observed[-1].media_path == motion
+        assert path == motion
+        if early:
+            assert observed[-1].media_path == motion
         return _avc_header()
 
     monkeypatch.setattr(ffmpeg, "probe_media", probe)
@@ -158,12 +164,45 @@ def test_resolved_live_source_precedes_probe_and_rechecks_authoritative_pair(tmp
         edit=None, metadata=FileVideoMetadataService(), live_partner=lambda _: paired, library_root=tmp_path,
     )
     request = VideoPreparationRequest("live", still, tmp_path / "stale.mov", is_live=True)
-    prepared = service.prepare(request, on_source_resolved=observed.append)
-    assert observed[0].adjustment_path == still
-    assert prepared.source_revision == observed[0].revision
+    prepared = service.prepare(request, on_source_resolved=observed.append if early else None)
+    assert prepared.source_revision == FileRevision.from_stat(motion.stat())
+    if early:
+        assert observed[0].adjustment_path == still
+        assert prepared.source_revision == observed[0].revision
     paired.clear()
     with pytest.raises(FileNotFoundError):
         service.verify_source(request, prepared, cancelled=lambda: False)
+
+
+@pytest.mark.parametrize("change", ["partner", "source", "sidecar"])
+@pytest.mark.parametrize("detail", [False, True])
+def test_ordinary_prepare_rechecks_versions_after_edit_read(tmp_path, monkeypatch, change, detail):
+    still, motion = tmp_path / "still.heic", tmp_path / "motion.mov"
+    motion.write_bytes(b"video")
+    other = tmp_path / "other.mov"
+    other.write_bytes(b"other")
+    partner = {"rel": motion.name}
+    edit = LibraryEditService(tmp_path)
+    describe = edit.describe_adjustments
+
+    def change_during_read(*args, **kwargs):
+        state = describe(*args, **kwargs)
+        if change == "partner":
+            partner["rel"] = other.name
+        elif change == "source":
+            other.replace(motion)
+        else:
+            edit.write_adjustments(still, {"Exposure": 0.4})
+        return state
+
+    monkeypatch.setattr(ffmpeg, "probe_media", lambda _: _avc_header())
+    monkeypatch.setattr(edit, "describe_adjustments", change_during_read)
+    service = VideoPreparationService(
+        edit=edit, metadata=FileVideoMetadataService(), live_partner=lambda _: partner, library_root=tmp_path,
+    )
+    request = VideoPreparationRequest("live", still, motion, is_live=True, allow_qt_metadata_fallback=detail)
+    with pytest.raises(OSError, match="sidecar changed" if change == "sidecar" else "source changed"):
+        service.prepare(request)
 
 
 def test_post_open_verification_rejects_replaced_source_and_new_sidecar(tmp_path, monkeypatch):
@@ -211,12 +250,8 @@ def test_limited_probe_requires_versioned_index_facts_and_front_moov(tmp_path):
 @pytest.mark.parametrize("rotation", [0, 90, 180, 270])
 def test_preparation_preserves_container_rotation_and_linux_hint(rotation, tmp_path):
     adapter = Mock()
-    adapter.prepare.return_value = (
-        tmp_path / "v.mov",
-        10,
-        20,
-        VideoMetadata(rotation, 1920, 1080, rotation == 180, 1),
-    )
+    adapter.identify_source.return_value = (tmp_path / "v.mov", FileRevision(10, 20, 30, 1, 2), True)
+    adapter.prepare_resolved.return_value = VideoMetadata(rotation, 1920, 1080, rotation == 180, 1)
     result = VideoPreparationService(edit=None, metadata=adapter).prepare(
         VideoPreparationRequest("a", tmp_path / "v.mov", tmp_path / "v.mov")
     )
@@ -361,7 +396,7 @@ def test_cancelled_and_closed_service_never_touches_ports(tmp_path):
     service.close()
     with pytest.raises(InterruptedError):
         service.prepare(request)
-    adapter.prepare.assert_not_called()
+    adapter.identify_source.assert_not_called()
 
 
 def test_foreground_nested_release_cancel_and_shutdown():
@@ -401,12 +436,8 @@ def test_optional_probe_failure_preserves_detail_qt_frame_fallback(tmp_path, mon
 
 def test_detail_restore_duration_remains_authoritative_for_trim(tmp_path):
     metadata = Mock()
-    metadata.prepare.return_value = (
-        tmp_path / "v.mov",
-        10,
-        20,
-        VideoMetadata(0, 1920, 1080, False, 12),
-    )
+    metadata.identify_source.return_value = (tmp_path / "v.mov", FileRevision(10, 20, 30, 1, 2), True)
+    metadata.prepare_resolved.return_value = VideoMetadata(0, 1920, 1080, False, 12)
     edit = Mock()
     edit.describe_adjustments.return_value = _edit_state()
     service = VideoPreparationService(edit=edit, metadata=metadata)

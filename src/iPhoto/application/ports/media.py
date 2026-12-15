@@ -51,7 +51,7 @@ class VideoMetadataPort(Protocol):
 
     def prepare_resolved(
         self, path: Path, revision: FileRevision, hints: Mapping[str, Any],
-        *, cancelled: Callable[[], bool] | None = None,
+        *, allow_qt_fallback: bool = False, cancelled: Callable[[], bool] | None = None,
     ) -> VideoMetadata:
         """Read facts for the already resolved source version."""
 

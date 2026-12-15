@@ -64,7 +64,7 @@ class FileVideoMetadataService:
         path: Path,
         revision: FileRevision,
         hints: Mapping[str, Any],
-        *, cancelled: Callable[[], bool] | None = None,
+        *, allow_qt_fallback: bool = False, cancelled: Callable[[], bool] | None = None,
     ) -> VideoMetadata:
         if cancelled is not None and cancelled():
             raise InterruptedError("Video preparation cancelled")
@@ -79,7 +79,12 @@ class FileVideoMetadataService:
             if (facts is not None and facts.codec and facts.pixel_format
                     and facts.duration_sec and facts.transfer != "unknown"):
                 return facts
-        return probe_video_metadata(path, revision=revision, cancelled=cancelled)
+        try:
+            return probe_video_metadata(path, revision=revision, cancelled=cancelled)
+        except (ExternalToolError, ValueError, TypeError):
+            if not allow_qt_fallback:
+                raise
+            return VideoMetadata(None, 0, 0)
 
     @staticmethod
     def supports_limited_preview_probe(path: Path, revision: FileRevision) -> bool:
@@ -114,12 +119,9 @@ class FileVideoMetadataService:
         cancelled: Callable[[], bool] | None = None,
     ) -> tuple[Path, int, int, VideoMetadata]:
         def probe(resolved: Path, revision: FileRevision) -> VideoMetadata:
-            try:
-                return self.prepare_resolved(resolved, revision, hints, cancelled=cancelled)
-            except (ExternalToolError, ValueError, TypeError):
-                if not allow_qt_fallback:
-                    raise
-                return VideoMetadata(None, 0, 0)
+            return self.prepare_resolved(
+                resolved, revision, hints, allow_qt_fallback=allow_qt_fallback, cancelled=cancelled,
+            )
 
         return self._prepare_versioned(path, probe)
 

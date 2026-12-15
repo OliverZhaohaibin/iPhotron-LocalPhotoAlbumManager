@@ -940,7 +940,9 @@ Long-press video and Live Photo preview uses a separate player/window and the
 same video presentation transaction values as Detail. Gallery snapshots only
 cached row data; session `media_preparation` resolves motion pairing, versioned
 container facts and the still-associated edit sidecar on workers. Source cache
-keys include file size, mtime/ctime and device/inode identity; edit versions never invalidate neutral source facts.
+keys include file size, mtime/ctime and device/inode identity. Edit versions never invalidate neutral source facts.
+All preparation routes recheck the full source identity, current motion pairing
+and edit sidecar revision after the edit read and before delivery.
 Probing prefers the default playable video track and skips attached cover art.
 The opening animation uses cached video dimensions and rotation when available.
 Square Gallery thumbnails supply the placeholder pixels independently of its size.

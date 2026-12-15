@@ -200,21 +200,29 @@ class VideoPreparationService:
                 raise InterruptedError("Video preparation cancelled")
 
         check()
-        path = self._media_path(request, verify_pair=on_source_resolved is not None)
+        # Detail may already have handed its motion URL to Qt. Keep that URL
+        # fixed and reject a changed pairing at delivery. Preview can resolve
+        # the current partner before opening a player on every platform.
+        path = self._media_path(request, verify_pair=not request.allow_qt_metadata_fallback)
+        resolved_path, source_revision, can_open = self._identify_media(path)
+        check()
         # A Live Photo's Gallery row describes HEIC/JPEG geometry, not its MOV.
         hints = {} if request.is_live else request.info
-        options = {"allow_qt_fallback": True} if request.allow_qt_metadata_fallback else {}
+
         def is_cancelled() -> bool:
             return self._closed.is_set() or cancelled()
 
-        options["cancelled"] = is_cancelled
+        def full_metadata() -> VideoMetadata:
+            return self._metadata.prepare_resolved(
+                resolved_path, source_revision, hints,
+                allow_qt_fallback=request.allow_qt_metadata_fallback, cancelled=is_cancelled,
+            )
+
         adjustments, trim = request.adjustments, request.trim_range_ms
         adjusted = request.adjusted_preview
         visible = bool(adjustments) or trim is not None
         persisted_edits = self._edit if request.use_persisted_edits else None
         header = None
-        limited_verified = False
-        source_revision = None
         open_policy = None
         fast_candidate = request.try_fast_open and not request.is_live and path.suffix.lower() in {".mov", ".mp4"}
         if (
@@ -226,36 +234,25 @@ class VideoPreparationService:
             and not (visible or adjusted)
             and (persisted_edits is None or not persisted_edits.sidecar_exists(request.adjustment_path))
         ):
-            header = self._metadata.prepare_preview_header(path, cancelled=is_cancelled)
-        if on_source_resolved is None and not fast_candidate:
-            resolved_path, size, mtime_ns, metadata = header or self._metadata.prepare(path, hints, **options)
-        else:
-            resolved_path, source_revision, can_open = self._identify_media(path)
-            check()
-            fast_facts = None
-            if can_open and fast_candidate:
-                fast_facts, open_policy = self._fast_facts(
-                    request, resolved_path, source_revision, is_cancelled,
-                )
-            limited_verified = (
-                not open_policy and can_open and request.try_limited_preview_probe and not request.is_live
-                and not (visible or adjusted)
-                and self._metadata.supports_limited_preview_probe(resolved_path, source_revision)
-                and (persisted_edits is None or not persisted_edits.sidecar_exists(request.adjustment_path))
+            header = self._metadata.prepare_preview_header(resolved_path, cancelled=is_cancelled)
+        fast_facts = None
+        if can_open and fast_candidate:
+            fast_facts, open_policy = self._fast_facts(
+                request, resolved_path, source_revision, is_cancelled,
             )
-            check()
-            if can_open and on_source_resolved is not None:
-                on_source_resolved(ResolvedVideoSource(
-                    request.asset_id, resolved_path, request.adjustment_path, source_revision, limited_verified,
-                    open_policy,
-                ))
-            if fast_facts is not None:
-                metadata = fast_facts
-            elif request.allow_qt_metadata_fallback:
-                _, _, _, metadata = self._metadata.prepare(resolved_path, hints, **options)
-            else:
-                metadata = self._metadata.prepare_resolved(resolved_path, source_revision, hints, cancelled=is_cancelled)
-            size, mtime_ns = source_revision.size_bytes, source_revision.mtime_ns
+        limited_verified = (
+            not open_policy and can_open and request.try_limited_preview_probe and not request.is_live
+            and not (visible or adjusted)
+            and self._metadata.supports_limited_preview_probe(resolved_path, source_revision)
+            and (persisted_edits is None or not persisted_edits.sidecar_exists(request.adjustment_path))
+        )
+        check()
+        if can_open and on_source_resolved is not None:
+            on_source_resolved(ResolvedVideoSource(
+                request.asset_id, resolved_path, request.adjustment_path, source_revision, limited_verified,
+                open_policy,
+            ))
+        metadata = header[3] if header is not None else fast_facts or full_metadata()
         check()
         sidecar_path = sidecar_revision = None
         if persisted_edits is not None:
@@ -274,7 +271,7 @@ class VideoPreparationService:
             if header is not None and state.sidecar_exists:
                 # The sidecar appeared while the container header was being read.
                 header = None
-                resolved_path, size, mtime_ns, metadata = self._metadata.prepare(path, hints, **options)
+                metadata = full_metadata()
                 check()
                 state = describe_edits()
             adjusted, trim, visible = (
@@ -289,8 +286,8 @@ class VideoPreparationService:
             request.asset_id,
             resolved_path,
             request.adjustment_path,
-            size,
-            mtime_ns,
+            source_revision.size_bytes,
+            source_revision.mtime_ns,
             metadata,
             adjustments,
             trim,
@@ -302,7 +299,5 @@ class VideoPreparationService:
             source_revision=source_revision,
             open_policy=open_policy,
         )
-        if source_revision is not None:
-            # Also cover a resolved notification whose playback route was declined.
-            self.verify_source(request, result, cancelled=is_cancelled)
+        self.verify_source(request, result, cancelled=is_cancelled)
         return result

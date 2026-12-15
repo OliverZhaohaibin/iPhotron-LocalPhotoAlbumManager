@@ -16,7 +16,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from tools.detail_benchmark import VideoOpenCounters, _percentile, validate_desktop_probe
-from tools.run_detail_packaged_benchmark import _copy_benchmark_library, _resolve_executable
+from tools.run_detail_packaged_benchmark import (
+    _copy_benchmark_library, _resolve_executable, _sample_file, _sample_path,
+)
 
 PREFIX = "preview_benchmark_"
 
@@ -390,18 +392,18 @@ def _manifest(path):
     sidecars = {}
     for item in data["samples"]:
         sidecar = item.get("sidecar")
-        media = Path(item["path"])
+        media = _sample_path(item["path"])
         if sidecars.setdefault(media, sidecar) != sidecar:
             raise ValueError("samples for the same asset must use the same sidecar")
-        paths = [item["path"], *item.get("extra_paths", []), *item.get("switch_paths", [])]
+        for field in ("extra_paths", "switch_paths"):
+            paths = item.get(field, [])
+            if not isinstance(paths, list):
+                raise ValueError(f"sample {field} must be an array")
+            for value in paths:
+                _sample_path(value)
         if sidecar is not None:
-            if Path(sidecar).suffix.lower() != ".ipo":
+            if _sample_path(sidecar).suffix.lower() != ".ipo":
                 raise ValueError("sample sidecar must be an .ipo file")
-            paths.append(sidecar)
-        for value in paths:
-            relative = Path(str(value))
-            if relative.is_absolute() or ".." in relative.parts:
-                raise ValueError("sample paths must remain inside the corpus")
         probe = item.get("desktop_probe")
         if probe is not None:
             validate_desktop_probe(probe)
@@ -430,8 +432,8 @@ def collect(args):
         _copy_benchmark_library(args.library.absolute(), library, copy_items)
         for item in manifest["samples"]:
             if item.get("sidecar") is not None:
-                target = (library / item["path"]).with_suffix(".ipo")
-                shutil.copyfile(args.library / item["sidecar"], target)
+                target = _sample_file(library, Path(item["path"]).with_suffix(".ipo"))
+                shutil.copyfile(_sample_file(args.library, Path(item["sidecar"])), target)
         plan_path = scratch / "plan.json"
         plan_path.write_text(
             json.dumps(

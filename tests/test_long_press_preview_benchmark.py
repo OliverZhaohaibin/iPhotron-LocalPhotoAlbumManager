@@ -1,8 +1,11 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from tools import long_press_preview_benchmark as benchmark
 from tools.long_press_preview_benchmark import compare, summarize, validate, _manifest
+from tools.run_detail_packaged_benchmark import _copy_benchmark_library, _load_manifest
 
 
 def _events(path, *, stale=False, cache_group="hot", platform="win32"):
@@ -202,16 +205,21 @@ def test_collect_preserves_cancel_scenarios_from_the_manifest(tmp_path, monkeypa
     corpus = tmp_path / "corpus"
     corpus.mkdir()
     (corpus / "clip.mov").touch()
+    (corpus / "clip.ipo").write_bytes(b"original")
+    (corpus / "override.ipo").write_bytes(b"benchmark")
     app = tmp_path / "iPhotron"
     app.touch()
     manifest = tmp_path / "manifest.json"
     manifest.write_text(json.dumps({"samples": [
-        {"path": "clip.mov", "category": "video-hot"},
-        {"path": "clip.mov", "category": "cancel-only", "scenario": "cancel"},
+        {"path": "clip.mov", "category": "video-hot", "sidecar": "override.ipo"},
+        {"path": "clip.mov", "category": "cancel-only", "scenario": "cancel", "sidecar": "override.ipo"},
     ]}))
     output = tmp_path / "run"
 
     def run(command, *, env, **_kwargs):
+        plan = json.loads(Path(env["IPHOTO_PREVIEW_BENCHMARK_PLAN"]).read_text())
+        assert (Path(plan["library_root"]) / "clip.ipo").read_bytes() == b"benchmark"
+        assert (corpus / "clip.ipo").read_bytes() == b"original"
         _events(Path(env["IPHOTO_DETAIL_PROFILE_PATH"]))
         Path(env["IPHOTO_PREVIEW_BENCHMARK_METADATA"]).write_text(json.dumps({
             "result": "complete", "platform": "win32", "performance_evidence": True,
@@ -259,13 +267,42 @@ def test_preview_closed_while_held_fails_even_after_the_first_frame(tmp_path):
     assert not validate(summary, minimum_samples=1)["passed"]
 
 
-def test_manifest_rejects_source_escape(tmp_path):
+@pytest.mark.parametrize("relative", [
+    "../production.mov", r"\album\clip.mov", r"D:clip.mov", r"C:\album\clip.mov",
+    r"\\server\share\clip.mov", r"album\..\clip.mov",
+])
+@pytest.mark.parametrize("field", ["path", "switch_paths", "extra_paths", "sidecar"])
+def test_manifest_rejects_source_escape(tmp_path, relative, field):
     path = tmp_path / "manifest.json"
-    path.write_text(json.dumps({"samples": [{"path": "../production.mov"}]}))
-    import pytest
-
-    with pytest.raises(ValueError):
+    sample = {"path": "clip.mov"}
+    if field == "sidecar":
+        relative = relative.replace(".mov", ".ipo")
+    sample[field] = [relative] if field.endswith("_paths") else relative
+    path.write_text(json.dumps({"samples": [sample]}))
+    with pytest.raises(ValueError, match="within the library"):
         _manifest(path)
+    if field in {"path", "switch_paths"}:
+        with pytest.raises(ValueError, match="within the library"):
+            _load_manifest(path)
+
+
+@pytest.mark.parametrize("linked_root", ["source", "destination"])
+def test_copy_refuses_sample_directory_symlinks_outside_library(tmp_path, linked_root):
+    source, destination, outside = (tmp_path / name for name in ("source", "destination", "outside"))
+    for folder in (source, destination, outside):
+        folder.mkdir()
+    (outside / "clip.mov").write_bytes(b"untouched")
+    if linked_root == "destination":
+        (source / "album").mkdir()
+        (source / "album/clip.mov").write_bytes(b"sample")
+    try:
+        (tmp_path / linked_root / "album").symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"Directory symlinks unavailable: {exc}")
+
+    with pytest.raises(ValueError, match="within the library"):
+        _copy_benchmark_library(source, destination, [{"path": "album/clip.mov"}])
+    assert (outside / "clip.mov").read_bytes() == b"untouched"
 
 
 def test_pretrigger_production_events_are_bound_without_changing_visible_endpoint(tmp_path):

@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -39,6 +39,24 @@ def _resolve_executable(value: Path) -> Path:
     return candidate
 
 
+def _sample_path(value: str | Path) -> Path:
+    # Manifests travel between platforms. A rooted or drive-relative Windows
+    # path can replace part of the destination even when is_absolute() is false.
+    relative = Path(value)
+    windows = PureWindowsPath(value)
+    if (not relative.parts or relative.anchor or windows.anchor
+            or ".." in relative.parts or ".." in windows.parts):
+        raise ValueError(f"sample path must remain within the library: {value}")
+    return relative
+
+
+def _sample_file(root: Path, relative: Path) -> Path:
+    candidate = root / _sample_path(relative)
+    if not candidate.resolve().is_relative_to(root.resolve()):
+        raise ValueError(f"sample path must remain within the library: {relative}")
+    return candidate
+
+
 def _load_manifest(path: Path) -> dict:
     payload = json.loads(path.read_text(encoding="utf-8"))
     samples = payload.get("samples")
@@ -47,14 +65,11 @@ def _load_manifest(path: Path) -> dict:
     for item in samples:
         if not isinstance(item, dict) or not str(item.get("path") or "").strip():
             raise ValueError("each manifest sample requires a relative path")
-        relatives = [Path(str(item["path"]))]
         switch_paths = item.get("switch_paths", [])
         if not isinstance(switch_paths, list):
             raise ValueError("sample switch_paths must be an array")
-        relatives.extend(Path(str(value)) for value in switch_paths)
-        for relative in relatives:
-            if relative.is_absolute() or ".." in relative.parts:
-                raise ValueError(f"sample path must remain within the library: {relative}")
+        for value in (item["path"], *switch_paths):
+            _sample_path(value)
         if "desktop_probe" in item:
             validate_desktop_probe(item["desktop_probe"])
     return payload
@@ -70,15 +85,16 @@ def _copy_benchmark_library(source_root: Path, destination: Path, samples: list[
             if relative in copied:
                 continue
             copied.add(relative)
-            source = source_root / relative
+            source = _sample_file(source_root, relative)
             if not source.is_file():
                 raise ValueError(f"sample does not exist: {source}")
-            target = destination / relative
+            target = _sample_file(destination, relative)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, target)
-            sidecar = source.with_suffix(".ipo")
+            sidecar_rel = relative.with_suffix(".ipo")
+            sidecar = _sample_file(source_root, sidecar_rel)
             if sidecar.is_file():
-                shutil.copy2(sidecar, target.with_suffix(".ipo"))
+                shutil.copy2(sidecar, _sample_file(destination, sidecar_rel))
 
 
 def run(args: argparse.Namespace) -> int:

@@ -261,6 +261,40 @@ def test_source_replacement_invalidates_rotation_and_failures_are_retryable(tmp_
     assert len(calls) == 3
 
 
+def test_waiting_probe_does_not_block_thumbnail_reader_behind_gps_writer(tmp_path, monkeypatch):
+    path = tmp_path / "clip.mov"
+    path.touch()
+    access = ffmpeg.media_access
+    lock = access._lock_for(path)
+    writer_waiting, probe_waiting = Event(), Event()
+    wait = lock._condition.wait
+
+    def observe_wait(timeout=None):
+        (probe_waiting if writer_waiting.is_set() else writer_waiting).set()
+        return wait(timeout)
+
+    def write_gps():
+        with access.write(path):
+            pass
+
+    monkeypatch.setattr(lock._condition, "wait", observe_wait)
+    monkeypatch.setattr(ffmpeg, "_run_command", Mock(return_value=SimpleNamespace(
+        returncode=0, stdout=b'{"streams":[{"codec_type":"video","width":160,"height":90}]}',
+    )))
+    with ThreadPoolExecutor(2) as pool:
+        with access.read(path):  # The thumbnail fallback still owns its read.
+            writer = pool.submit(write_gps)
+            assert writer_waiting.wait(2)
+            probe = pool.submit(ffmpeg.probe_video_metadata, path)
+            assert probe_waiting.wait(2)
+            # Check ordering before making the nested call so a regression
+            # fails the assertion instead of hanging the test suite.
+            assert ffmpeg._probe_video_rotation_cache_key(path) not in ffmpeg._PROBE_INFLIGHT
+            assert ffmpeg.probe_video_rotation_info(path) == (0, 160, 90, False)
+        writer.result(timeout=2)
+        assert probe.result(timeout=2).raw_width == 160
+
+
 def test_concurrent_same_version_probe_runs_once(tmp_path, monkeypatch):
     path = tmp_path / "v.mov"
     path.write_bytes(b"a")

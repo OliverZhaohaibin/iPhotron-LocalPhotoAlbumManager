@@ -798,7 +798,9 @@ def _probe_versioned_video[T](
             if cancelled is not None and cancelled():
                 raise InterruptedError("Media probe subscriber cancelled")
             return key, result
-        with _video_probe_lease(key, cancelled):
+        # Thumbnail extraction may already own a read. Take the reentrant
+        # media lock first so a queued GPS writer cannot cause lock inversion.
+        with media_access.read(Path(key[0])), _video_probe_lease(key, cancelled):
             def owner_cancelled():
                 if cancelled is None or not cancelled():
                     return False

@@ -12,6 +12,7 @@ import pytest
 
 from iPhoto.application.ports import EditRenderingState
 from iPhoto.application.services.video_preparation_service import (
+    VideoPreparationDeferred,
     VideoPreparationRequest,
     VideoPreparationService,
 )
@@ -46,6 +47,46 @@ def _avc_header(**changes):
         **changes,
     }, {"codec_type": "audio"}]
     return {"format": {"format_name": "mov,mp4", "duration": "29.22"}, "streams": tracks}
+
+
+@pytest.mark.parametrize("reason", ["directory_entry", "identity", "resolved_target"])
+@pytest.mark.parametrize("live", [False, True])
+def test_speculative_press_defers_nonresident_media_before_any_probe(tmp_path, reason, live):
+    motion = tmp_path / "source.mov"
+    target = tmp_path / "target.mov" if reason == "resolved_target" else motion
+    revision = FileRevision(12, 20, 33, 1, 2)
+    metadata, edit = Mock(), Mock()
+    metadata.can_preload.side_effect = lambda path: path == motion and reason != "directory_entry"
+    metadata.identify_source.return_value = (target, revision, reason != "identity")
+    service = VideoPreparationService(
+        edit=edit, metadata=metadata, live_partner=lambda _: {"rel": motion.name}, library_root=tmp_path,
+    )
+    request = VideoPreparationRequest(
+        "video", motion.with_suffix(".heic") if live else motion, None if live else motion,
+        is_live=live, speculative=True, try_fast_open=True,
+    )
+    resolved = Mock()
+    with pytest.raises(VideoPreparationDeferred):
+        service.prepare(request, on_source_resolved=resolved)
+    if reason == "directory_entry":
+        metadata.identify_source.assert_not_called()
+    metadata.fast_open_metadata.assert_not_called()
+    metadata.prepare_resolved.assert_not_called()
+    edit.describe_adjustments.assert_not_called()
+    resolved.assert_not_called()
+
+
+@pytest.mark.parametrize("filesystem, allowed", [(b"apfs", True), (b"nfs4", False), (b"smbfs", False)])
+def test_speculative_press_checks_unix_volume(tmp_path, monkeypatch, filesystem, allowed):
+    from PySide6 import QtCore
+    from iPhoto.infrastructure.services import video_metadata_service
+
+    volume = Mock()
+    volume.isReady.return_value = True
+    volume.fileSystemType.return_value = filesystem
+    monkeypatch.setattr(video_metadata_service, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(QtCore, "QStorageInfo", Mock(return_value=volume))
+    assert FileVideoMetadataService.can_preload(tmp_path / "clip.mov") is allowed
 
 
 def test_preview_header_cache_is_versioned_and_kept_out_of_full_probes(tmp_path, monkeypatch):

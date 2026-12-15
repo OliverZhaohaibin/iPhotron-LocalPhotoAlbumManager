@@ -13,6 +13,7 @@ from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal, Slot
 
 from iPhoto.application.services.video_preparation_service import (
     PreparedVideo,
+    VideoPreparationDeferred,
     VideoPreparationRequest,
 )
 from iPhoto.gui.detail_profile import emit_detail_event
@@ -108,6 +109,7 @@ class PreviewPreparationScheduler(QObject):
         self._running: dict[PreviewToken, _Worker] = {}
         self._pending = None
         self._current: PreviewToken | None = None
+        self._confirmed = False
         self._closed = False
 
     def request(
@@ -125,6 +127,7 @@ class PreviewPreparationScheduler(QObject):
             return
         self.cancel()
         self._current = token
+        self._confirmed = foreground
         self._pending = (token, request, service, early_source, None, foreground)
         self._drain()
 
@@ -137,6 +140,7 @@ class PreviewPreparationScheduler(QObject):
     def promote(self, token: PreviewToken) -> None:
         if token != self._current or self._closed:
             return
+        self._confirmed = True
         if self._pending is not None:
             self._pending = (*self._pending[:-1], True)
             preview_event("preparation_promoted", token.request_generation)
@@ -144,6 +148,7 @@ class PreviewPreparationScheduler(QObject):
 
     def cancel(self) -> None:
         self._current = None
+        self._confirmed = False
         self._pending = None
         for worker in self._running.values():
             worker.cancelled.set()
@@ -165,6 +170,8 @@ class PreviewPreparationScheduler(QObject):
         if not foreground and self._running:
             return
         self._pending = None
+        if verify is None:
+            request = replace(request, speculative=not foreground)
         worker = _Worker(token, request, service, self._signals, early_source=early_source, verify=verify)
         self._running[token] = worker
         if verify is None:
@@ -178,9 +185,15 @@ class PreviewPreparationScheduler(QObject):
 
     @Slot(object, object, object, bool)
     def _completed(self, token, result, error, verification: bool) -> None:
-        self._running.pop(token, None)
+        worker = self._running.pop(token, None)
         if not self._closed and token == self._current:
-            if error is None:
+            if isinstance(error, VideoPreparationDeferred) and worker is not None and worker.request.speculative:
+                # Promotion can precede this queued completion. In either
+                # order, only a confirmed hold may restart the worker.
+                self._pending = (token, worker.request, worker.service, worker.early_source, None, self._confirmed)
+                if not self._confirmed:
+                    return
+            elif error is None:
                 if verification:
                     self.verified.emit(token, result)
                 else:

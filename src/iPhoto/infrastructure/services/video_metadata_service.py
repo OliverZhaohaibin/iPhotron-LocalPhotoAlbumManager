@@ -26,8 +26,21 @@ class FileVideoMetadataService:
 
     @staticmethod
     def can_preload(path: Path) -> bool:
-        if sys.platform != "win32" or not path.is_absolute() or path.drive.startswith("\\\\"):
+        if not path.is_absolute() or path.drive.startswith("\\\\"):
             return False
+        if sys.platform != "win32":
+            from PySide6.QtCore import QStorageInfo
+
+            # Inspect the enclosing volume without opening the media. The
+            # subsequent file identity check also rejects dataless macOS files.
+            volume = QStorageInfo(str(path.parent))
+            filesystem = bytes(volume.fileSystemType()).lower()
+            # Unknown filesystems can still play on confirmation.
+            return volume.isReady() and filesystem in {
+                b"apfs", b"hfs", b"msdos", b"exfat", b"vfat", b"ntfs", b"ntfs3",
+                b"ext2", b"ext3", b"ext4", b"xfs", b"btrfs", b"zfs", b"f2fs",
+                b"bcachefs", b"tmpfs", b"overlay",
+            }
         import ctypes
         from ctypes import wintypes
 

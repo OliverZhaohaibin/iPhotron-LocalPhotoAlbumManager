@@ -962,7 +962,9 @@ adjusted rendering where edits require it. macOS retains its single adjusted
 surface and rebuilds an independent popup shell for profile transitions. Each
 popup prepares final QRhi parents before its own native show; MainWindow's
 pre-show contract is unchanged. Mouse press creates the preview transaction and
-starts worker metadata preparation. On native Windows OpenGL, a resolved local
+starts a worker residency check. Network volumes, recall entries and dataless
+files defer probing and player creation until the gesture is confirmed.
+Cancellation drops deferred work. On native Windows OpenGL, a resolved local
 file identity can open the same hidden Qt Multimedia session while the worker
 continues probing and loading edits. Live Photo resolves the motion asset through
 the session and keeps the still's edit sidecar. Both `LoadedMedia` and prepared

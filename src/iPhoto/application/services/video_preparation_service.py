@@ -14,6 +14,10 @@ from ...domain.video_metadata import FileRevision, SDR_VIDEO_TRANSFERS, VideoMet
 from ...errors import AssetNotFoundError
 
 
+class VideoPreparationDeferred(Exception):
+    """Opening this source requires a confirmed gesture."""
+
+
 def _frozen(values: Mapping[str, Any]) -> Mapping[str, Any]:
     def freeze(value):
         if isinstance(value, Mapping):
@@ -50,6 +54,7 @@ class VideoPreparationRequest:
     try_limited_preview_probe: bool = False
     try_fast_open: bool = False
     fast_open_exclusions: frozenset[tuple[Path, FileRevision]] = frozenset()
+    speculative: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "info", _frozen(self.info))
@@ -204,8 +209,15 @@ class VideoPreparationService:
         # fixed and reject a changed pairing at delivery. Preview can resolve
         # the current partner before opening a player on every platform.
         path = self._media_path(request, verify_pair=not request.allow_qt_metadata_fallback)
+        # Windows recall-on-open can be detected only before resolving the file.
+        if request.speculative and not self._metadata.can_preload(path):
+            raise VideoPreparationDeferred
         resolved_path, source_revision, can_open = self._identify_media(path)
         check()
+        if request.speculative and (
+            not can_open or (resolved_path != path and not self._metadata.can_preload(resolved_path))
+        ):
+            raise VideoPreparationDeferred
         # A Live Photo's Gallery row describes HEIC/JPEG geometry, not its MOV.
         hints = {} if request.is_live else request.info
 

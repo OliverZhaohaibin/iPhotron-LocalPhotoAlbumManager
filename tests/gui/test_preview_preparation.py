@@ -1,10 +1,45 @@
 from pathlib import Path
 from threading import Event
 
+import pytest
 from PySide6.QtTest import QTest
 
-from iPhoto.application.services.video_preparation_service import VideoPreparationRequest
+from iPhoto.application.services.video_preparation_service import VideoPreparationDeferred, VideoPreparationRequest
 from iPhoto.gui.preview_preparation import PreviewPreparationScheduler, PreviewToken
+
+
+@pytest.mark.parametrize("action", ["cancel", "promote_first", "defer_first"])
+def test_deferred_press_only_retries_after_confirmation(qapp, action):
+    scheduler = PreviewPreparationScheduler()
+    token = PreviewToken(1, 1, "clip")
+    request = VideoPreparationRequest("clip", Path("/clip.mov"), Path("/clip.mov"))
+    attempts, ready, errors = [], [], []
+
+    class Service:
+        def prepare(self, request, *, cancelled):
+            attempts.append(request.speculative)
+            if request.speculative:
+                raise VideoPreparationDeferred
+            return request.asset_id
+
+    scheduler.ready.connect(lambda _, result: ready.append(result))
+    scheduler.failed.connect(lambda _, error: errors.append(error))
+    scheduler.request(token, request, Service(), foreground=False)
+    assert scheduler._pool.waitForDone(2000)
+    if action == "promote_first":
+        scheduler.promote(token)
+    qapp.processEvents()
+    if action != "promote_first":
+        assert attempts == [True] and not ready and not errors
+        if action == "cancel":
+            scheduler.cancel()
+        scheduler.promote(token)
+    assert scheduler._pool.waitForDone(2000)
+    qapp.processEvents()
+    assert attempts == ([True] if action == "cancel" else [True, False])
+    assert ready == ([] if action == "cancel" else ["clip"])
+    assert not errors
+    scheduler.shutdown()
 
 
 def test_latest_request_bypasses_one_stalled_speculation_and_discards_old_result(qapp):

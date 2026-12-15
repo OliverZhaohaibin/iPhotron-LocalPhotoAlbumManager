@@ -115,7 +115,7 @@ class VideoPreparationService:
         *,
         edit: EditServicePort | None,
         metadata: VideoMetadataPort,
-        live_partner: Callable[[str], dict | None] | None = None,
+        live_partner: Callable[[str, Path], dict | None] | None = None,
         library_root: Path | None = None,
     ) -> None:
         self._edit = edit
@@ -130,7 +130,7 @@ class VideoPreparationService:
     def _media_path(self, request: VideoPreparationRequest, *, verify_pair: bool) -> Path:
         path = request.media_path
         if request.is_live and (path is None or verify_pair) and self._live_partner is not None:
-            row = self._live_partner(request.asset_id)
+            row = self._live_partner(request.asset_id, request.adjustment_path)
             path = None
             if row and row.get("rel") and self._library_root is not None:
                 path = self._library_root / str(row["rel"])

@@ -2213,22 +2213,27 @@ class AssetRepository:
                 thread=threading.current_thread().name,
             )
 
-    def find_live_partner(self, asset_id: str) -> Dict[str, Any] | None:
-        """Return the row for an asset's Live Photo partner, if indexed."""
+    def find_live_partner(self, asset_id: str, source_path: Path | None = None) -> Dict[str, Any] | None:
+        """Match both the indexed path and content ID when a specific copy is requested."""
 
+        source_filter = "source.id = ?"
+        params = [asset_id]
+        if source_path is not None:
+            source_filter += " AND source.rel = ?"
+            params.append(self._library_relative_path(source_path))
         conn = self._db_manager.get_connection()
         should_close = conn != self._db_manager._conn
         try:
             conn.row_factory = sqlite3.Row
             row = conn.execute(
-                """
+                f"""
                 SELECT partner.*
                 FROM assets AS source
                 JOIN assets AS partner ON partner.rel = source.live_partner_rel
-                WHERE source.id = ?
+                WHERE {source_filter}
                 LIMIT 1
                 """,
-                (asset_id,),
+                params,
             ).fetchone()
             return self._db_row_to_dict(row) if row is not None else None
         finally:

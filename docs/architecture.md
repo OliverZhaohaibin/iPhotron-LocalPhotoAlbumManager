@@ -941,6 +941,8 @@ same video presentation transaction values as Detail. Gallery snapshots only
 cached row data; session `media_preparation` resolves motion pairing, versioned
 container facts and the still-associated edit sidecar on workers. Source cache
 keys include file size, mtime/ctime and device/inode identity. Edit versions never invalidate neutral source facts.
+Live Photo lookups match the still's library-relative path and asset ID together
+so identical stills in separate albums retain their own motion partners.
 All preparation routes recheck the full source identity, current motion pairing
 and edit sidecar revision after the edit read and before delivery.
 Probing prefers the default playable video track and skips attached cover art.

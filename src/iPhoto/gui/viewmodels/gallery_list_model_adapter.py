@@ -975,7 +975,7 @@ class GalleryListModelAdapter(QAbstractListModel):
         group_id = metadata.get("live_photo_group_id")
         if not group_id:
             return None, None
-        partner = self._store.live_partner_for(asset.id, self._store.library_root())
+        partner = self._store.live_partner_for(asset.id, asset.rel_path)
         if partner is not None and partner.is_video:
             return partner.rel_path, partner.abs_path
         return None, None

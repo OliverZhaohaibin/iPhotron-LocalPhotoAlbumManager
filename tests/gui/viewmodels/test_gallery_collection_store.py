@@ -82,7 +82,7 @@ class _FakeQueryService:
                 return index
         return None
 
-    def find_live_partner(self, _asset_id: str):
+    def find_live_partner(self, _asset_id: str, _source_path: Path):
         return None
 
 

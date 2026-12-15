@@ -263,8 +263,8 @@ class AssetRepositoryPort(Protocol):
     def find_row_by_path(self, query: CollectionQuery, path: Path) -> int | None:
         """Return a row index for *path* inside *query*."""
 
-    def find_live_partner(self, asset_id: str) -> dict[str, Any] | None:
-        """Return an asset's Live Photo partner row."""
+    def find_live_partner(self, asset_id: str, source_path: Path | None = None) -> dict[str, Any] | None:
+        """Return the partner of the specified copy of a Live Photo."""
 
     def apply_live_role_updates(
         self,

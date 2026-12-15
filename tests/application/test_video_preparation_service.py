@@ -22,6 +22,7 @@ from iPhoto.domain.video_metadata import FileRevision, VideoMetadata
 from iPhoto.errors import ExternalToolError
 from iPhoto.infrastructure.services.video_metadata_service import FileVideoMetadataService
 from iPhoto.bootstrap.library_edit_service import LibraryEditService
+from iPhoto.bootstrap.library_session import create_headless_library_session
 from iPhoto.utils import ffmpeg
 
 
@@ -59,7 +60,7 @@ def test_speculative_press_defers_nonresident_media_before_any_probe(tmp_path, r
     metadata.can_preload.side_effect = lambda path: path == motion and reason != "directory_entry"
     metadata.identify_source.return_value = (target, revision, reason != "identity")
     service = VideoPreparationService(
-        edit=edit, metadata=metadata, live_partner=lambda _: {"rel": motion.name}, library_root=tmp_path,
+        edit=edit, metadata=metadata, live_partner=lambda *_: {"rel": motion.name}, library_root=tmp_path,
     )
     request = VideoPreparationRequest(
         "video", motion.with_suffix(".heic") if live else motion, None if live else motion,
@@ -166,7 +167,7 @@ def test_live_uses_motion_facts_still_sidecar_and_motion_duration(tmp_path):
     service = VideoPreparationService(
         edit=edit,
         metadata=metadata,
-        live_partner=lambda _: {"rel": "motion.mov"},
+        live_partner=lambda *_: {"rel": "motion.mov"},
         library_root=tmp_path,
     )
     prepared = service.prepare(
@@ -187,6 +188,42 @@ def test_live_uses_motion_facts_still_sidecar_and_motion_duration(tmp_path):
         prepared.adjustments["Crop_Rotate90"] = 0
 
 
+@pytest.mark.parametrize("detail", [False, True])
+def test_duplicate_live_stills_keep_their_own_motion_partner(tmp_path, monkeypatch, detail):
+    root = tmp_path.resolve()
+    session = create_headless_library_session(root)
+    monkeypatch.setattr(ffmpeg, "probe_media", lambda _: _avc_header())
+    try:
+        rows = []
+        for album in ("first", "second"):
+            (root / album).mkdir()
+            still, motion = f"{album}/clip.jpg", f"{album}/clip.mov"
+            (root / still).write_bytes(b"identical still")
+            (root / motion).write_bytes(album.encode())
+            rows.extend([
+                dict(id="same-id", rel=still, live_partner_rel=motion, live_role=0, media_type=0),
+                dict(id=album, rel=motion, live_partner_rel=still, live_role=1, media_type=1),
+            ])
+        session.assets.append_rows(rows)
+        service = session.media_preparation
+        for album in ("first", "second"):
+            motion = root / album / "clip.mov"
+            request = VideoPreparationRequest(
+                "same-id", motion.with_suffix(".jpg"), motion, is_live=True,
+                allow_qt_metadata_fallback=detail,
+            )
+            prepared = service.prepare(request)
+            assert prepared.media_path == motion
+            service.verify_source(request, prepared, cancelled=lambda: False)
+
+        # A surviving copy cannot stand in for the one that lost its partner.
+        session.assets.apply_live_role_updates_for_prefix("second", [])
+        with pytest.raises(FileNotFoundError):
+            service.verify_source(request, prepared, cancelled=lambda: False)
+    finally:
+        session.shutdown()
+
+
 @pytest.mark.parametrize("early", [False, True])
 def test_resolved_live_source_precedes_probe_and_rechecks_authoritative_pair(tmp_path, monkeypatch, early):
     still, motion = tmp_path / "still.heic", tmp_path / "motion.mov"
@@ -202,7 +239,7 @@ def test_resolved_live_source_precedes_probe_and_rechecks_authoritative_pair(tmp
 
     monkeypatch.setattr(ffmpeg, "probe_media", probe)
     service = VideoPreparationService(
-        edit=None, metadata=FileVideoMetadataService(), live_partner=lambda _: paired, library_root=tmp_path,
+        edit=None, metadata=FileVideoMetadataService(), live_partner=lambda *_: paired, library_root=tmp_path,
     )
     request = VideoPreparationRequest("live", still, tmp_path / "stale.mov", is_live=True)
     prepared = service.prepare(request, on_source_resolved=observed.append if early else None)
@@ -239,7 +276,7 @@ def test_ordinary_prepare_rechecks_versions_after_edit_read(tmp_path, monkeypatc
     monkeypatch.setattr(ffmpeg, "probe_media", lambda _: _avc_header())
     monkeypatch.setattr(edit, "describe_adjustments", change_during_read)
     service = VideoPreparationService(
-        edit=edit, metadata=FileVideoMetadataService(), live_partner=lambda _: partner, library_root=tmp_path,
+        edit=edit, metadata=FileVideoMetadataService(), live_partner=lambda *_: partner, library_root=tmp_path,
     )
     request = VideoPreparationRequest("live", still, motion, is_live=True, allow_qt_metadata_fallback=detail)
     with pytest.raises(OSError, match="sidecar changed" if change == "sidecar" else "source changed"):

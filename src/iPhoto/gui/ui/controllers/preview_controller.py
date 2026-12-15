@@ -8,7 +8,7 @@ import time
 from typing import TYPE_CHECKING, Callable
 from weakref import WeakMethod
 
-from PySide6.QtCore import QMetaObject, QModelIndex, QPersistentModelIndex, QObject, QRect, QTimer, Signal, Slot
+from PySide6.QtCore import QMetaObject, QModelIndex, QPersistentModelIndex, QObject, QRect, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QImage, QPixmap
 
 from ....application.ports import EditServicePort
@@ -53,6 +53,7 @@ class PreviewController(QObject):
         self._library_epoch_getter = library_epoch_getter
         self._scheduler = scheduler or PreviewPreparationScheduler(self)
         self._video_preload = video_preload
+        self._retiring_player = None
         self._scheduler.ready.connect(self._prepared_ready)
         self._scheduler.failed.connect(self._preparation_failed)
         self._scheduler.source_resolved.connect(self._source_resolved)
@@ -82,6 +83,7 @@ class PreviewController(QObject):
 
     def bind_view(self, view: AssetGrid) -> None:
         view.previewProbeRequested.connect(partial(self._prepare_press, view))
+        view.previewClickPending.connect(self._before_click)
         view.previewPreparationCancelled.connect(self._cancel_preparation)
         view.requestPreview.connect(partial(self._handle_request_preview, view))
         view.previewReleased.connect(self.close_preview_after_release)
@@ -196,6 +198,37 @@ class PreviewController(QObject):
                 return QPixmap.fromImage(image)
         return None
 
+    @Slot(QModelIndex)
+    def _before_click(self, index: QModelIndex) -> None:
+        # Clearing a loading URL can join Qt's loader inside mouseReleaseEvent,
+        # delaying itemClicked. Retire delivery now and clear the URL once idle.
+        if (
+            self._retiring_player is not None or self._triggered or self._token is None
+            or self._window_generation != self._generation or index != self._pressed_index
+        ):
+            return
+        player = self._preview_window.take_loading_player(self)
+        if player is not None:
+            self._retiring_player = (player, self._generation)
+            player.mediaStatusChanged.connect(self._loader_finished, Qt.ConnectionType.QueuedConnection)
+            player.errorOccurred.connect(self._loader_finished, Qt.ConnectionType.QueuedConnection)
+
+    @Slot()
+    def _loader_finished(self) -> None:
+        if self._retiring_player is not None and self.sender() is self._retiring_player[0]:
+            self.drain_retired_player()
+
+    @Slot()
+    def drain_retired_player(self) -> None:
+        retiring, self._retiring_player = self._retiring_player, None
+        if retiring is not None:
+            player, generation = retiring
+            started = time.perf_counter()
+            player.setSource(QUrl())
+            player.deleteLater()
+            preview_event("source_clear", generation,
+                          duration_ms=(time.perf_counter() - started) * 1000)
+
     def _cancel_preparation(self) -> None:
         if self._token is not None and not self._triggered:
             preview_event("cancellation", self._generation, reason="speculative_gesture")
@@ -280,6 +313,8 @@ class PreviewController(QObject):
         )
 
     def _source_resolved(self, token: PreviewToken, source: ResolvedVideoSource) -> None:
+        if self._retiring_player is not None and not self._triggered:
+            return
         if not self._is_current(token) or self._early_source is not None or self._prepared is not None:
             return
         if source.asset_id != token.asset_id or source.adjustment_path != self._request.adjustment_path:
@@ -329,7 +364,7 @@ class PreviewController(QObject):
         if (not self._triggered and self._video_preload is not None
                 and self._video_preload.waiting_for_gesture(prepared)):
             return
-        if self._triggered or speculative_media_enabled():
+        if self._triggered or (speculative_media_enabled() and self._retiring_player is None):
             self._present(prepared)
 
     def _present(self, prepared: PreparedVideo) -> None:
@@ -497,6 +532,7 @@ class PreviewController(QObject):
     def shutdown(self) -> None:
         self._closed = True
         self.cancel_preview()
+        self.drain_retired_player()
         self._scheduler.shutdown()
         if self._preview_window is not None:
             self._preview_window.shutdown_threaded_playback()

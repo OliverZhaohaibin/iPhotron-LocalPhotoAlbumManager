@@ -19,6 +19,7 @@ from iPhoto.domain.video_metadata import FileRevision, VideoMetadata
 from iPhoto.gui.detail_render_coordinator import DetailRenderState
 from iPhoto.gui.ui.controllers.preview_controller import PreviewController
 from iPhoto.gui.ui.models.roles import Roles
+from iPhoto.gui.ui.widgets.asset_grid import AssetGrid
 
 
 class Scheduler(QObject):
@@ -62,6 +63,7 @@ class Window(QObject):
         self.close_preview = Mock()
         self.show_unavailable = Mock()
         self.open_preview_source = Mock(return_value=True)
+        self.take_loading_player = Mock(return_value=None)
         self.resume_verified_retry = Mock(return_value=False)
 
 
@@ -273,6 +275,55 @@ def test_speculative_media_cancel_is_immediate_and_has_no_foreground_lease(qapp,
     assert w.prepare_preview.call_count == 1
     assert c._token is None
     assert c.transactions.snapshot.state is DetailRenderState.CANCELLED
+
+
+@pytest.mark.parametrize("finish", ["loaded", "failed", "mutation", "shutdown"])
+def test_short_click_retires_one_pending_loader_without_waiting(qapp, tmp_path, qtbot, finish):
+    class Loader(QObject):
+        mediaStatusChanged = Signal(object)
+        errorOccurred = Signal(object, str)
+
+    c, s, w, session, model, _, prepared, _ = setup_preview(qapp, tmp_path)
+    grid = AssetGrid()
+    qtbot.addWidget(grid)
+    grid.setModel(model)
+    c.bind_view(grid)
+    index = model.index(0, 0)
+    loader = Loader()
+    loader.setSource = Mock()
+    w.take_loading_player.return_value = loader
+    grid.previewProbeRequested.emit(index)
+    s.ready.emit(c._token, prepared)
+    grid.previewClickPending.emit(index)
+    grid.previewPreparationCancelled.emit()
+    c.cancel_preview()  # The click handler and Gallery hide also cancel.
+    loader.setSource.assert_not_called()
+    assert c._token is None and not session.foreground_activity.active
+
+    grid.previewProbeRequested.emit(index)
+    s.source_resolved.emit(c._token, ResolvedVideoSource(
+        "a", prepared.media_path, prepared.adjustment_path, FileRevision(42, 99, 100, 1, 2),
+    ))
+    s.ready.emit(c._token, prepared)
+    w.open_preview_source.assert_not_called()
+    assert w.prepare_preview.call_count == 1
+    grid.requestPreview.emit(index)
+    assert w.prepare_preview.call_count == 2
+    if finish == "loaded":
+        loader.mediaStatusChanged.emit(object())
+    elif finish == "failed":
+        loader.errorOccurred.emit(object(), "cancelled loader")
+    elif finish == "mutation":
+        c.drain_retired_player()
+    else:
+        c.shutdown()
+    qapp.processEvents()
+    loader.setSource.assert_called_once()
+    assert loader.setSource.call_args.args[0].isEmpty()
+    assert c._retiring_player is None
+    if finish != "shutdown":
+        assert session.foreground_activity.active
+        c.shutdown()
 
 
 def test_metadata_ready_and_trigger_promote_one_media_request(qapp, tmp_path):

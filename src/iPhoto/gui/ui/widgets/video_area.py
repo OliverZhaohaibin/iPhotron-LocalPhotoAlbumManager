@@ -424,7 +424,8 @@ class VideoArea(QWidget):
             return
         with render_stage(self, "multimedia_player_create"):
             self._player = QMediaPlayer(self)
-        self._audio_output = QAudioOutput(self)
+        if self._audio_output is None:
+            self._audio_output = QAudioOutput(self)
         self._player.setAudioOutput(self._audio_output)
 
         self._video_sink = QVideoSink(self)
@@ -1065,6 +1066,26 @@ class VideoArea(QWidget):
         old.errorOccurred.disconnect(self._error_occurred_handler)
         self._position_changed_handler = self._media_status_changed_handler = self._error_occurred_handler = None
 
+    def take_loading_preview_player(self, owner: QObject):
+        """Detach a stopped speculative loader before the click closes this area."""
+        player = self._player
+        if (
+            self._profile_scope != "long_press_preview" or player is None
+            or self._preload_check is not None or self._threaded_preview is not None
+            or player.mediaStatus() != QMediaPlayer.MediaStatus.LoadingMedia
+            or player.playbackState() != QMediaPlayer.PlaybackState.StoppedState
+        ):
+            return None
+        self._disconnect_player()
+        # Keep the sink attached to the loader until Qt finishes probing. Only
+        # multimedia objects change ownership. The next press creates a fresh pair.
+        self._video_sink.setParent(player)
+        player.setParent(owner)
+        self._player = self._video_sink = None
+        self._video_output_attached = False
+        self._probe_bytes = 0
+        return player
+
     def _adopt_preloaded(self, video) -> None:
         """Swap only non-widget multimedia objects. The QRhi surfaces never move."""
         self._disconnect_player()
@@ -1426,12 +1447,12 @@ class VideoArea(QWidget):
         self._current_source = None
         if playback is not None:
             playback.stop()
-        else:
+        elif self._player is not None:
             self._player.setSource(QUrl())
             self._log_stop_phase("source_clear", phase_started, diag_enabled)
 
         if getattr(self, "_profile_scope", "detail") == "long_press_preview":
-            if playback is None:
+            if playback is None and self._player is not None:
                 self._emit_profile_event(
                     "source_clear",
                     generation=self._detail_request_generation,

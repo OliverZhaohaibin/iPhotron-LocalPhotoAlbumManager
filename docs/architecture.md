@@ -971,8 +971,12 @@ the trim range are rejected, and the first eligible frame pauses speculative pla
 Confirmation promotes that same source/sink generation rather than
 loading it again. The retained frame stays paused through the thumbnail animation
 and resumes when the GPU handoff reveals it. Raster compatibility waits until
-the animation ends to start its playback. Speculative cancellation releases
-the session immediately. Confirmed
+the animation ends to start its playback. Speculative cancellation retires
+delivery immediately. On a short click, a stopped Qt player still loading its
+source keeps its sink until loading finishes or fails. The controller admits
+no further speculative player while this pair drains. A confirmed hold can
+still start normally. Library changes, file mutations and shutdown drain the
+pair synchronously. Confirmed
 release retains the existing 150 ms close delay. Cached source-revision changes,
 invalidation of the pressed row, model resets, library epochs and session
 replacement retire the request.

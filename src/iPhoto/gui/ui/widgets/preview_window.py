@@ -1949,6 +1949,11 @@ class PreviewWindow(QWidget):
         ):
             self.show_unavailable()
 
+    def take_loading_player(self, owner: QObject):
+        if self._activated or not self._using_rhi_popup or self._rhi_popup is None:
+            return None
+        return self._rhi_popup._video_area.take_loading_preview_player(owner)
+
     def close_preview(self, delayed: bool = True) -> None:
         self._stop_animation()
         self._closing_generation = self._request_generation

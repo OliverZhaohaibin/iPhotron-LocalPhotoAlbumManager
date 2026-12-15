@@ -869,6 +869,7 @@ class DesktopCoordinatorRuntime(QObject):
             recognition_provider=self._ensure_recognition_coordinator,
             parent=self,
         )
+        self._location_info.write_queue.writeStarted.connect(self._preview_controller.drain_retired_player)
         return self._location_info
 
     def _ensure_recognition_coordinator(self):
@@ -935,6 +936,7 @@ class DesktopCoordinatorRuntime(QObject):
             preview = getattr(self, "_preview_controller", None)
             if preview is not None:
                 preview.cancel_preview()
+                preview.drain_retired_player()
             self._navigation.bind_identity_queries(None)
             recognition_extension = getattr(self, "_recognition_extension", None)
             if recognition_extension is not None:
@@ -1445,6 +1447,7 @@ class DesktopCoordinatorRuntime(QObject):
         """Release preview/player handles before mutating files on disk."""
 
         self._preview_controller.close_preview(False)
+        self._preview_controller.drain_retired_player()
 
         current_path = self._detail_vm.current_asset_path()
         if current_path is not None:

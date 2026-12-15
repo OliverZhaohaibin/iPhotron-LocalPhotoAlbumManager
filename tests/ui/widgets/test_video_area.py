@@ -3368,6 +3368,28 @@ def test_preloaded_revision_mismatch_never_decodes_or_replays_audio(qapp):
     area.stop()
 
 
+def test_short_click_detaches_only_stopped_loading_preview(qapp):
+    area = VideoArea(profile_scope="long_press_preview")
+    area.begin_load(Path("/fake/loading.mov"), 17, early_preview=True)
+    old, sink, audio = area._player, area._video_sink, area._audio_output
+    assert area.take_loading_preview_player(area) is None
+    old._media_status = QMediaPlayer.MediaStatus.LoadingMedia
+    owner = QObject()
+    assert area.take_loading_preview_player(owner) is old
+    area.stop()
+    assert old._audio_output is None and old._video_output is sink
+    assert not old._source.isEmpty()
+    assert not old.mediaStatusChanged._callbacks and not sink.videoFrameChanged._callbacks
+    assert not area.has_video()
+    area.complete_runtime()
+    assert area._player is not old and area._video_sink is not sink
+    assert area._player._audio_output is audio
+    area.begin_load(Path("/fake/new.mov"), 18)
+    old.mediaStatusChanged.emit(QMediaPlayer.MediaStatus.LoadedMedia)
+    assert area.current_source() == Path("/fake/new.mov") and not area.is_playing()
+    area.stop()
+
+
 def test_loading_adoption_cancel_returns_pair_for_nonblocking_retirement(qapp):
     from iPhoto.domain.video_metadata import VideoOpenPolicy
 

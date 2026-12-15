@@ -70,6 +70,9 @@
   double-click into Detail, remove the pressed asset, switch libraries and close
   during preparation.
   Reject all old callbacks and release the preview activity lease/source/sink.
+- Click a video while its speculative player is still loading. Check that
+  Detail routes before the cancelled loader finishes, that its late signals
+  cannot start playback, and that mutation or shutdown drains the old handle.
 - Verify thumbnail feedback begins at confirmation before media readiness, and
   hands off only once after animation and current-content presentation. On macOS
   the same native host carries both phases, including late metadata and raster

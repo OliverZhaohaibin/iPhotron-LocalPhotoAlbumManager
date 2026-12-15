@@ -77,6 +77,33 @@ def test_speculative_press_defers_nonresident_media_before_any_probe(tmp_path, r
     resolved.assert_not_called()
 
 
+@pytest.mark.parametrize("reason", ["remote_volume", "offline_file", "remote_target"])
+@pytest.mark.parametrize("route", ["detail", "preview", "preview_header"])
+def test_confirmed_nonlocal_source_uses_only_ordinary_probing(tmp_path, reason, route):
+    path = tmp_path / "source.mov"
+    target = tmp_path / "target.mov" if reason == "remote_target" else path
+    revision = FileRevision(12, 20, 33, 1, 2)
+    metadata = Mock()
+    metadata.can_preload.side_effect = lambda candidate: candidate == path and reason != "remote_volume"
+    metadata.identify_source.return_value = (target, revision, reason != "offline_file")
+    metadata.prepare_resolved.return_value = VideoMetadata(90, 100, 50, duration_sec=2.0)
+    service = VideoPreparationService(edit=None, metadata=metadata)
+    request = VideoPreparationRequest(
+        "video", path, path, allow_qt_metadata_fallback=route == "detail",
+        try_fast_open=route != "preview_header", try_limited_preview_probe=route == "preview",
+        prefer_preview_header=route == "preview_header",
+    )
+    early = Mock()
+    prepared = service.prepare(request, on_source_resolved=None if route == "preview_header" else early)
+    assert prepared.metadata.display_size == (50, 100)
+    assert prepared.open_policy is None and not prepared.preview_header_verified
+    metadata.prepare_resolved.assert_called_once()
+    metadata.fast_open_metadata.assert_not_called()
+    metadata.prepare_preview_header.assert_not_called()
+    metadata.supports_limited_preview_probe.assert_not_called()
+    early.assert_not_called()
+
+
 @pytest.mark.parametrize("filesystem, allowed", [(b"apfs", True), (b"nfs4", False), (b"smbfs", False)])
 def test_speculative_press_checks_unix_volume(tmp_path, monkeypatch, filesystem, allowed):
     from PySide6 import QtCore

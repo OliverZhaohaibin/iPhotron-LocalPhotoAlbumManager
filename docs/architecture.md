@@ -967,6 +967,8 @@ popup prepares final QRhi parents before its own native show; MainWindow's
 pre-show contract is unchanged. Mouse press creates the preview transaction and
 starts a worker residency check. Network volumes, recall entries and dataless
 files defer probing and player creation until the gesture is confirmed.
+Confirmed previews and Detail use ordinary probing for these sources. Both
+the original path and its resolved target must qualify for local fast opening.
 Cancellation drops deferred work. On native Windows OpenGL, a resolved local
 file identity can open the same hidden Qt Multimedia session while the worker
 continues probing and loading edits. Live Photo resolves the motion asset through

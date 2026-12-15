@@ -209,14 +209,22 @@ class VideoPreparationService:
         # fixed and reject a changed pairing at delivery. Preview can resolve
         # the current partner before opening a player on every platform.
         path = self._media_path(request, verify_pair=not request.allow_qt_metadata_fallback)
+        # Confirmation allows ordinary probing on remote volumes. It does not
+        # establish locality for random-access header reads or early Qt loading.
+        check_locality = (
+            request.speculative or request.try_fast_open or request.try_limited_preview_probe
+            or request.prefer_preview_header or on_source_resolved is not None
+        )
         # Windows recall-on-open can be detected only before resolving the file.
-        if request.speculative and not self._metadata.can_preload(path):
+        local_entry = check_locality and self._metadata.can_preload(path)
+        if request.speculative and not local_entry:
             raise VideoPreparationDeferred
-        resolved_path, source_revision, can_open = self._identify_media(path)
+        resolved_path, source_revision, resident = self._identify_media(path)
         check()
-        if request.speculative and (
-            not can_open or (resolved_path != path and not self._metadata.can_preload(resolved_path))
-        ):
+        local_source = local_entry and resident and (
+            resolved_path == path or self._metadata.can_preload(resolved_path)
+        )
+        if request.speculative and not local_source:
             raise VideoPreparationDeferred
         # A Live Photo's Gallery row describes HEIC/JPEG geometry, not its MOV.
         hints = {} if request.is_live else request.info
@@ -238,7 +246,7 @@ class VideoPreparationService:
         open_policy = None
         fast_candidate = request.try_fast_open and not request.is_live and path.suffix.lower() in {".mov", ".mp4"}
         if (
-            on_source_resolved is None
+            local_source and on_source_resolved is None
             and not fast_candidate
             and request.prefer_preview_header
             and not request.is_live
@@ -248,18 +256,18 @@ class VideoPreparationService:
         ):
             header = self._metadata.prepare_preview_header(resolved_path, cancelled=is_cancelled)
         fast_facts = None
-        if can_open and fast_candidate:
+        if local_source and fast_candidate:
             fast_facts, open_policy = self._fast_facts(
                 request, resolved_path, source_revision, is_cancelled,
             )
         limited_verified = (
-            not open_policy and can_open and request.try_limited_preview_probe and not request.is_live
+            not open_policy and local_source and request.try_limited_preview_probe and not request.is_live
             and not (visible or adjusted)
             and self._metadata.supports_limited_preview_probe(resolved_path, source_revision)
             and (persisted_edits is None or not persisted_edits.sidecar_exists(request.adjustment_path))
         )
         check()
-        if can_open and on_source_resolved is not None:
+        if local_source and on_source_resolved is not None:
             on_source_resolved(ResolvedVideoSource(
                 request.asset_id, resolved_path, request.adjustment_path, source_revision, limited_verified,
                 open_policy,

@@ -18,26 +18,6 @@ from PySide6.QtCore import QAbstractEventDispatcher, QObject, QTimer, qVersion
 from iPhoto.gui.detail_profile import emit_detail_event
 
 
-def process_counters() -> tuple[float, int | None]:
-    """Logical process reads include Windows cache hits, not just device transfers."""
-    cpu = time.process_time() * 1000
-    if sys.platform == "win32":
-        import ctypes
-
-        counts = (ctypes.c_ulonglong * 6)()
-        if ctypes.windll.kernel32.GetProcessIoCounters(ctypes.c_void_p(-1), ctypes.byref(counts)):
-            return cpu, counts[3]
-    return cpu, None
-
-
-def counter_delta(before) -> dict:
-    cpu, reads = process_counters()
-    delta = {"process_cpu_ms": round(cpu - before[0], 3)}
-    if reads is not None and before[1] is not None:
-        delta["process_read_bytes"] = reads - before[1]
-    return delta
-
-
 @dataclass(frozen=True, slots=True)
 class _BenchmarkItem:
     path: Path
@@ -200,6 +180,7 @@ class PackagedDetailBenchmarkHarness(QObject):
         from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
         from PySide6.QtGui import QCursor, QMouseEvent
         from PySide6.QtTest import QTest
+        from .preview_benchmark_harness import process_counters
         from .ui.models.roles import Roles
 
         grid = self._runtime._window.ui.grid_view
@@ -329,6 +310,8 @@ class PackagedDetailBenchmarkHarness(QObject):
             return
         self._timeout.stop()
         if self._active.scenario == "gallery-click":
+            from .preview_benchmark_harness import counter_delta
+
             self._presented_ms = time.perf_counter() * 1000
             emit_detail_event("benchmark_video_cost", generation=self._active_final_transaction[1],
                               **counter_delta(self._before_hover))

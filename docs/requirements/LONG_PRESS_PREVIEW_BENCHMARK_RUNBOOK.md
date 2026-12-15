@@ -135,13 +135,18 @@ observed renderer must match the target GPU backend. Raster fallback, CPU
 renderers, offscreen and minimal runs are diagnostic only. Keep raw profiles under ignored
 `benchmark-output/`; commit only the reviewed technical report.
 
-Baseline and candidate must include the same harness. The harness is deliberately
-compatible with the previous PreviewController/PreviewWindow: a baseline can
-backport only `preview_benchmark_harness.py`, its opt-in `gui/main.py` hook, and
-settings/shader-cache isolation. Do not backport rendering, preparation,
-foreground admission or lifetime changes. Record the baseline SHA and exact
-observability patch. Test in an idle desktop session; cursor movement is part of
-the test. An interrupted run is invalid, regardless of earlier successful samples.
+Baseline and candidate must include the same harness. For `edit-base` at
+`8b19bb2b`, copy `src/iPhoto/gui/preview_benchmark_harness.py` and the isolated
+settings changes in `bootstrap/bootstrap_settings.py`, `bootstrap/qt_shader_cache.py`
+and `settings/manager.py`. In `gui/main.py` copy only the
+`IPHOTO_PREVIEW_BENCHMARK_PLAN` branch in `_start_coordinator()`. Run the candidate's
+collection tool with `--source-tree` pointing to the instrumented baseline.
+The baseline uses the grid hold state and the visible popup, observes the first
+GPU submission or raster paint and clears its native-size cache for cold samples.
+It has no production request-generation events. Keep rendering, preparation,
+foreground admission and lifetime code unchanged. Record the baseline SHA and
+exact observability patch. Test in an idle desktop session. Cursor movement is
+part of the test. An interrupted run is invalid regardless of earlier successes.
 
 ## Manifest and commands
 

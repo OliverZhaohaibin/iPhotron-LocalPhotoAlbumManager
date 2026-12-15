@@ -71,6 +71,52 @@ def test_harness_keeps_older_baseline_first_frame_observation():
     harness._first_frame.assert_called_once_with(area)
 
 
+def test_baseline_instrumentation_without_preparation_features(qapp, tmp_path, monkeypatch):
+    from iPhoto.utils import ffmpeg
+
+    for name in ("_probe_video_metadata_pyav", "_probe_video_header_cached", "clear_indexed_video_facts"):
+        monkeypatch.delattr(ffmpeg, name)
+    window = SimpleNamespace(_native_size_probe_cache={"old": (100, 100)})
+    runtime = QObject()
+    runtime._preview_controller = SimpleNamespace(_preview_window=window, _resolve_preview_window=lambda: window)
+    grid = SimpleNamespace(
+        verticalScrollBar=Mock(), model=Mock(), _press_timer=Mock(), _on_long_press_timeout=Mock(),
+    )
+    runtime._window = SimpleNamespace(ui=SimpleNamespace(grid_view=grid))
+    harness = PreviewBenchmarkHarness(qapp, runtime, tmp_path / "plan.json", tmp_path / "runtime.json")
+    try:
+        harness._instrument()
+        harness._clear_probe_caches()
+        assert not window._native_size_probe_cache
+        grid._press_timer.timeout.connect.assert_called_once_with(harness._trigger)
+    finally:
+        for restore in reversed(harness.restores):
+            restore()
+
+
+@pytest.mark.parametrize("gpu", [True, False])
+def test_baseline_hold_requires_visible_active_tool(gpu):
+    popup = Mock()
+    window = Mock(_using_rhi_popup=gpu, _rhi_popup=popup)
+    harness = SimpleNamespace(
+        grid=SimpleNamespace(_long_press_active=True),
+        controller=SimpleNamespace(_preview_window=window),
+    )
+    host = popup if gpu else window
+    host.isVisible.return_value = True
+    assert PreviewBenchmarkHarness._preview_still_active(harness)
+    host.isVisible.return_value = False
+    assert not PreviewBenchmarkHarness._preview_still_active(harness)
+
+
+def test_harness_reads_owned_timestamps_without_importing_decoder_types():
+    from iPhoto.gui.preview_benchmark_harness import frame_matches_trim
+
+    frame = SimpleNamespace(pts_us=950_000, end_pts_us=1_010_000)
+    assert frame_matches_trim(frame, 1000, 2000)
+    assert not frame_matches_trim(frame, 1100, 2000)
+
+
 def test_raster_paint_statistics_do_not_start_hold_before_window_reveal():
     frame = Mock()
     frame.isValid.return_value = True

@@ -18,12 +18,30 @@ from PySide6.QtGui import QCursor, QMouseEvent
 from PySide6.QtTest import QTest
 
 from iPhoto.gui.detail_profile import emit_detail_event
-from iPhoto.gui.detail_benchmark_harness import counter_delta, process_counters
-from iPhoto.gui.preview_frame import PreviewNv12Frame
 from iPhoto.gui.ui.models.roles import Roles
 
 
 _RASTER_RENDERER = ("raster_qgraphics", "Qt graphics video item", "")
+
+
+def process_counters() -> tuple[float, int | None]:
+    """Logical process reads include Windows cache hits, not just device transfers."""
+    cpu = time.process_time() * 1000
+    if sys.platform == "win32":
+        import ctypes
+
+        counts = (ctypes.c_ulonglong * 6)()
+        if ctypes.windll.kernel32.GetProcessIoCounters(ctypes.c_void_p(-1), ctypes.byref(counts)):
+            return cpu, counts[3]
+    return cpu, None
+
+
+def counter_delta(before) -> dict:
+    cpu, reads = process_counters()
+    delta = {"process_cpu_ms": round(cpu - before[0], 3)}
+    if reads is not None and before[1] is not None:
+        delta["process_read_bytes"] = reads - before[1]
+    return delta
 
 
 def event(stage, generation, **details):
@@ -44,8 +62,14 @@ def frame_matches_trim(frame, trim_in_ms: int, trim_out_ms: int) -> bool:
     return overlaps_start and overlaps_end
 
 
+def _is_owned_frame(frame) -> bool:
+    # The baseline has only QVideoFrame. Keep the optional threaded decoder
+    # and its frame type out of the instrumentation patch.
+    return isinstance(getattr(frame, "pts_us", None), int) and isinstance(getattr(frame, "end_pts_us", None), int)
+
+
 def _frame_times(frame) -> tuple[int, int]:
-    if isinstance(frame, PreviewNv12Frame):
+    if _is_owned_frame(frame):
         return frame.pts_us, frame.end_pts_us
     return frame.startTime(), frame.endTime()
 
@@ -331,7 +355,9 @@ class PreviewBenchmarkHarness(QObject):
             self._finish("invalid_plan:" + type(exc).__name__, 2)
 
     def _instrument(self):
-        self.grid.previewPreparationCancelled.connect(self._gesture_cancelled)
+        cancelled = getattr(self.grid, "previewPreparationCancelled", None)
+        if cancelled is not None:
+            cancelled.connect(self._gesture_cancelled)
         self.grid.verticalScrollBar().valueChanged.connect(
             lambda value: event("gesture_scroll", self.generation, value=value)
             if self.active is not None and self._input_started else None)
@@ -385,11 +411,9 @@ class PreviewBenchmarkHarness(QObject):
         self.restores.append(lambda: setattr(ffmpeg, "probe_media", original_probe))
         from iPhoto.bootstrap.library_edit_service import LibraryEditService
 
-        for owner, name, stage in (
-            (ffmpeg, "_probe_video_metadata_pyav", "pyav_probe_end"),
-            (LibraryEditService, "describe_adjustments", "sidecar_end"),
-        ):
-            self._time_observed_call(owner, name, stage)
+        if hasattr(ffmpeg, "_probe_video_metadata_pyav"):
+            self._time_observed_call(ffmpeg, "_probe_video_metadata_pyav", "pyav_probe_end")
+        self._time_observed_call(LibraryEditService, "describe_adjustments", "sidecar_end")
         resolver_ref = _weak_method(self.controller._resolve_preview_window)
         owner_ref = weakref.ref(self)
 
@@ -556,7 +580,7 @@ class PreviewBenchmarkHarness(QObject):
             if owner_ref() is not None and area_ref() is not None else None)
 
     def _record_decoded(self, frame):
-        owned = isinstance(frame, PreviewNv12Frame)
+        owned = _is_owned_frame(frame)
         if self.active is None or self._intermediate or frame is None or (not owned and not frame.isValid()):
             return
         timestamp, _ = _frame_times(frame)
@@ -613,7 +637,7 @@ class PreviewBenchmarkHarness(QObject):
                 event("desktop_popup_rect", self.generation, rect=self._desktop_rect)
             area = window._rhi_popup._video_area
             frame = getattr(area, "_last_presented_video_frame", None)
-            if isinstance(frame, PreviewNv12Frame) or (frame is not None and frame.isValid()):
+            if _is_owned_frame(frame) or (frame is not None and frame.isValid()):
                 trim_in = getattr(area, "_trim_in_ms", 0)
                 trim_out = getattr(area, "_trim_out_ms", 0)
                 pts, end = _frame_times(frame)
@@ -741,17 +765,26 @@ class PreviewBenchmarkHarness(QObject):
         self.index = self.grid.model().index(int(row), 0)
         self.grid.scrollTo(self.index)
         if item.get("cache_group") == "cold":
-            from iPhoto.utils import ffmpeg
-
-            ffmpeg._probe_video_rotation_info_cached.cache_clear()
-            ffmpeg._probe_video_header_cached.cache_clear()
-            clear_indexed = getattr(ffmpeg, "clear_indexed_video_facts", None)
-            if clear_indexed is not None:
-                clear_indexed()
+            self._clear_probe_caches()
         self._before_hover = process_counters()
         self._start_desktop(item)
         self.timeout.start(15000 + self.hold_ms)
         QTimer.singleShot(50, self._press)
+
+    def _clear_probe_caches(self):
+        from iPhoto.utils import ffmpeg
+
+        ffmpeg._probe_video_rotation_info_cached.cache_clear()
+        header_cache = getattr(ffmpeg, "_probe_video_header_cached", None)
+        if header_cache is not None:
+            header_cache.cache_clear()
+        clear_indexed = getattr(ffmpeg, "clear_indexed_video_facts", None)
+        if clear_indexed is not None:
+            clear_indexed()
+        window = getattr(self.controller, "_preview_window", None)
+        size_cache = getattr(window, "_native_size_probe_cache", None)
+        if size_cache is not None:
+            size_cache.clear()
 
     def _start_desktop(self, item):
         config = item.get("desktop_probe")
@@ -834,8 +867,9 @@ class PreviewBenchmarkHarness(QObject):
         finally:
             self.in_trigger = False
         event("gui_press", self.generation, duration_ms=(time.perf_counter() - started) * 1000)
-        if not self._intermediate:
-            event("request_bound", self.generation, request_generation=self.controller._generation)
+        generation = getattr(self.controller, "_generation", None)
+        if not self._intermediate and generation is not None:
+            event("request_bound", self.generation, request_generation=generation)
         if self._intermediate:
             QTimer.singleShot(int(self.active.get("switch_ms", 70)), self._switch)
         elif self.active.get("scenario") == "cancel":
@@ -917,11 +951,21 @@ class PreviewBenchmarkHarness(QObject):
         self._presented_frames += 1
         event("frame_presented", self.generation, serial=serial)
 
+    def _preview_still_active(self):
+        if not self.grid._long_press_active:
+            return False
+        if hasattr(self.controller, "_active"):
+            return self.controller._active
+        # Older controllers track visibility only on the active native tool.
+        window = self.controller._preview_window
+        host = window._rhi_popup if getattr(window, "_using_rhi_popup", False) else window
+        return host is not None and host.isVisible()
+
     def _release(self):
         if self.active is None or self._releasing:
             return
         self._releasing = True
-        if self.presented and (not self.grid._long_press_active or not self.controller._active):
+        if self.presented and not self._preview_still_active():
             self.failures += 1
             event("ended_before_release", self.generation)
         if self.presented and self.plan.get("capture_frames"):

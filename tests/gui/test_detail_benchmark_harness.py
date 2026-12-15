@@ -57,6 +57,21 @@ def test_rapid_switch_ignores_initial_presentation_until_final_transaction() -> 
     single_shot.assert_called_once_with(0, harness._complete_active)
 
 
+@pytest.mark.parametrize("cache_group", ["hot", "cold"])
+def test_video_open_hints_follow_cache_group_on_every_repetition(tmp_path, cache_group):
+    item = _BenchmarkItem(tmp_path / "ordinary.mp4", "video", cache_group)
+    harness = PackagedDetailBenchmarkHarness.__new__(PackagedDetailBenchmarkHarness)
+    harness._runtime = Mock()
+    harness._runtime._gallery_store.find_dto_by_path.return_value = SimpleNamespace(is_video=True)
+    playback = harness._runtime._playback
+    playback._normal_video_hints = {}
+    hint = (item.path, ("mtime", 12, 4))
+    for _ in range(2):
+        playback._normal_video_hints[hint] = None
+        harness._prepare_cache_group(item)
+        assert (hint in playback._normal_video_hints) == (cache_group == "hot")
+
+
 def test_cold_video_preserves_live_still_cache_and_returns_to_gallery(tmp_path):
     item = _BenchmarkItem(tmp_path / "late.mov", "video-heavy-cold", "cold", "gallery-open")
     harness = PackagedDetailBenchmarkHarness.__new__(PackagedDetailBenchmarkHarness)

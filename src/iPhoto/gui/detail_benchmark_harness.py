@@ -279,6 +279,8 @@ class PackagedDetailBenchmarkHarness(QObject):
             ffmpeg._probe_video_rotation_info_cached.cache_clear()
             ffmpeg._probe_video_header_cached.cache_clear()
             ffmpeg.clear_indexed_video_facts()
+            # A remembered ordinary layout lets Qt open before the worker checks it.
+            self._runtime._playback._normal_video_hints.clear()
             # A video metadata miss must not remove the open still-cache index
             # (including its live lock file) in the benchmark process.
             asset = self._runtime._gallery_store.find_dto_by_path(item.path)

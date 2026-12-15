@@ -19,7 +19,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QPointF, QRectF, QSize, QSizeF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QKeyEvent, QRhiCommandBuffer, QShowEvent
-from PySide6.QtMultimedia import QMediaPlayer, QPlaybackOptions, QVideoFrame, QVideoFrameFormat
+from PySide6.QtMultimedia import QMediaPlayer, QPlaybackOptions, QtVideo, QVideoFrame, QVideoFrameFormat
 from PySide6.QtTest import QSignalSpy
 from PySide6.QtWidgets import (
     QApplication,
@@ -2555,10 +2555,44 @@ def test_gl_image_viewer_render_declares_external_content_pass(qapp, mocker):
     assert cb.beginPass.call_args.kwargs["flags"] == QRhiCommandBuffer.BeginPassFlag.ExternalContent
 
 
+@pytest.mark.parametrize("rotation", [90, 180, 270])
+@pytest.mark.parametrize("user_steps", [0, 1])
+def test_rgba_conversion_applies_source_rotation_once_and_keeps_user_rotation(qapp, rotation, user_steps):
+    fmt = QVideoFrameFormat(QSize(4, 2), QVideoFrameFormat.PixelFormat.Format_RGBA8888)
+    fmt.setRotation(QtVideo.Rotation(rotation))
+    frame = QVideoFrame(fmt)
+    assert frame.map(QVideoFrame.MapMode.WriteOnly)
+    try:
+        for y in range(2):
+            for x in range(4):
+                offset = y * frame.bytesPerLine(0) + x * 4
+                frame.bits(0)[offset:offset + 4] = bytes((y * 4 + x, 0, 0, 255))
+    finally:
+        frame.unmap()
+    image = frame.toImage()
+    assert image.pixelColor(0, 0).red() == {90: 4, 180: 7, 270: 3}[rotation]
+    renderer = VideoRendererWidget()
+    renderer.set_container_rotation(rotation, 4, 2)
+    renderer.set_user_rotate90_steps(user_steps)
+    renderer.update_frame(frame)
+    renderer._tex_rgba = Mock()
+    renderer._tex_rgba.pixelSize.return_value = image.size()
+    assert renderer._upload_frame(Mock(), Mock())
+    assert renderer._rotate90_steps == user_steps
+    expected = QSizeF(image.size())
+    assert renderer.native_size() == (expected.transposed() if user_steps else expected)
+    renderer._current_frame = None  # The renderer releases the frame after upload.
+    renderer.set_user_rotate90_steps(3)
+    assert renderer._rotate90_steps == 3 and renderer.native_size() == expected.transposed()
+    renderer.close()
+
+
 @pytest.mark.parametrize(
     ("frame_size", "image_size", "qt_rotation", "is_rotated"),
     [
         ((192, 144), (144, 192), 0, True),
+        ((192, 144), (192, 144), 180, True),
+        ((192, 144), (192, 144), 0, False),
         ((96, 96), (96, 96), 0, False),
         ((96, 96), (96, 96), 270, True),
     ],

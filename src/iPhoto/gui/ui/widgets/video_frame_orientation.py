@@ -24,8 +24,9 @@ def converted_frame_has_rotation(fmt: QVideoFrameFormat | None, image: QImage) -
     width, height = fmt.frameWidth(), fmt.frameHeight()
     if width <= 0 or height <= 0:
         return False
-    if width == height:
-        # Qt converts using the surface format's rotation. Transposed dimensions
-        # cannot establish that a square frame carried a rotation in Qt.
-        return rotation_degrees(fmt.rotation()) != 0
+    if image.width() == width and image.height() == height:
+        # toImage() applies format rotation. Half turns and square quarter
+        # turns leave no evidence in the converted dimensions.
+        rotation = rotation_degrees(fmt.rotation())
+        return rotation == 180 or (width == height and rotation in (90, 270))
     return image.width() == height and image.height() == width

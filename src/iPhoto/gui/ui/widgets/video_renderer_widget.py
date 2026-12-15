@@ -1186,14 +1186,13 @@ class VideoRendererWidget(QRhiWidget):
         h = img.height()
 
         if converted_frame_has_rotation(frame.surfaceFormat(), img):
-            self._rotate90_steps = 0
+            # Qt baked the source transform into the pixels. Keep the sidecar
+            # rotation, including later changes while this texture is paused.
+            self._base_rotate90_steps = 0
+            self._rotate90_steps = self._user_rotate90_steps
             self._mirror = 0
-            # Update the display native size to match the (now pre-rotated)
-            # image dimensions so the aspect-ratio letterbox is correct.
-            new_size = QSizeF(w, h)
-            if new_size != self._native_size:
-                self._native_size = new_size
-                self.nativeSizeChanged.emit(new_size)
+            self._last_frame_width, self._last_frame_height = w, h
+            self._update_display_native_size(w, h)
 
         if (self._tex_rgba is None or
                 self._tex_rgba.pixelSize().width() != w or

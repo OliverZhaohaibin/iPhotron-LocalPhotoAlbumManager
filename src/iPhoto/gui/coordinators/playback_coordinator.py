@@ -34,6 +34,7 @@ from iPhoto.domain.recognition_edits import (
     RecognitionEditStatus,
 )
 from iPhoto.config import PLAY_ASSET_DEBOUNCE_MS
+from iPhoto.errors import AssetNotFoundError
 from iPhoto.gui.coordinators.view_router import ViewRouter
 from iPhoto.gui.detail_pipeline import (
     AssetSourceIdentity,
@@ -1616,12 +1617,21 @@ class PlaybackCoordinator(QObject):
                 error,
             )
             return
+        area = self._player_view.video_area
+        # A deferred load has no Qt URL yet, so Qt cannot report a missing
+        # original to the desktop's existing index and Live Photo repair flow.
+        missing_original = (
+            isinstance(error, AssetNotFoundError) and transaction.media_kind == "video"
+            and area.source_pending and area.current_source() == source
+        )
         self._render_transaction_coordinator().mark_failed(generation, str(error))
-        self._player_view.video_area.stop()
+        area.stop()
         self._player_view.show_placeholder(
             tr("PlaybackCoordinator", "Unable to load this video.")
         )
         LOGGER.warning("Video preparation failed for %s: %s", source.name, error)
+        if missing_original:
+            area.mediaLoadFailed.emit(source, str(error))
 
     @Slot(int)
     def _on_video_first_frame_presented(self, generation: int) -> None:

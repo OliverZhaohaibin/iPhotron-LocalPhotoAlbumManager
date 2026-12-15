@@ -18,6 +18,7 @@ from iPhoto.domain.recognition_edits import (
     RecognitionEditStatus,
 )
 from iPhoto.application.ports import LocationWriteJobRecord
+from iPhoto.errors import AssetNotFoundError
 from iPhoto.gui.coordinators import playback_coordinator as playback_coordinator_module
 from iPhoto.gui.coordinators.playback_coordinator import PlaybackCoordinator
 from iPhoto.gui.detail_pipeline import (
@@ -1301,7 +1302,13 @@ def test_live_photo_motion_preparation_failure_restores_pending_still() -> None:
     coordinator._prefetch_neighbor_stills.assert_called_once_with(0)
 
 
-def test_regular_video_preparation_failure_remains_terminal() -> None:
+@pytest.mark.parametrize(("error", "pending", "repair"), [
+    (RuntimeError("broken video metadata"), True, False),
+    (FileNotFoundError("missing sidecar"), True, False),
+    (AssetNotFoundError("missing video"), True, True),
+    (AssetNotFoundError("already opened"), False, False),
+])
+def test_regular_video_preparation_failure_remains_terminal(error, pending, repair) -> None:
     coordinator = PlaybackCoordinator.__new__(PlaybackCoordinator)
     video = Path("/fake/video.mov")
     transaction = DetailRenderTransaction(
@@ -1330,11 +1337,15 @@ def test_regular_video_preparation_failure_remains_terminal() -> None:
         show_placeholder=Mock(),
     )
 
-    PlaybackCoordinator._on_video_preparation_failed(
-        coordinator,
-        token,
-        RuntimeError("broken video metadata"),
-    )
+    area = coordinator._player_view.video_area
+    area.source_pending = pending
+    area.current_source.return_value = token.source_path
+    PlaybackCoordinator._on_video_preparation_failed(coordinator, token, error)
+    PlaybackCoordinator._on_video_preparation_failed(coordinator, token, error)
+    if repair:
+        area.mediaLoadFailed.emit.assert_called_once_with(token.source_path, str(error))
+    else:
+        area.mediaLoadFailed.emit.assert_not_called()
 
     assert coordinator._pending_video_token is None
     assert lifecycle.snapshot is not None

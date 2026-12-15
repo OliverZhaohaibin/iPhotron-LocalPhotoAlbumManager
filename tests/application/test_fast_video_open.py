@@ -10,6 +10,7 @@ import pytest
 from iPhoto.application.ports import EditRenderingState
 from iPhoto.application.services.video_preparation_service import VideoPreparationRequest, VideoPreparationService
 from iPhoto.domain.video_metadata import FileRevision
+from iPhoto.errors import AssetNotFoundError
 from iPhoto.infrastructure.services.video_metadata_service import FileVideoMetadataService
 from iPhoto.utils import ffmpeg
 from iPhoto.utils.mov_layout import late_audio_duration
@@ -163,6 +164,24 @@ def test_failed_version_does_not_repeat_lightweight_probe(tmp_path, monkeypatch)
     path.write_bytes(_movie(wide=True))
     assert service.prepare(request).open_policy is not None
     assert probe.call_args.kwargs == {"find_stream_info": False}
+
+
+def test_missing_original_is_distinct_from_missing_sidecar_during_deferred_open(tmp_path, monkeypatch):
+    path = tmp_path / "missing.mov"
+    edit = Mock()
+    edit.describe_adjustments.side_effect = FileNotFoundError("missing sidecar")
+    service = VideoPreparationService(metadata=FileVideoMetadataService(), edit=edit)
+    request = VideoPreparationRequest("a", path, path, try_fast_open=True, allow_qt_metadata_fallback=True)
+    resolved = Mock()
+    with pytest.raises(AssetNotFoundError):
+        service.prepare(request, on_source_resolved=resolved)
+    resolved.assert_not_called()
+    edit.describe_adjustments.assert_not_called()
+
+    path.write_bytes(_movie())
+    monkeypatch.setattr(ffmpeg, "probe_media", Mock(return_value=_header()))
+    with pytest.raises(FileNotFoundError, match="missing sidecar"):
+        service.prepare(request, on_source_resolved=resolved)
 
 
 @pytest.mark.parametrize("reason", ["disabled", "live", "cancel", "offline", "ordinary", "failed"])

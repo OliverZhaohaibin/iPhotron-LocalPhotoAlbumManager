@@ -11,6 +11,7 @@ from typing import Any
 
 from ..ports.media import EditServicePort, VideoMetadataPort
 from ...domain.video_metadata import FileRevision, SDR_VIDEO_TRANSFERS, VideoMetadata, VideoOpenPolicy
+from ...errors import AssetNotFoundError
 
 
 def _frozen(values: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -132,6 +133,14 @@ class VideoPreparationService:
             raise FileNotFoundError("Live Photo motion is unavailable")
         return path
 
+    def _identify_media(self, path: Path) -> tuple[Path, FileRevision, bool]:
+        # Only a missing original can request index repair. Missing sidecars
+        # and probe executables have independent recovery paths.
+        try:
+            return self._metadata.identify_source(path)
+        except FileNotFoundError as exc:
+            raise AssetNotFoundError(exc.strerror or str(exc)) from exc
+
     def verify_source(
         self, request: VideoPreparationRequest, prepared: PreparedVideo, *, cancelled: Callable[[], bool],
     ) -> None:
@@ -139,7 +148,7 @@ class VideoPreparationService:
         if self._closed.is_set() or cancelled():
             raise InterruptedError("Video preparation cancelled")
         path = self._media_path(request, verify_pair=True)
-        resolved, revision, _ = self._metadata.identify_source(path)
+        resolved, revision, _ = self._identify_media(path)
         if resolved != prepared.media_path or revision != prepared.source_revision:
             raise OSError("Video source changed during preview preparation")
         if prepared.sidecar_path is not None:
@@ -221,7 +230,7 @@ class VideoPreparationService:
         if on_source_resolved is None and not fast_candidate:
             resolved_path, size, mtime_ns, metadata = header or self._metadata.prepare(path, hints, **options)
         else:
-            resolved_path, source_revision, can_open = self._metadata.identify_source(path)
+            resolved_path, source_revision, can_open = self._identify_media(path)
             check()
             fast_facts = None
             if can_open and fast_candidate:

@@ -98,13 +98,15 @@ class AssetGrid(QListView):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mouseReleaseEvent(event)
+            return
         was_long_press = self._long_press_active
         index = self._pressed_index
-        if (not was_long_press and event.button() == Qt.MouseButton.LeftButton
-                and index is not None and index.isValid() and self._preview_enabled):
+        if not was_long_press and index is not None and index.isValid() and self._preview_enabled:
             self.previewClickPending.emit(QModelIndex(index))
         self._cancel_pending_long_press()
-        if event.button() == Qt.MouseButton.LeftButton and index is not None:
+        if index is not None:
             if was_long_press:
                 self.previewReleased.emit()
             elif index.isValid():
@@ -286,7 +288,8 @@ class AssetGrid(QListView):
         self._cancel_pending_long_press()
 
     def mouseDoubleClickEvent(self, event) -> None:
-        self._cancel_preview_for_reset()
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._cancel_preview_for_reset()
         super().mouseDoubleClickEvent(event)
 
     def _cancel_pending_long_press(self) -> None:

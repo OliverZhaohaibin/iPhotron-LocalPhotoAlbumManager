@@ -535,9 +535,15 @@ class PreviewController(QObject):
             self.previewActiveChanged.emit(active)
 
     def shutdown(self) -> None:
+        if self._closed:
+            return
         self._closed = True
         self.cancel_preview()
         self.drain_retired_player()
         self._scheduler.shutdown()
         if self._preview_window is not None:
+            if self._window_bound:
+                # The view can release the last controller reference while Qt
+                # is destroying its signal connections. Avoid re-entering it.
+                self._preview_window.destroyed.disconnect(self._window_destroyed)
             self._preview_window.shutdown_threaded_playback()

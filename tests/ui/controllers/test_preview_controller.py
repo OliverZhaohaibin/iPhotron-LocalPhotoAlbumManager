@@ -216,6 +216,30 @@ def test_release_cancels_pending_delivery_but_retains_activity_until_delayed_clo
     assert not session.foreground_activity.active
 
 
+@pytest.mark.parametrize("other", [Qt.RightButton, Qt.MiddleButton])
+def test_other_button_release_does_not_strand_foreground_lease(qapp, tmp_path, qtbot, other):
+    c, s, w, session, model, _, prepared, _ = setup_preview(qapp, tmp_path)
+    grid = AssetGrid()
+    qtbot.addWidget(grid)
+    grid.setModel(model)
+    c.bind_view(grid)
+    point = grid.visualRect(model.index(0, 0)).center()
+    QTest.mousePress(grid.viewport(), Qt.LeftButton, pos=point)
+    token = c._token
+    s.ready.emit(token, prepared)
+    grid._on_long_press_timeout()
+    w.mediaPresented.emit(token.request_generation)
+    assert session.foreground_activity.active
+    QTest.mouseClick(grid.viewport(), other, pos=point)
+    assert grid._long_press_active and c._is_current(token)
+    w.close_preview.assert_not_called()
+    QTest.mouseRelease(grid.viewport(), Qt.LeftButton, pos=point)
+    w.close_preview.assert_called_once_with(True)
+    w.previewClosed.emit(token.request_generation)
+    assert not session.foreground_activity.active and c._token is None
+    c.shutdown()
+
+
 def test_old_library_result_and_old_close_cannot_affect_next_request(qapp, tmp_path):
     c, s, w, session, m, v, p, b = setup_preview(qapp, tmp_path)
     c._prepare_press(v, m.index(0, 0))

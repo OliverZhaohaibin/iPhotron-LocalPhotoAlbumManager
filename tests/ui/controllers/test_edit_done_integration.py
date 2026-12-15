@@ -150,8 +150,7 @@ def _prepare_asset(qapp, runtime, library, ui, *, video, monkeypatch):
         # Replace native source loading while exercising the Qt video widget and restore path.
         source.write_bytes(b"video fixture")
         monkeypatch.setattr(ui.video_area._player, "setSource", lambda _url: None)
-        monkeypatch.setattr(edit_coordinator, "read_video_meta", lambda _: {"dur": 4.0})
-        monkeypatch.setattr(edit_coordinator, "probe_video_rotation", lambda _: (0, 160, 120))
+        monkeypatch.setattr(ui.video_area._player, "duration", lambda: 4000)
 
         def supply_trim_thumbnail(worker):
             worker.signals.ready.emit([image], worker._generation)
@@ -265,7 +264,7 @@ def test_done_button_preserves_main_window_geometry(
         exposure = (cycle + 1) / 25
         session.set_value("Exposure", exposure)
         if video:
-            # A missing out point makes playback use the probed duration from the restore request.
+            # A missing out point makes playback use the player's duration from the restore request.
             trim_out_sec = 3.5 if cycle % 2 else 0.0
             session.set_values({VIDEO_TRIM_IN_KEY: 0.5, VIDEO_TRIM_OUT_KEY: trim_out_sec})
             edit_media_generation = video_area._media_generation

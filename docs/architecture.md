@@ -1142,6 +1142,9 @@ available pane width and shows the Filmstrip according to the user's setting.
 Crop controls scroll in short windows. The wheel scrolls the panel over an
 unfocused perspective slider and adjusts the slider once it has focus.
 
+Video Edit reads timeline geometry, frame rate and full duration from the
+matching Detail player before reloading. Late player data can refine the
+timeline. File probes and trim thumbnail decoding stay on workers.
 Video Edit returns through a source-bound `MediaRestoreRequest`. A refresh of
 indexed Gallery metadata during restore must retain the restore's duration
 hint for the same video. Playback re-resolves sidecar adjustments and trim

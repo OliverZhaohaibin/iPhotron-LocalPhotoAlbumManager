@@ -7,7 +7,7 @@ import math
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional
 
-from PySide6.QtCore import QObject, QSize, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtCore import QObject, QSize, QSizeF, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QAbstractSlider,
@@ -48,9 +48,7 @@ from iPhoto.gui.ui.tasks.video_sidebar_preview_worker import (
     VideoSidebarPreviewWorker,
 )
 from iPhoto.gui.ui.tasks.video_trim_thumbnail_worker import VideoTrimThumbnailWorker
-from iPhoto.io.metadata import read_video_meta
 from iPhoto.media_classifier import VIDEO_EXTENSIONS
-from iPhoto.utils.ffmpeg import probe_video_rotation
 from iPhoto.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -124,6 +122,7 @@ class EditCoordinator(QObject):
         self._video_sidebar_workers: list[VideoSidebarPreviewWorker] = []
         self._video_trim_diag: dict[int, dict[str, object]] = {}
         self._pending_video_duration_sec: float | None = None
+        self._video_display_size = QSizeF()
         self._video_frame_step_ms = _DEFAULT_VIDEO_FRAME_STEP_MS
 
         # Helpers / Sub-controllers (Ported from EditController)
@@ -279,6 +278,7 @@ class EditCoordinator(QObject):
         self._ui.video_area.cropChanged.connect(self._handle_crop_changed)
         self._ui.video_area.colorPicked.connect(self._handle_color_picked)
         self._ui.video_area.durationChanged.connect(self._handle_video_duration_changed)
+        self._ui.video_area.mediaFramePrepared.connect(self._handle_video_edit_frame)
         self._ui.video_area.positionChanged.connect(self._handle_video_position_changed)
         self._ui.video_area.playbackStateChanged.connect(self._handle_video_playback_state_changed)
         self._ui.video_trim_bar.playPauseRequested.connect(self._handle_video_trim_play_pause_requested)
@@ -476,9 +476,10 @@ class EditCoordinator(QObject):
         if self._session is None:
             return
         self._emit_video_trim_diag("start_video_edit_load", source=source)
-        self._video_frame_step_ms = self._probe_video_frame_step_ms(source)
+        duration, rate, self._video_display_size = self._ui.video_area.edit_timeline_info(source)
+        self._video_frame_step_ms = self._frame_step_ms(rate)
         self._video_color_stats = None
-        self._pending_video_duration_sec = self._probe_video_duration_sec(source)
+        self._pending_video_duration_sec = duration
         self._video_trim_thumbnail_timer.stop()
         self._video_sidebar_preview_timer.stop()
         self._ui.video_area.set_edit_mode_active(True)
@@ -936,7 +937,7 @@ class EditCoordinator(QObject):
             return
         diag_duration = None if duration_sec is None else round(duration_sec, 3)
         target_width = 96
-        width, count = self._estimate_video_trim_thumbnail_request(self._current_source)
+        width, count = self._estimate_video_trim_thumbnail_request()
         self._video_thumbnail_generation += 1
         generation = self._video_thumbnail_generation
         worker = VideoTrimThumbnailWorker(
@@ -1067,16 +1068,12 @@ class EditCoordinator(QObject):
         )
         self._video_trim_worker = None
 
-    def _estimate_video_trim_thumbnail_request(self, source: Path) -> tuple[int, int]:
+    def _estimate_video_trim_thumbnail_request(self) -> tuple[int, int]:
         width = self._ui.video_trim_bar.thumbnail_view_width()
         if width < 100:
             width = 1000
 
-        rotation, raw_w, raw_h = probe_video_rotation(source)
-        if rotation in {90, 270}:
-            display_w, display_h = raw_h, raw_w
-        else:
-            display_w, display_h = raw_w, raw_h
+        display_w, display_h = self._video_display_size.toTuple()
 
         logical_thumb_h = 42.0
         logical_thumb_w = 0.0
@@ -1092,8 +1089,26 @@ class EditCoordinator(QObject):
         count = min(count, 60)
         return width, count
 
-    def _handle_video_duration_changed(self, duration_ms: int) -> None:
+    def _handle_video_edit_frame(self, _generation: int) -> None:
+        # Edit can open before Detail has committed metadata. Fill missing
+        # geometry once the edit player delivers its own first frame.
         if self._session is None or not self._is_video_source():
+            return
+        area = self._ui.video_area
+        if area.current_source() != self._current_source:
+            return
+        _, rate, size = area.edit_timeline_info(self._current_source)
+        if rate > 0:
+            self._video_frame_step_ms = self._frame_step_ms(rate)
+        if self._video_display_size.isEmpty() and not size.isEmpty():
+            self._video_display_size = size
+            _, desired = self._estimate_video_trim_thumbnail_request()
+            active = self._video_trim_diag.get(self._video_thumbnail_generation, {})
+            if desired > active.get("requested_count", 0):
+                self._queue_video_trim_thumbnails(self._pending_video_duration_sec)
+
+    def _handle_video_duration_changed(self, duration_ms: int) -> None:
+        if self._session is None or not self._is_video_source() or duration_ms <= 0:
             return
         duration_sec = max(float(duration_ms) / 1000.0, 0.0)
         self._pending_video_duration_sec = duration_sec
@@ -1112,7 +1127,7 @@ class EditCoordinator(QObject):
         has_thumbnails = bool(active_diag.get("received_images")) or bool(active_diag.get("ready_image_count"))
         desired_count = 0
         if self._current_source is not None:
-            _, desired_count = self._estimate_video_trim_thumbnail_request(self._current_source)
+            _, desired_count = self._estimate_video_trim_thumbnail_request()
         requested_count = int(active_diag.get("requested_count", 0) or 0)
         needs_more = has_thumbnails and requested_count < desired_count
         if self._video_trim_worker is None and (not has_thumbnails or needs_more):
@@ -1203,35 +1218,11 @@ class EditCoordinator(QObject):
             ),
         )
 
-    def _probe_video_frame_step_ms(self, source: Path) -> int:
-        try:
-            info = read_video_meta(source)
-        except Exception:
-            _LOGGER.debug("Failed to probe frame rate for %s", source, exc_info=True)
-            return _DEFAULT_VIDEO_FRAME_STEP_MS
-
-        try:
-            frame_rate = float(info.get("frame_rate"))
-        except (TypeError, ValueError):
-            return _DEFAULT_VIDEO_FRAME_STEP_MS
-        if frame_rate <= 0.0:
+    @staticmethod
+    def _frame_step_ms(frame_rate: float) -> int:
+        if not math.isfinite(frame_rate) or frame_rate <= 0:
             return _DEFAULT_VIDEO_FRAME_STEP_MS
         return max(int(round(1000.0 / frame_rate)), 1)
-
-    def _probe_video_duration_sec(self, source: Path) -> float | None:
-        try:
-            info = read_video_meta(source)
-        except Exception:
-            _LOGGER.debug("Failed to probe duration for %s", source, exc_info=True)
-            return None
-
-        try:
-            duration_sec = float(info.get("dur") or info.get("duration") or 0.0)
-        except (AttributeError, TypeError, ValueError):
-            return None
-        if duration_sec <= 0.0:
-            return None
-        return duration_sec
 
     def _handle_trim_in_ratio_changed(self, ratio: float) -> None:
         if self._session is None or not self._is_video_source():

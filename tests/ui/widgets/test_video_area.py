@@ -3402,6 +3402,21 @@ def test_preloaded_revision_mismatch_never_decodes_or_replays_audio(qapp):
     area.stop()
 
 
+def test_edit_timeline_info_is_bound_to_committed_source_and_full_duration(qapp):
+    area = VideoArea()
+    path = Path("/fake/portrait.mov")
+    area.begin_load(path, 7)
+    area._player.metaData = Mock()
+    area._player.metaData.return_value.value.return_value = 59.94
+    area._player._duration = 5000
+    assert area.edit_timeline_info(path) == (None, 0.0, QSizeF())
+    area.commit_presentation(VideoPresentationState(7, {}, (1000, 3000), False, 90, 960, 540, False))
+    assert area.edit_timeline_info(path) == (5.0, 59.94, QSizeF(540, 960))
+    assert area.edit_timeline_info(path.with_name("other.mov")) == (None, 0.0, QSizeF())
+    area.stop()
+    assert area.edit_timeline_info(path) == (None, 0.0, QSizeF())
+
+
 def test_short_click_detaches_only_stopped_loading_preview(qapp):
     area = VideoArea(profile_scope="long_press_preview")
     area.begin_load(Path("/fake/loading.mov"), 17, early_preview=True)

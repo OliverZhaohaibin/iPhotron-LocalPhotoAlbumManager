@@ -915,6 +915,26 @@ class VideoArea(QWidget):
         """Return the currently loaded video source, if any."""
         return self._current_source
 
+    def edit_timeline_info(self, source: Path) -> tuple[float | None, float, QSizeF]:
+        """Snapshot full duration, frame rate and source display size before Edit reloads."""
+        if source != self._current_source or not self._presentation_committed or self._player is None:
+            return None, 0.0, QSizeF()
+        from PySide6.QtMultimedia import QMediaMetaData
+
+        rate = self._player.metaData().value(QMediaMetaData.Key.VideoFrameRate)
+        size = QSizeF(self._container_raw_w, self._container_raw_h)
+        if self._container_rotation_cw in (90, 270):
+            size.transpose()
+        if size.isEmpty():
+            size = self.prepared_frame_display_size()
+        # The player bar may show only the trimmed interval.
+        duration_ms = self._player.duration() or self._current_duration_ms
+        return (
+            duration_ms / 1000 if duration_ms > 0 else None,
+            float(rate) if isinstance(rate, (int, float)) else 0.0,
+            size,
+        )
+
     def prepared_frame_display_size(self) -> QSizeF:
         """Return the retained frame's size in preview display orientation."""
         frame = self._last_presented_video_frame

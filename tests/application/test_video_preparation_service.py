@@ -216,7 +216,10 @@ def test_live_uses_motion_facts_still_sidecar_and_motion_duration(tmp_path):
 
 
 @pytest.mark.parametrize("detail", [False, True])
-def test_duplicate_live_stills_keep_their_own_motion_partner(tmp_path, monkeypatch, detail):
+@pytest.mark.parametrize("symlink", [False, True], ids=["copy", "symlink"])
+def test_duplicate_live_stills_keep_their_own_motion_partner(
+    tmp_path, monkeypatch, detail, symlink,
+):
     root = tmp_path.resolve()
     session = create_headless_library_session(root)
     monkeypatch.setattr(ffmpeg, "probe_media", lambda _: _avc_header())
@@ -225,7 +228,13 @@ def test_duplicate_live_stills_keep_their_own_motion_partner(tmp_path, monkeypat
         for album in ("first", "second"):
             (root / album).mkdir()
             still, motion = f"{album}/clip.jpg", f"{album}/clip.mov"
-            (root / still).write_bytes(b"identical still")
+            if symlink and album == "second":
+                try:
+                    (root / still).symlink_to(root / "first/clip.jpg")
+                except OSError as exc:
+                    pytest.skip(f"Cannot create a file symlink on this host: {exc}")
+            else:
+                (root / still).write_bytes(b"identical still")
             (root / motion).write_bytes(album.encode())
             rows.extend([
                 dict(id="same-id", rel=still, live_partner_rel=motion, live_role=0, media_type=0),

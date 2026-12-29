@@ -42,10 +42,13 @@ class ScanLibraryRequest:
 
 @dataclass(frozen=True)
 class ScanLibraryResult:
+    """Cancelled rows describe progress only and cannot be used to prune a scope."""
+
     rows: list[dict[str, Any]]
     failed_count: int = 0
     scan_job_id: str | None = None
     scan_started_at_ms: int | None = None
+    cancelled: bool = False
 
 
 class ScanLibraryUseCase:
@@ -78,9 +81,12 @@ class ScanLibraryUseCase:
             **scope_options,
         )
 
+        exhausted = False
+        cancelled = request.is_cancelled or (lambda: False)
+
         def admitted_rows():
+            nonlocal exhausted
             iterator = iter(source_rows)
-            cancelled = request.is_cancelled or (lambda: False)
             try:
                 while not cancelled():
                     if request.background_admission is not None and not request.background_admission(cancelled):
@@ -88,6 +94,7 @@ class ScanLibraryUseCase:
                     try:
                         yield next(iterator)
                     except StopIteration:
+                        exhausted = True
                         break
             finally:
                 close = getattr(iterator, "close", None)
@@ -95,7 +102,7 @@ class ScanLibraryUseCase:
                     close()
 
         for scanned_row in admitted_rows():
-            if request.is_cancelled is not None and request.is_cancelled():
+            if cancelled():
                 break
 
             row = dict(scanned_row)
@@ -124,11 +131,9 @@ class ScanLibraryUseCase:
                     chunk = []
                     last_chunk_flush = _monotonic_ms()
 
-        if (
-            request.persist_chunks
-            and chunk
-            and not (request.is_cancelled is not None and request.is_cancelled())
-        ):
+        # Admission can end the iterator even without a caller cancellation flag.
+        interrupted = not exhausted or cancelled()
+        if request.persist_chunks and chunk and not interrupted:
             failed_count += self._merge_chunk(
                 chunk,
                 request,
@@ -140,6 +145,7 @@ class ScanLibraryUseCase:
             failed_count=failed_count,
             scan_job_id=request.scan_job_id,
             scan_started_at_ms=request.scan_started_at_ms,
+            cancelled=interrupted,
         )
 
     def _merge_chunk(

@@ -238,6 +238,7 @@ class VideoArea(QWidget):
         self._preview_natural_start = False
         self._probe_bytes = 0
         self._source_pending = False
+        self._reported_failure_generation: int | None = None
         self._preload_check = None
         self._open_policy: VideoOpenPolicy | None = None
         self._fast_open_timer = QTimer(self)
@@ -1074,6 +1075,10 @@ class VideoArea(QWidget):
     @property
     def source_pending(self) -> bool:
         return self._source_pending
+
+    @property
+    def load_failure_reported(self) -> bool:
+        return self._reported_failure_generation == self._media_generation
 
     def _disconnect_player(self) -> None:
         self._retire_video_frame_delivery()
@@ -2163,11 +2168,13 @@ class VideoArea(QWidget):
             self._retry_fast_open("load_error")
             return
         source = self._current_source
-        if source is None:
+        if source is None or self.load_failure_reported:
             return
         detail = message.strip() if isinstance(message, str) and message.strip() else (
             "An unknown media playback error occurred."
         )
+        # A modal error handler can deliver the worker failure before emit returns.
+        self._reported_failure_generation = self._media_generation
         self.mediaLoadFailed.emit(source, detail)
 
     def _display_position(self, position: int) -> int:

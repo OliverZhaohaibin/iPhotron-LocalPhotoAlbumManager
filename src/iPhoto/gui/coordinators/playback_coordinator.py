@@ -1618,11 +1618,11 @@ class PlaybackCoordinator(QObject):
             )
             return
         area = self._player_view.video_area
-        # A deferred load has no Qt URL yet, so Qt cannot report a missing
-        # original to the desktop's existing index and Live Photo repair flow.
+        # Even after setSource(), stop() can retire a still-queued Qt error.
+        # Preserve the repair notification unless Qt already delivered it.
         missing_original = (
             isinstance(error, AssetNotFoundError) and transaction.media_kind == "video"
-            and area.source_pending and area.current_source() == source
+            and area.current_source() == source and not area.load_failure_reported
         )
         self._render_transaction_coordinator().mark_failed(generation, str(error))
         area.stop()

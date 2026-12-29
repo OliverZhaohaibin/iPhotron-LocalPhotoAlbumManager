@@ -428,7 +428,7 @@ def test_queue_video_trim_thumbnails_accepts_missing_duration() -> None:
         count=10,
     )
     assert coordinator._video_trim_diag[1]["duration_sec"] is None
-    trim_bar.clear.assert_called_once_with()
+    trim_bar.set_thumbnails.assert_called_once_with(())
     pool.start.assert_called_once_with(worker_instance, -1)
 
 
@@ -531,6 +531,36 @@ def test_late_edit_frame_updates_portrait_timeline_only_for_bound_source() -> No
     coordinator._handle_video_edit_frame(2)
     assert coordinator._video_frame_step_ms == 17
     coordinator._queue_video_trim_thumbnails.assert_called_once_with(5.0)
+
+
+@pytest.mark.parametrize("playing", [True, False])
+def test_late_edit_frame_refills_thumbnails_without_resetting_transport(qapp, playing) -> None:
+    from iPhoto.gui.ui.widgets.video_trim_bar import VideoTrimBar
+
+    coordinator = EditCoordinator.__new__(EditCoordinator)
+    bar = VideoTrimBar()
+    area = Mock()
+    coordinator._ui = SimpleNamespace(video_area=area, video_trim_bar=bar)
+    coordinator._session = Mock()
+    coordinator._current_source = Path("/fake/video.mp4")
+    coordinator._video_display_size = QSizeF()
+    coordinator._video_thumbnail_generation = 1
+    coordinator._video_trim_diag = {1: {"requested_count": 10}}
+    coordinator._pending_video_duration_sec = 5.0
+    coordinator._emit_video_trim_diag = Mock()
+    area.current_source.return_value = coordinator._current_source
+    area.edit_timeline_info.return_value = (5.0, 59.94, QSizeF(540, 960))
+    coordinator._handle_video_playback_state_changed(playing)
+    bar.set_trim_ratios(0.2, 0.8)
+    with (
+        patch.object(bar, "thumbnail_view_width", return_value=1000),
+        patch("iPhoto.gui.coordinators.edit_coordinator.QThreadPool.globalInstance") as pool,
+    ):
+        coordinator._handle_video_edit_frame(2)
+    pool.return_value.start.assert_called_once()
+    assert coordinator._video_trim_diag[2]["requested_count"] == 45
+    assert bar.is_playing() is playing
+    assert bar.trim_ratios() == (0.2, 0.8)
 
 
 def test_start_video_edit_load_sets_trim_before_queueing_thumbnails() -> None:

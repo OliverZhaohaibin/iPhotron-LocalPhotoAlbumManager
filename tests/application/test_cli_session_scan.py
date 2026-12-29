@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 
 from typer.testing import CliRunner
 
 from iPhoto import cli
+from iPhoto.application.use_cases.scan_library import ScanLibraryResult
 from iPhoto.bootstrap.library_scan_service import AlbumReport
 
 
@@ -14,10 +14,11 @@ class _FakeScans:
         self.scanned: list[tuple[Path, bool]] = []
         self.finalized: list[tuple[Path, list[dict]]] = []
         self.reported: list[Path] = []
+        self.result = ScanLibraryResult(rows=[{"rel": "a.jpg"}])
 
     def scan_album(self, root: Path, *, persist_chunks: bool):
         self.scanned.append((root, persist_chunks))
-        return SimpleNamespace(rows=[{"rel": "a.jpg"}])
+        return self.result
 
     def finalize_scan(self, root: Path, rows: list[dict]) -> None:
         self.finalized.append((root, rows))
@@ -64,6 +65,17 @@ def test_cli_scan_uses_headless_session(monkeypatch, tmp_path: Path) -> None:
     assert session.shutdown_called is True
     assert not hasattr(cli, "app_facade")
     assert not hasattr(cli, "get_global_repository")
+
+
+def test_cli_scan_does_not_finalize_cancelled_results(monkeypatch, tmp_path: Path) -> None:
+    session = _FakeSession()
+    monkeypatch.setattr(cli, "create_headless_library_session", lambda root: session)
+    session.scans.result = ScanLibraryResult(rows=[], cancelled=True)
+    result = CliRunner().invoke(cli.app, ["scan", str(tmp_path)])
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert not session.scans.finalized and not session.asset_lifecycle.reconciled
+    assert session.shutdown_called
 
 
 def test_cli_report_uses_headless_session(monkeypatch, tmp_path: Path) -> None:

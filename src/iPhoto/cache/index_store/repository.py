@@ -1624,11 +1624,7 @@ class AssetRepository:
     ) -> dict[Path, tuple[str, int]] | None:
         """Return only the requested identities and their ranks at a known order."""
 
-        by_rel = {
-            path.relative_to(self.library_root).as_posix()
-            if path.is_relative_to(self.library_root) else self._library_relative_path(path): path
-            for path in paths
-        }
+        by_rel = {self._library_relative_path(path): path for path in paths}
         with self._collection_snapshot() as (conn, _revision, cache):
             if cache.order_revision != order_revision:
                 return None
@@ -2554,13 +2550,16 @@ class AssetRepository:
         candidate = Path(path)
         if not candidate.is_absolute():
             return candidate.as_posix()
+        # The index identifies the directory entry. A symlink to a still in
+        # another album can have its own Live Photo partner and Gallery row.
+        if candidate.is_relative_to(self.library_root):
+            return candidate.relative_to(self.library_root).as_posix()
         try:
-            return candidate.resolve().relative_to(self.library_root.resolve()).as_posix()
+            # The library root itself may have been opened through an alias.
+            parent = candidate.parent.resolve().relative_to(self.library_root.resolve())
+            return (parent / candidate.name).as_posix()
         except (OSError, ValueError):
-            try:
-                return candidate.relative_to(self.library_root).as_posix()
-            except ValueError:
-                return candidate.as_posix()
+            return candidate.as_posix()
 
     # Helper methods delegating to standalone functions in row_mapper
     def _insert_rows(

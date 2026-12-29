@@ -12,6 +12,7 @@ pytest.importorskip("PySide6.QtCore", reason="Qt core not available", exc_type=I
 from PySide6.QtCore import QCoreApplication
 from PySide6.QtTest import QSignalSpy
 
+from iPhoto.application.use_cases.scan_library import ScanLibraryResult
 from iPhoto.library.workers.scanner_worker import ScannerWorker, ScannerSignals
 
 
@@ -85,7 +86,25 @@ class _FakeScanService:
                         collection_revision=1,
                     )
                 )
-        return SimpleNamespace(rows=self.rows, failed_count=self.failed_count)
+        return ScanLibraryResult(rows=self.rows, failed_count=self.failed_count)
+
+
+def test_scanner_worker_honors_service_cancellation_before_finalization(temp_album, qapp):
+    class CancelledScan:
+        def scan_album(self, root, **kwargs):
+            return ScanLibraryResult(rows=_fake_rows(1), cancelled=True)
+
+        def finalize_scan_result(self, *args, **kwargs):
+            pytest.fail("A cancelled scan cannot reconcile the album")
+
+    signals = ScannerSignals()
+    worker = ScannerWorker(
+        temp_album, ["*.jpg"], [], signals, scan_service=CancelledScan(), finalize_scan=True,
+    )
+    finished = QSignalSpy(signals.finished)
+    worker.run()
+    assert worker.cancelled and not worker.failed
+    assert finished.count() == 1 and finished.at(0)[1] == []
 
 
 def test_scanner_worker_batch_success(temp_album, qapp):
@@ -126,7 +145,7 @@ def test_scanner_worker_uses_injected_scan_service(temp_album, qapp):
                     collection_revision=1,
                 )
             )
-            return SimpleNamespace(
+            return ScanLibraryResult(
                 rows=[{"rel": "test_0.jpg"}],
                 failed_count=0,
             )

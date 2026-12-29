@@ -188,6 +188,9 @@ class ScannerWorker(QRunnable):
             self._failed_count += result.failed_count
             self._scan_job_id = result.scan_job_id
             self._scan_started_at_ms = result.scan_started_at_ms
+            if result.cancelled:
+                self.cancel()
+                return
             if self._finalize_scan and not self._is_cancelled:
                 try:
                     rows = self.scan_service.finalize_scan_result(

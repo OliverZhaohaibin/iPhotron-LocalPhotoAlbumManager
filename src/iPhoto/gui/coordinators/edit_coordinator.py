@@ -964,7 +964,8 @@ class EditCoordinator(QObject):
             width=width,
             requested_count=count,
         )
-        self._ui.video_trim_bar.clear()
+        # A late frame can refine the strip while the transport is already playing.
+        self._ui.video_trim_bar.set_thumbnails(())
         self._video_trim_worker = worker
         worker.signals.thumbnail.connect(
             self._handle_video_trim_thumbnail_image,

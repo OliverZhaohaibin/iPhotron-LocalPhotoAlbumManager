@@ -1225,7 +1225,10 @@ sequenceDiagram
    thumbnail key. The batch prompts a fresh query for the relevant Gallery
    windows. `scan_jobs` and `scan_events` record progress, commit counts, and
    timing.
-4. **Finalize the scope.** Desktop finalization reconciles missing rows within
+4. **Finalize the scope.** A cancelled scan sets `ScanLibraryResult.cancelled`,
+   including when session shutdown interrupts background admission. Committed
+   batches remain available. Callers skip reconciliation, pairing, and favorite
+   synchronization for partial results. Desktop finalization reconciles missing rows within
    the requested scope. It protects newer writes from other jobs, preserves
    Recently Deleted restore metadata, and leaves missing watched albums for
    relocation reconciliation. Live Photo roles and the derived `links.json`

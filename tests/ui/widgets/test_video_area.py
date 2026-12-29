@@ -3164,6 +3164,45 @@ def test_view_transform_compute_texture_rect_fit_uses_cover_when_fill_enabled(qa
     assert cover_scale == pytest.approx(expected_cover_scale)
 
 
+@pytest.mark.parametrize("qt_first", [False, True])
+def test_missing_video_reports_once_per_load_in_either_error_order(qapp, qt_first):
+    from iPhoto.errors import AssetNotFoundError
+    from iPhoto.gui.coordinators.playback_coordinator import PlaybackCoordinator
+    from iPhoto.gui.detail_pipeline import (
+        AssetSourceIdentity,
+        DetailRenderTransaction,
+        PlaybackAsyncToken,
+    )
+    from iPhoto.gui.detail_render_coordinator import DetailRenderCoordinator
+
+    area = VideoArea()
+    coordinator = PlaybackCoordinator.__new__(PlaybackCoordinator)
+    coordinator._player_view = Mock(video_area=area)
+    coordinator._async_token_is_current = Mock(return_value=True)
+    lifecycle = DetailRenderCoordinator()
+    coordinator._render_transaction_coordinator = Mock(return_value=lifecycle)
+    source = Path("/fake/missing.mov").absolute()
+    identity = AssetSourceIdentity.create(source)
+    failures = []
+    area.mediaLoadFailed.connect(lambda path, message: failures.append((path, message)))
+    for generation in (1, 2):
+        transaction = DetailRenderTransaction(generation, "id", "video", identity)
+        lifecycle.begin(transaction)
+        coordinator._detail_render_transaction = transaction
+        token = PlaybackAsyncToken.create(
+            library_epoch=1, asset_generation=generation, asset_id="id", source_identity=identity,
+        )
+        coordinator._pending_video_token = token
+        area.begin_load(source, generation)
+        area._player._media_status = QMediaPlayer.MediaStatus.LoadingMedia
+        qt_error = area._error_occurred_handler
+        if qt_first:
+            qt_error(None, "Qt error")
+        coordinator._on_video_preparation_failed(token, AssetNotFoundError("missing"))
+        qt_error(None, "late error")
+        assert failures == [(source, "Qt error" if qt_first else "missing")] * generation
+
+
 def test_video_sink_frame_and_old_errors_retire_before_next_source(qapp, mocker):
     mocker.patch.object(video_area_module, "QVideoFrame", QVideoFrame)
     area = VideoArea()

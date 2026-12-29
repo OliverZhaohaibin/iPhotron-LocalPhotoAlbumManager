@@ -18,6 +18,28 @@ class _Scanner:
         yield from self.rows
 
 
+def test_refused_background_admission_cancels_without_flushing_partial_chunk() -> None:
+    repository = Mock()
+    repository.merge_scan_rows.side_effect = lambda rows: list(rows)
+    batches = []
+    rows = [
+        {"rel": f"{i}.jpg", "thumbnail_state": "ready", "thumb_cache_key": str(i)}
+        for i in range(4)
+    ]
+    result = ScanLibraryUseCase(scanner=_Scanner(rows), asset_repository=repository).execute(
+        ScanLibraryRequest(
+            root=Path("/library"), include=["*.jpg"], exclude=[], chunk_size=2,
+            scan_job_id="job", scan_batch_callback=batches.append,
+            background_admission=Mock(side_effect=[True, True, True, False]),
+        )
+    )
+
+    assert result.cancelled
+    assert len(result.rows) == 3
+    repository.merge_scan_rows.assert_called_once()
+    assert [batch.ready_count for batch in batches] == [2]
+
+
 def test_scan_library_use_case_merges_chunks_and_emits_ready_batches() -> None:
     repository = Mock()
     repository.merge_scan_rows.side_effect = lambda rows: [
@@ -47,6 +69,7 @@ def test_scan_library_use_case_merges_chunks_and_emits_ready_batches() -> None:
     )
 
     assert [row["rel"] for row in result.rows] == ["a.jpg", "b.jpg", "c.jpg"]
+    assert not result.cancelled
     assert result.failed_count == 0
     assert [[row["rel"] for row in batch.rows] for batch in batches] == [
         ["a.jpg", "b.jpg"],

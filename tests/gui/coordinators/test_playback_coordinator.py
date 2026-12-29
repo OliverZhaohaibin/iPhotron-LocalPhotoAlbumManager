@@ -1306,7 +1306,7 @@ def test_live_photo_motion_preparation_failure_restores_pending_still() -> None:
     (RuntimeError("broken video metadata"), True, False),
     (FileNotFoundError("missing sidecar"), True, False),
     (AssetNotFoundError("missing video"), True, True),
-    (AssetNotFoundError("already opened"), False, False),
+    (AssetNotFoundError("missing while Qt is loading"), False, True),
 ])
 def test_regular_video_preparation_failure_remains_terminal(error, pending, repair) -> None:
     coordinator = PlaybackCoordinator.__new__(PlaybackCoordinator)
@@ -1339,6 +1339,7 @@ def test_regular_video_preparation_failure_remains_terminal(error, pending, repa
 
     area = coordinator._player_view.video_area
     area.source_pending = pending
+    area.load_failure_reported = False
     area.current_source.return_value = token.source_path
     PlaybackCoordinator._on_video_preparation_failed(coordinator, token, error)
     PlaybackCoordinator._on_video_preparation_failed(coordinator, token, error)

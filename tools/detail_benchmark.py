@@ -28,7 +28,48 @@ def _metric(values: list[float]) -> dict[str, Any]:
     }
 
 
+def validate_desktop_probe(probe):
+    region = probe.get("region") if isinstance(probe, dict) else None
+    if (not isinstance(region, list) or len(region) != 3
+            or not all(type(value) is int for value in region) or not 5 <= region[2] <= 4096):
+        raise ValueError("desktop_probe.region requires physical x, y, and scanline width")
+    signature = probe.get("video_rgb")
+    if signature is not None and (
+        not isinstance(signature, list) or len(signature) != 15
+        or not all(type(value) is int and 0 <= value <= 255 for value in signature)
+    ):
+        raise ValueError("desktop_probe.video_rgb requires five RGB pixel triples")
+
+
+class VideoOpenCounters:
+    """Summarize process counters independently from duration-only SLO metrics."""
+
+    def __init__(self):
+        self.events = defaultdict(int)
+        self.samples = defaultdict(list)
+
+    def record(self, stage, details):
+        if stage in {"video_preload_started", "video_preload_adopted", "preview_video_preload_adopted",
+                     "video_source_set", "preview_video_source_set"}:
+            self.events[stage] += 1
+        if stage in {"benchmark_video_cost", "preview_benchmark_video_cost"}:
+            for name in ("process_cpu_ms", "process_read_bytes"):
+                value = details.get(name)
+                if isinstance(value, (int, float)):
+                    self.samples[name].append(value)
+
+    def summary(self):
+        return {
+            "events": dict(self.events),
+            **{
+                key: {"count": len(values), "p50": _percentile(values, 0.5), "p95": _percentile(values, 0.95)}
+                for key, values in self.samples.items()
+            },
+        }
+
+
 def summarize(paths: list[Path]) -> dict[str, Any]:
+    video_counters = VideoOpenCounters()
     transactions: dict[tuple[str, int], dict[str, float]] = defaultdict(dict)
     categories: dict[tuple[str, int], str] = {}
     event_counts: dict[str, int] = defaultdict(int)
@@ -37,11 +78,15 @@ def summarize(paths: list[Path]) -> dict[str, Any]:
     backend_decode_values: dict[str, list[float]] = defaultdict(list)
     fallback_counts: dict[str, int] = defaultdict(int)
     gui_tasks: list[float] = []
+    invalid_video_starts: set[tuple[str, int]] = set()
     for path in paths:
         with path.open("r", encoding="utf-8") as stream:
             for line in stream:
                 try:
                     event = json.loads(line)
+                    video_counters.record(event.get("stage"), event.get("details") or {})
+                    if event.get("details", {}).get("workflow") == "long_press_preview":
+                        continue
                     generation = int(event["generation"])
                     stage = str(event["stage"])
                     monotonic_ms = float(event["monotonic_ms"])
@@ -50,12 +95,31 @@ def summarize(paths: list[Path]) -> dict[str, Any]:
                 transactions[(str(path), generation)][stage] = monotonic_ms
                 event_counts[stage] += 1
                 details = event.get("details")
+                if (stage == "desktop_video_visible" and isinstance(details, dict)
+                        and details.get("clock") == "dxgi_last_present"
+                        and isinstance(details.get("present_ms"), (float, int))):
+                    transactions[(str(path), generation)]["desktop_present"] = float(details["present_ms"])
+                if stage == "video_preload_adopted" and isinstance(details, dict):
+                    tx = transactions[(str(path), generation)]
+                    tx["video_source_set"] = float(details["source_at_ms"])
+                    if details.get("loaded_at_ms") is not None:
+                        tx["preload_loaded"] = float(details["loaded_at_ms"])
+                if stage == "video_first_frame_staged" and isinstance(details, dict):
+                    start = int(details.get("trim_in_ms", 0)) * 1000
+                    end = int(details.get("trim_out_ms", 0)) * 1000
+                    pts = int(details.get("pts_us", -1))
+                    if (start > 0 and (pts < 0 or (pts < start and int(details.get("end_pts_us", -1)) <= start))
+                            or end > 0 and pts >= end):
+                        invalid_video_starts.add((str(path), generation))
                 if (
                     stage == "benchmark_sample_started"
                     and isinstance(details, dict)
                     and details.get("category")
                 ):
                     categories[(str(path), generation)] = str(details["category"])
+                    for field in ("press_at_ms", "release_at_ms"):
+                        if isinstance(details.get(field), (float, int)):
+                            transactions[(str(path), generation)][field] = details[field]
                 if stage == "gui_task" and isinstance(details, dict):
                     try:
                         gui_tasks.append(max(0.0, float(details["duration_ms"])))
@@ -108,10 +172,24 @@ def summarize(paths: list[Path]) -> dict[str, Any]:
             values["click_to_final_media"].append(elapsed)
             grouped_values[category]["click_to_image"].append(elapsed)
         if video is not None:
+            if "preload_loaded" in stages:
+                stages["media_loaded"] = stages["preload_loaded"]
             elapsed = max(0.0, video - click)
             values["click_to_video_first_frame"].append(elapsed)
             values["click_to_final_media"].append(elapsed)
             grouped_values[category]["click_to_video_first_frame"].append(elapsed)
+            for name, start, end in (
+                ("click_to_source", "click_received", "video_source_set"),
+                ("press_to_presented", "press_at_ms", "video_first_frame_presented"),
+                ("release_to_presented", "release_at_ms", "video_first_frame_presented"),
+                ("release_to_desktop_video_visible", "release_at_ms", "desktop_present"),
+                ("release_to_click", "release_at_ms", "click_received"),
+                ("source_to_loaded", "video_source_set", "media_loaded"),
+                ("loaded_to_decoded", "media_loaded", "first_valid_frame_decoded"),
+                ("decoded_to_presented", "first_valid_frame_decoded", "video_first_frame_presented"),
+            ):
+                if start in stages and end in stages:
+                    grouped_values[category][name].append(stages[end] - stages[start])
         if image is not None and face is not None:
             values["image_to_face"].append(max(0.0, face - image))
 
@@ -123,12 +201,13 @@ def summarize(paths: list[Path]) -> dict[str, Any]:
         "metrics": {name: _metric(samples) for name, samples in sorted(values.items())},
         "categories": {
             category: {
-                name: _metric(samples)
+                name: {**_metric(samples), "p99_ms": _percentile(samples, 0.99)}
                 for name, samples in sorted(category_values.items())
             }
             for category, category_values in sorted(grouped_values.items())
         },
         "diagnostics": {
+            "video_open": video_counters.summary(),
             "event_counts": dict(sorted(event_counts.items())),
             "surface_cache_hits": dict(sorted(cache_tiers.items())),
             "backend_distribution": dict(sorted(backend_counts.items())),
@@ -141,6 +220,9 @@ def summarize(paths: list[Path]) -> dict[str, Any]:
             "gpu_upload_count": event_counts.get("gpu_upload", 0),
             "gpu_cache_hit_count": event_counts.get("gpu_cache_hit", 0),
             "stale_presented": stale_presented,
+            "invalid_video_starts": sum(
+                "video_first_frame_presented" in transactions[key] for key in invalid_video_starts
+            ),
             "gui_task": _metric(gui_tasks),
         },
     }
@@ -170,6 +252,8 @@ def validate_summary(summary: dict[str, Any], *, minimum_samples: int = 30) -> d
     )
     stale = summary.get("diagnostics", {}).get("stale_presented")
     add_check("stale_presented", stale, 0.0, passed=stale == 0)
+    invalid_starts = summary.get("diagnostics", {}).get("invalid_video_starts", 0)
+    add_check("invalid_video_starts", invalid_starts, 0.0, passed=invalid_starts == 0)
 
     for category, metrics in sorted(summary.get("categories", {}).items()):
         metric_name = (

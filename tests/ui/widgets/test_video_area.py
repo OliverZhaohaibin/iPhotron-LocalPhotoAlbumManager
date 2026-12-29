@@ -17,9 +17,9 @@ pytest.importorskip("PySide6.QtMultimedia", reason="QtMultimedia is required")
 
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRectF, QSize, QSizeF, Qt, QTimer
+from PySide6.QtCore import QObject, QPointF, QRectF, QSize, QSizeF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QKeyEvent, QRhiCommandBuffer, QShowEvent
-from PySide6.QtMultimedia import QMediaPlayer, QVideoFrame, QVideoFrameFormat
+from PySide6.QtMultimedia import QMediaPlayer, QPlaybackOptions, QtVideo, QVideoFrame, QVideoFrameFormat
 from PySide6.QtTest import QSignalSpy
 from PySide6.QtWidgets import (
     QApplication,
@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QWidget,
 )
+from shiboken6 import isValid
 
 from iPhoto.config import VIDEO_COMPLETE_HOLD_BACKSTEP_MS
 import iPhoto.gui.ui.widgets.video_area as video_area_module
@@ -98,6 +99,11 @@ class _FakeMediaPlayer:
         self._source = None
         self._audio_output = None
         self._video_output = None
+        self.active_audio_track = 0
+        self.source_probe_sizes = []
+        self.setParent = Mock()
+        self.deleteLater = Mock()
+        self._options = QPlaybackOptions()
 
     def setAudioOutput(self, output) -> None:
         self._audio_output = output
@@ -107,6 +113,19 @@ class _FakeMediaPlayer:
 
     def setSource(self, source) -> None:
         self._source = source
+        self.source_probe_sizes.append(self._options.probeSize())
+
+    def playbackOptions(self) -> QPlaybackOptions:
+        return QPlaybackOptions(self._options)
+
+    def setPlaybackOptions(self, options: QPlaybackOptions) -> None:
+        self._options = options
+
+    def hasVideo(self) -> bool:
+        return True
+
+    def setActiveAudioTrack(self, track: int) -> None:
+        self.active_audio_track = track
 
     def setPosition(self, position: int) -> None:
         self._position = int(position)
@@ -156,6 +175,8 @@ class _FakeVideoSink:
     def __init__(self, parent=None) -> None:
         del parent
         self.videoFrameChanged = _FakeSignal()
+        self.setParent = Mock()
+        self.deleteLater = Mock()
 
 
 @pytest.fixture(autouse=True)
@@ -180,7 +201,8 @@ def _isolate_platform_multimedia_backend(monkeypatch, qapp):
     try:
         yield
     finally:
-        area_refs = [weakref.ref(area) for area in created_areas]
+        # A parent-owned area can already have been destroyed with its host.
+        area_refs = [weakref.ref(area) for area in created_areas if isValid(area)]
         for area in reversed(created_areas):
             area._video_sink.videoFrameChanged.clear()
             area._player.positionChanged.clear()
@@ -189,10 +211,11 @@ def _isolate_platform_multimedia_backend(monkeypatch, qapp):
             area._player.mediaStatusChanged.clear()
             area._player.errorOccurred.clear()
             area._video_frame_handler = None
-            area.close()
-        created_areas.clear()
-        if area_refs:
+            if isValid(area):  # The host window may already have destroyed its children.
+                area.close()
+        if created_areas:
             del area
+        created_areas.clear()
         gc.collect()
         qapp.processEvents()
         assert all(area_ref() is None for area_ref in area_refs), (
@@ -380,6 +403,17 @@ class TestVideoRendererWidget:
 
         # Container rotation 90° CW → steps = 1
         assert w._rotate90_steps == 1
+
+    @pytest.mark.parametrize("rotation", [90, 270])
+    def test_square_nv12_frame_keeps_container_rotation(self, qapp, rotation):
+        renderer = VideoRendererWidget()
+        fmt = QVideoFrameFormat(QSize(96, 96), QVideoFrameFormat.PixelFormat.Format_NV12)
+        fmt.setRotation(type(fmt.rotation())(rotation))
+        renderer.set_container_rotation(rotation, 96, 96)
+
+        renderer.update_frame(QVideoFrame(fmt))
+
+        assert renderer._rotate90_steps == rotation // 90
 
     def test_user_rotation_steps_stack_with_container_rotation(self, qapp):
         """User playback rotation should compose with container rotation metadata."""
@@ -798,7 +832,8 @@ class TestVideoRendererWidget:
 
         def submit_color(color: int, content_serial: int) -> None:
             image = QImage(320, 180, QImage.Format.Format_RGBA8888)
-            image.fill(color)
+            # The integer fill overload writes native bytes into the RGBA buffer.
+            image.fill(QColor.fromRgba(color))
             frame = QVideoFrame(image)
             video_area._submit_video_frame_to_surface(
                 frame,
@@ -822,6 +857,7 @@ class TestVideoRendererWidget:
 
         video_area.begin_load(Path("/fake/video-a.mov"), 1)
         commit_state(1, surface_kind == "adjusted")
+        qapp.processEvents()
         surface = video_area.video_view()
         presented = QSignalSpy(surface.videoFramePresented)
         composed = QSignalSpy(surface.frameSubmitted)
@@ -2519,15 +2555,59 @@ def test_gl_image_viewer_render_declares_external_content_pass(qapp, mocker):
     assert cb.beginPass.call_args.kwargs["flags"] == QRhiCommandBuffer.BeginPassFlag.ExternalContent
 
 
-def test_texture_manager_marks_transposed_toimage_fallback_as_prerotated(qapp, mocker):
+@pytest.mark.parametrize("rotation", [90, 180, 270])
+@pytest.mark.parametrize("user_steps", [0, 1])
+def test_rgba_conversion_applies_source_rotation_once_and_keeps_user_rotation(qapp, rotation, user_steps):
+    fmt = QVideoFrameFormat(QSize(4, 2), QVideoFrameFormat.PixelFormat.Format_RGBA8888)
+    fmt.setRotation(QtVideo.Rotation(rotation))
+    frame = QVideoFrame(fmt)
+    assert frame.map(QVideoFrame.MapMode.WriteOnly)
+    try:
+        for y in range(2):
+            for x in range(4):
+                offset = y * frame.bytesPerLine(0) + x * 4
+                frame.bits(0)[offset:offset + 4] = bytes((y * 4 + x, 0, 0, 255))
+    finally:
+        frame.unmap()
+    image = frame.toImage()
+    assert image.pixelColor(0, 0).red() == {90: 4, 180: 7, 270: 3}[rotation]
+    renderer = VideoRendererWidget()
+    renderer.set_container_rotation(rotation, 4, 2)
+    renderer.set_user_rotate90_steps(user_steps)
+    renderer.update_frame(frame)
+    renderer._tex_rgba = Mock()
+    renderer._tex_rgba.pixelSize.return_value = image.size()
+    assert renderer._upload_frame(Mock(), Mock())
+    assert renderer._rotate90_steps == user_steps
+    expected = QSizeF(image.size())
+    assert renderer.native_size() == (expected.transposed() if user_steps else expected)
+    renderer._current_frame = None  # The renderer releases the frame after upload.
+    renderer.set_user_rotate90_steps(3)
+    assert renderer._rotate90_steps == 3 and renderer.native_size() == expected.transposed()
+    renderer.close()
+
+
+@pytest.mark.parametrize(
+    ("frame_size", "image_size", "qt_rotation", "is_rotated"),
+    [
+        ((192, 144), (144, 192), 0, True),
+        ((192, 144), (192, 144), 180, True),
+        ((192, 144), (192, 144), 0, False),
+        ((96, 96), (96, 96), 0, False),
+        ((96, 96), (96, 96), 270, True),
+    ],
+)
+def test_texture_manager_detects_rotation_in_toimage_fallback(
+    qapp, mocker, frame_size, image_size, qt_rotation, is_rotated,
+):
     """Fallback ``toImage()`` uploads should flag Qt-applied frame rotation."""
 
     manager = TextureManager()
     mocker.patch.object(manager, "upload_texture")
 
     fmt = Mock()
-    fmt.frameWidth.return_value = 1920
-    fmt.frameHeight.return_value = 1440
+    fmt.frameWidth.return_value, fmt.frameHeight.return_value = frame_size
+    fmt.rotation.return_value = qt_rotation
     fmt.pixelFormat.return_value = object()
     fmt.colorSpace.return_value = Mock()
     fmt.colorTransfer.return_value = Mock()
@@ -2536,11 +2616,11 @@ def test_texture_manager_marks_transposed_toimage_fallback_as_prerotated(qapp, m
     frame = Mock()
     frame.isValid.return_value = True
     frame.surfaceFormat.return_value = fmt
-    frame.toImage.return_value = QImage(1440, 1920, QImage.Format.Format_RGBA8888)
+    frame.toImage.return_value = QImage(*image_size, QImage.Format.Format_RGBA8888)
 
     manager.upload_video_frame(frame)
 
-    assert manager.last_video_upload_pre_rotated() is True
+    assert manager.last_video_upload_pre_rotated() is is_rotated
 
 
 def test_video_area_coalesces_queued_frames_onto_gui_loop(qapp, mocker):
@@ -3082,3 +3162,466 @@ def test_view_transform_compute_texture_rect_fit_uses_cover_when_fill_enabled(qa
     cover_zoom, cover_scale = controller.compute_texture_rect_fit(crop_rect)
     assert cover_zoom == pytest.approx(expected_cover_scale / base_scale)
     assert cover_scale == pytest.approx(expected_cover_scale)
+
+
+@pytest.mark.parametrize("qt_first", [False, True])
+def test_missing_video_reports_once_per_load_in_either_error_order(qapp, qt_first):
+    from iPhoto.errors import AssetNotFoundError
+    from iPhoto.gui.coordinators.playback_coordinator import PlaybackCoordinator
+    from iPhoto.gui.detail_pipeline import (
+        AssetSourceIdentity,
+        DetailRenderTransaction,
+        PlaybackAsyncToken,
+    )
+    from iPhoto.gui.detail_render_coordinator import DetailRenderCoordinator
+
+    area = VideoArea()
+    coordinator = PlaybackCoordinator.__new__(PlaybackCoordinator)
+    coordinator._player_view = Mock(video_area=area)
+    coordinator._async_token_is_current = Mock(return_value=True)
+    lifecycle = DetailRenderCoordinator()
+    coordinator._render_transaction_coordinator = Mock(return_value=lifecycle)
+    source = Path("/fake/missing.mov").absolute()
+    identity = AssetSourceIdentity.create(source)
+    failures = []
+    area.mediaLoadFailed.connect(lambda path, message: failures.append((path, message)))
+    for generation in (1, 2):
+        transaction = DetailRenderTransaction(generation, "id", "video", identity)
+        lifecycle.begin(transaction)
+        coordinator._detail_render_transaction = transaction
+        token = PlaybackAsyncToken.create(
+            library_epoch=1, asset_generation=generation, asset_id="id", source_identity=identity,
+        )
+        coordinator._pending_video_token = token
+        area.begin_load(source, generation)
+        area._player._media_status = QMediaPlayer.MediaStatus.LoadingMedia
+        qt_error = area._error_occurred_handler
+        if qt_first:
+            qt_error(None, "Qt error")
+        coordinator._on_video_preparation_failed(token, AssetNotFoundError("missing"))
+        qt_error(None, "late error")
+        assert failures == [(source, "Qt error" if qt_first else "missing")] * generation
+
+
+def test_video_sink_frame_and_old_errors_retire_before_next_source(qapp, mocker):
+    mocker.patch.object(video_area_module, "QVideoFrame", QVideoFrame)
+    area = VideoArea()
+    area.present_video(Path('/first.mov'))
+    old_error = area._error_occurred_handler
+    failures = []
+    area.mediaLoadFailed.connect(lambda *args: failures.append(args))
+    clear_sink = mocker.Mock()
+    area._video_sink.setVideoFrame = clear_sink
+    area.stop()
+    assert clear_sink.call_count == 1
+    assert not clear_sink.call_args.args[0].isValid()
+    area.present_video(Path('/second.mov'))
+    old_error(object(), 'retired decoder error')
+    assert not failures
+    area.stop()
+
+
+@pytest.mark.parametrize("activate_before_frame", [False, True])
+def test_speculative_first_frame_filters_trim_and_promotes_without_source_reload(qapp, mocker, activate_before_frame):
+    va = VideoArea(profile_scope="long_press_preview")
+    source = Path("/fake/trimmed.mov")
+    set_source = mocker.patch.object(va._player, "setSource", wraps=va._player.setSource)
+    va.begin_load(source, 41)
+    va.commit_presentation(VideoPresentationState(41, {}, (1000, 2500), False, 0, 64, 64, False))
+    va.prepare_preview_frame()
+    va._player._media_status = QMediaPlayer.MediaStatus.LoadedMedia
+    va._on_media_status_changed(QMediaPlayer.MediaStatus.LoadedMedia)
+    if sys.platform == "win32":
+        assert va._player.active_audio_track == -1
+    if activate_before_frame:
+        va.activate_preview_playback()
+    fmt = QVideoFrameFormat(QSize(64, 64), QVideoFrameFormat.PixelFormat.Format_RGBA8888)
+    for start, end in [(968_000, 1_000_000), (2_500_000, 2_532_000)]:
+        outside = QVideoFrame(fmt)
+        outside.setStartTime(start)
+        outside.setEndTime(end)
+        va._queue_video_frame(outside, generation=va._media_generation)
+        assert va._pending_video_frame is None
+    current = QVideoFrame(fmt)
+    current.setStartTime(985_000)
+    current.setEndTime(1_017_000)
+    va._queue_video_frame(current, generation=va._media_generation)
+    assert va._pending_video_frame.startTime() == 985_000
+    assert va._player.playbackState() == (
+        QMediaPlayer.PlaybackState.PlayingState if activate_before_frame
+        else QMediaPlayer.PlaybackState.PausedState
+    )
+    va.activate_preview_playback()
+    assert va.is_playing()
+    assert set_source.call_count == 1
+    old_handler = va._video_frame_handler
+    va.stop()
+    old_handler(current)
+    assert va._pending_video_frame is None and va._last_presented_video_frame is None
+    assert not va._video_output_attached and va.current_source() is None
+
+
+def test_preview_probe_size_is_applied_before_set_source_and_reset_on_retry(qapp):
+    area = VideoArea(profile_scope="long_press_preview")
+    source = Path("/fake/raw.mov")
+    area.begin_load(source, 1, preview_probe_bytes=65536)
+    area.stop()
+    area.begin_load(source, 1)
+
+    assert area._player.source_probe_sizes == [65536, 65536, -1]
+    qapp.processEvents()
+
+
+@pytest.mark.parametrize("trim,natural,expected", [
+    (None, True, []), (None, False, [0]), ((1000, 2500), True, [1000]),
+])
+def test_early_preview_loads_same_source_and_seeks_only_when_priming(qapp, mocker, trim, natural, expected):
+    area = VideoArea(profile_scope="long_press_preview")
+    seeks = mocker.patch.object(area._player, "setPosition", wraps=area._player.setPosition)
+    opened = []
+    area.previewSourceLoaded.connect(opened.append)
+    area.begin_load(Path("clip.mov"), 17, early_preview=True)
+    area._player._media_status = QMediaPlayer.MediaStatus.LoadedMedia
+    area._on_media_status_changed(QMediaPlayer.MediaStatus.LoadedMedia)
+    assert opened == [17]
+    assert not area.is_playing() and not area._accept_video_frames
+    area.commit_presentation(
+        VideoPresentationState(17, {}, trim, False, 0, 64, 64, False), preview_natural_start=natural,
+    )
+    seeks.assert_not_called()
+    area.prepare_preview_frame()
+    assert [call.args[0] for call in seeks.call_args_list] == expected
+    assert area.is_playing()
+    assert len(area._player.source_probe_sizes) == 1
+    area.stop()
+
+
+def test_parked_preview_holds_current_frame_until_upload_is_authorized(qapp, mocker):
+    area = VideoArea(profile_scope="long_press_preview")
+    area.begin_load(Path("/fake/parked.mov"), 41)
+    area.commit_presentation(VideoPresentationState(41, {}, None, False, 0, 64, 64, False))
+    area.prepare_preview_frame(defer_upload=True)
+    update = mocker.patch.object(area.renderer, "update_frame")
+    fmt = QVideoFrameFormat(QSize(64, 64), QVideoFrameFormat.PixelFormat.Format_RGBA8888)
+    frame = QVideoFrame(fmt)
+    area._queue_video_frame(frame)
+    qapp.processEvents()
+    assert area.has_prepared_preview_frame()
+    serial = area._retained_video_content_serial
+    update.assert_not_called()
+
+    area.allow_prepared_preview_upload()
+    area.allow_prepared_preview_upload()
+    update.assert_called_once()
+    assert update.call_args.kwargs == {"content_generation": area._media_generation, "content_serial": serial}
+    area.stop()
+    assert not area.has_prepared_preview_frame()
+
+
+def test_speculative_trim_does_not_accept_unknown_timestamps(qapp, mocker):
+    va = VideoArea(profile_scope="long_press_preview")
+    va.begin_load(Path("/fake/unknown.mov"), 42)
+    va.commit_presentation(VideoPresentationState(42, {}, (1000, 2500), False, 0, 64, 64, False))
+    va.prepare_preview_frame()
+    failure = mocker.Mock()
+    va.mediaLoadFailed.connect(failure)
+    frame = QVideoFrame(QVideoFrameFormat(QSize(64, 64), QVideoFrameFormat.PixelFormat.Format_RGBA8888))
+    va._queue_video_frame(frame)
+    qapp.processEvents()
+    failure.assert_called_once()
+    assert va._pending_video_frame is None
+
+
+def test_queued_native_sink_delivery_is_retired_before_decoder_unload(qapp, mocker):
+    from PySide6.QtCore import Qt
+    from PySide6.QtMultimedia import QVideoSink as NativeSink
+    from iPhoto.gui.ui.widgets.video_area import _VideoFrameDelivery
+    va = VideoArea(profile_scope="long_press_preview")
+    va._retire_video_frame_delivery()
+    delivery = _VideoFrameDelivery(va, va._media_generation)
+    va._video_frame_delivery = delivery
+    sender = NativeSink()
+    sender.videoFrameChanged.connect(delivery.deliver, Qt.ConnectionType.QueuedConnection)
+    queued = mocker.patch.object(va, "_queue_video_frame")
+    fmt = QVideoFrameFormat(QSize(64, 64), QVideoFrameFormat.PixelFormat.Format_RGBA8888)
+    sender.setVideoFrame(QVideoFrame(fmt))
+    queued.assert_not_called()
+    qapp.processEvents()
+    queued.assert_called_once()
+    queued.reset_mock()
+    sender.setVideoFrame(QVideoFrame(fmt))
+    va._retire_video_frame_delivery()
+    qapp.processEvents()
+    queued.assert_not_called()
+
+
+def test_native_renderer_initialization_failure_notifies_owner(qapp, mocker):
+    from PySide6.QtTest import QSignalSpy
+    from iPhoto.gui.ui.widgets import video_renderer_widget as module
+    renderer = VideoRendererWidget()
+    mocker.patch.object(renderer, "rhi", return_value=object())
+    mocker.patch.object(module, "_load_shader", side_effect=RuntimeError("missing shader"))
+    failed = QSignalSpy(renderer.renderFailed)
+    renderer.initialize(mocker.Mock())
+    assert failed.count() == 1 and not renderer._initialized
+    renderer.close()
+
+
+class _PreparedPlayer(QObject):
+    verified = Signal(bool)
+
+    def __init__(self, loaded):
+        super().__init__()
+        self.player = _FakeMediaPlayer()
+        self.player._media_status = (QMediaPlayer.MediaStatus.LoadedMedia if loaded
+                                     else QMediaPlayer.MediaStatus.LoadingMedia)
+        self.player._duration = 3000
+        self.player.videoTracks = lambda: [1]
+        self.player.audioTracks = lambda: [1]
+        self.player.activeAudioTrack = lambda: self.player.active_audio_track
+        self.player.isSeekable = lambda: True
+        self.sink = _FakeVideoSink()
+        self.player.setVideoOutput(self.sink)
+        self.cancelled = Mock()
+        self.owner = Mock(busy=False)
+        self.verify = Mock()
+        self.started = self.loaded = time.perf_counter()
+
+
+@pytest.mark.parametrize("scope", ["detail", "long_press_preview"])
+@pytest.mark.parametrize("loaded", [True, False])
+def test_adopted_player_waits_for_current_revision_before_trim_and_play(qapp, scope, loaded):
+    from iPhoto.domain.video_metadata import VideoOpenPolicy
+
+    area = VideoArea(profile_scope=scope)
+    old = area._player
+    pair = _PreparedPlayer(loaded)
+    area.begin_load(Path("/fake/late.mov"), 17, defer_source=True)
+    assert area.open_pending_source(17, VideoOpenPolicy(3000, True), preloaded=pair)
+    assert area._player is pair.player and area._video_sink is pair.sink
+    assert old._audio_output is None and pair.player._audio_output is area._audio_output
+    assert not old.mediaStatusChanged._callbacks
+    area.commit_presentation(VideoPresentationState(17, {}, (1000, 2500), False, 0, 64, 64, False))
+    preview = scope == "long_press_preview"
+    if preview:
+        area.prepare_preview_frame()
+    else:
+        area.play()
+    if not loaded:
+        pair.verify.assert_not_called()
+        pair.player._media_status = QMediaPlayer.MediaStatus.LoadedMedia
+        pair.player.mediaStatusChanged.emit(pair.player._media_status)
+    pair.verify.assert_called_once()
+    assert pair.player.position() == 0 and not area.is_playing()
+    pair.verified.emit(True)
+    qapp.processEvents()
+    assert pair.player.position() == 1000 and area.is_playing() == preview
+    assert pair.player.active_audio_track == (-1 if preview else 0)
+    assert not pair.player.source_probe_sizes
+    area.stop()
+
+
+def test_preloaded_revision_mismatch_never_decodes_or_replays_audio(qapp):
+    from iPhoto.domain.video_metadata import VideoOpenPolicy
+
+    area = VideoArea()
+    pair = _PreparedPlayer(True)
+    retries = []
+    area.fastOpenRetryRequested.connect(lambda *args: retries.append(args))
+    area.begin_load(Path("/fake/late.mov"), 17, defer_source=True)
+    area.open_pending_source(17, VideoOpenPolicy(3000, True), preloaded=pair)
+    area.commit_presentation(VideoPresentationState(17, {}, (1000, 2500), False, 0, 64, 64, False))
+    area.play()
+    pair.verified.emit(False)
+    qapp.processEvents()
+    area._fast_open_timeout()
+    qapp.processEvents()
+    assert retries == [(17, "preload_changed")]
+    assert pair.player.position() == 0 and not area.is_playing()
+    area.stop()
+
+
+def test_edit_timeline_info_is_bound_to_committed_source_and_full_duration(qapp):
+    area = VideoArea()
+    path = Path("/fake/portrait.mov")
+    area.begin_load(path, 7)
+    area._player.metaData = Mock()
+    area._player.metaData.return_value.value.return_value = 59.94
+    area._player._duration = 5000
+    assert area.edit_timeline_info(path) == (None, 0.0, QSizeF())
+    area.commit_presentation(VideoPresentationState(7, {}, (1000, 3000), False, 90, 960, 540, False))
+    assert area.edit_timeline_info(path) == (5.0, 59.94, QSizeF(540, 960))
+    assert area.edit_timeline_info(path.with_name("other.mov")) == (None, 0.0, QSizeF())
+    area.stop()
+    assert area.edit_timeline_info(path) == (None, 0.0, QSizeF())
+
+
+def test_short_click_detaches_only_stopped_loading_preview(qapp):
+    area = VideoArea(profile_scope="long_press_preview")
+    area.begin_load(Path("/fake/loading.mov"), 17, early_preview=True)
+    old, sink, audio = area._player, area._video_sink, area._audio_output
+    assert area.take_loading_preview_player(area) is None
+    old._media_status = QMediaPlayer.MediaStatus.LoadingMedia
+    owner = QObject()
+    assert area.take_loading_preview_player(owner) is old
+    area.stop()
+    assert old._audio_output is None and old._video_output is sink
+    assert not old._source.isEmpty()
+    assert not old.mediaStatusChanged._callbacks and not sink.videoFrameChanged._callbacks
+    assert not area.has_video()
+    area.complete_runtime()
+    assert area._player is not old and area._video_sink is not sink
+    assert area._player._audio_output is audio
+    area.begin_load(Path("/fake/new.mov"), 18)
+    old.mediaStatusChanged.emit(QMediaPlayer.MediaStatus.LoadedMedia)
+    assert area.current_source() == Path("/fake/new.mov") and not area.is_playing()
+    area.stop()
+
+
+def test_loading_adoption_cancel_returns_pair_for_nonblocking_retirement(qapp):
+    from iPhoto.domain.video_metadata import VideoOpenPolicy
+
+    area = VideoArea()
+    pair = _PreparedPlayer(False)
+    area.begin_load(Path("/fake/late.mov"), 17, defer_source=True)
+    area.open_pending_source(17, VideoOpenPolicy(3000, True), preloaded=pair)
+    area.stop()
+    pair.owner.retire.assert_called_once_with(pair)
+    assert not pair.player.source_probe_sizes and pair.player._audio_output is None
+    assert area._player is not pair.player
+    pair.verified.emit(True)
+    qapp.processEvents()
+    assert not area.is_playing() and not area._fast_open_timer.isActive()
+
+
+def _open_trial(area, *, trim=None, audio=True, duration=3000):
+    from iPhoto.domain.video_metadata import VideoOpenPolicy
+
+    area.begin_load(Path("/fake/late.mov"), 17, defer_source=True)
+    assert area._player.source_probe_sizes == []
+    player = area._player
+    player.videoTracks = lambda: [1]
+    player.audioTracks = lambda: [1] if audio else []
+    player.activeAudioTrack = lambda: player.active_audio_track
+    player.isSeekable = lambda: True
+    area.open_pending_source(16)
+    area.open_pending_source(17, VideoOpenPolicy(3000, True))
+    area.open_pending_source(17)
+    assert player.source_probe_sizes == [65536]
+    area.commit_presentation(VideoPresentationState(17, {}, trim, False, 0, 64, 64, False))
+    if area._profile_scope == "long_press_preview":
+        area.prepare_preview_frame()
+    else:
+        area.play()
+    player._duration = duration
+    player._media_status = QMediaPlayer.MediaStatus.LoadedMedia
+    area._on_media_status_changed(player._media_status)
+
+
+@pytest.mark.parametrize("scope", ["detail", "long_press_preview"])
+@pytest.mark.parametrize("trim", [None, (1000, 2500)])
+def test_fast_open_waits_for_tracks_and_seeks_once(qapp, mocker, scope, trim):
+    area = VideoArea(profile_scope=scope)
+    seeks = mocker.patch.object(area._player, "setPosition", wraps=area._player.setPosition)
+    _open_trial(area, trim=trim)
+    assert [call.args[0] for call in seeks.call_args_list] == ([] if trim is None else [1000])
+    assert area._player.active_audio_track == (-1 if scope == "long_press_preview" else 0)
+    assert area.is_playing() == (scope == "long_press_preview")
+    fmt = QVideoFrameFormat(QSize(64, 64), QVideoFrameFormat.PixelFormat.Format_RGBA8888)
+    frame = QVideoFrame(fmt)
+    if trim:
+        frame.setStartTime(300000)
+        frame.setEndTime(333000)
+        area._queue_video_frame(frame)
+        assert area._pending_video_frame is None
+    frame.setStartTime(990000 if trim else 0)
+    frame.setEndTime(1023000 if trim else 33000)
+    area._queue_video_frame(frame)
+    assert area.is_playing() == (scope == "detail")
+    assert area._open_policy is None and not area._fast_open_timer.isActive()
+    area.stop()
+
+
+@pytest.mark.parametrize("failure", ["missing_track", "timeline_mismatch", "load_error", "first_valid_frame_timeout"])
+def test_fast_detail_error_requests_one_retry_before_audio(qapp, failure):
+    area = VideoArea()
+    retries, errors = [], []
+    area.fastOpenRetryRequested.connect(lambda *args: retries.append(args))
+    area.mediaLoadFailed.connect(lambda *args: errors.append(args))
+    _open_trial(area, audio=failure != "missing_track", duration=1000 if failure == "timeline_mismatch" else 3000)
+    if failure == "first_valid_frame_timeout":
+        area._fast_open_timeout()
+    area._on_error_occurred(None, "failed")
+    area._fast_open_timeout()
+    assert not area.is_playing()
+    qapp.processEvents()
+    assert not errors and retries == [(17, failure)]
+    area.stop()
+    area.begin_load(Path("/fake/late.mov"), 17)
+    assert area._player.source_probe_sizes[-1] == -1
+    area._on_error_occurred(None, "default failed")
+    assert errors == [(Path("/fake/late.mov"), "default failed")]
+    area.stop()
+
+
+def test_fast_detail_retry_discarded_after_cancellation(qapp):
+    area = VideoArea()
+    retries = []
+    area.fastOpenRetryRequested.connect(lambda *args: retries.append(args))
+    _open_trial(area, audio=False)
+    area.stop()
+    qapp.processEvents()
+    assert not retries
+
+
+@pytest.mark.parametrize("trim", [None, (0, 2500), (1000, 2500)])
+def test_default_detail_profiles_only_the_first_eligible_frame_per_load(qapp, mocker, trim):
+    area = VideoArea()
+    emit = mocker.patch.object(video_area_module, "emit_detail_event")
+    frame = QVideoFrame(QVideoFrameFormat(QSize(64, 64), QVideoFrameFormat.PixelFormat.Format_RGBA8888))
+    for generation in (17, 18):
+        media = area.begin_load(Path("/fake/default.mp4"), generation)
+        area.commit_presentation(VideoPresentationState(generation, {}, trim, False, 0, 64, 64, False))
+        emit.reset_mock()
+        area._queue_video_frame(frame, generation=media - 1)
+        area._queue_video_frame(QVideoFrame())
+        frame.setStartTime(0)
+        frame.setEndTime(33000)
+        if trim and trim[0]:
+            area._queue_video_frame(frame)
+            frame.setStartTime(990000)
+            frame.setEndTime(1023000)
+        emit.assert_not_called()
+        area._queue_video_frame(frame)
+        area._queue_video_frame(frame)
+        emit.assert_called_once_with(
+            "first_valid_frame_decoded", generation=generation,
+            pts_us=frame.startTime(), media_generation=media,
+        )
+    area.stop()
+
+
+def test_default_detail_retry_waits_for_loaded_before_trim_seek(qapp, mocker):
+    area = VideoArea()
+    player = area._player
+    seeks = mocker.patch.object(player, "setPosition", wraps=player.setPosition)
+    area.begin_load(Path("/fake/edited.mov"), 9)
+    player._media_status = QMediaPlayer.MediaStatus.LoadingMedia
+    area.commit_presentation(VideoPresentationState(9, {}, (5700, 20000), False, 0, 64, 64, False))
+    area.play()
+    seeks.assert_not_called()
+    assert not area.is_playing()
+    player._media_status = QMediaPlayer.MediaStatus.LoadedMedia
+    area._on_media_status_changed(player._media_status)
+    seeks.assert_called_once_with(5700)
+    assert area.is_playing()
+    frame = QVideoFrame(QVideoFrameFormat(QSize(64, 64), QVideoFrameFormat.PixelFormat.Format_RGBA8888))
+    frame.setStartTime(0)
+    frame.setEndTime(16683)
+    area._queue_video_frame(frame)
+    assert area._pending_video_frame is None
+    frame.setStartTime(5689017)
+    frame.setEndTime(5705700)
+    area._queue_video_frame(frame)
+    assert area._pending_video_frame.startTime() == 5689017
+    area.stop()

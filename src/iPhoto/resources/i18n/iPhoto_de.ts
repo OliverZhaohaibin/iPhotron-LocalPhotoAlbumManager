@@ -2445,4 +2445,11 @@ Wählen Sie ein Kachelverzeichnis aus, um zurück zum alten Backend zu wechseln.
             <translation>Anheftung behalten</translation>
         </message>
     </context>
+    <context>
+        <name>PreviewWindow</name>
+        <message>
+            <source>Video preview is unavailable.</source>
+            <translation>Die Videovorschau ist nicht verfügbar.</translation>
+        </message>
+    </context>
 </TS>

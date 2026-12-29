@@ -10,7 +10,7 @@ import pytest
 pytest.importorskip("PySide6", reason="PySide6 is required for edit coordinator tests", exc_type=ImportError)
 pytest.importorskip("PySide6.QtWidgets", reason="Qt widgets not available", exc_type=ImportError)
 
-from PySide6.QtCore import QObject
+from PySide6.QtCore import QObject, QSizeF
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication, QSlider
 
@@ -387,6 +387,7 @@ def test_leave_edit_mode_can_emit_edit_done_restore_reason() -> None:
 
 def test_queue_video_trim_thumbnails_accepts_missing_duration() -> None:
     coordinator = EditCoordinator.__new__(EditCoordinator)
+    coordinator._video_display_size = QSizeF()
     trim_bar = Mock()
     trim_bar.thumbnail_view_width.return_value = 0
     coordinator._ui = SimpleNamespace(video_trim_bar=trim_bar)
@@ -415,9 +416,6 @@ def test_queue_video_trim_thumbnails_accepts_missing_duration() -> None:
     ) as worker_cls, patch(
         "iPhoto.gui.coordinators.edit_coordinator.QThreadPool.globalInstance",
         return_value=pool,
-    ), patch(
-        "iPhoto.gui.coordinators.edit_coordinator.probe_video_rotation",
-        return_value=(0, 0, 0),
     ):
         EditCoordinator._queue_video_trim_thumbnails(coordinator, None)
 
@@ -430,7 +428,7 @@ def test_queue_video_trim_thumbnails_accepts_missing_duration() -> None:
         count=10,
     )
     assert coordinator._video_trim_diag[1]["duration_sec"] is None
-    trim_bar.clear.assert_called_once_with()
+    trim_bar.set_thumbnails.assert_called_once_with(())
     pool.start.assert_called_once_with(worker_instance, -1)
 
 
@@ -506,32 +504,63 @@ def test_estimate_video_trim_thumbnail_request_scales_for_portrait_video() -> No
     trim_bar.thumbnail_view_width.return_value = 1000
     coordinator._ui = SimpleNamespace(video_trim_bar=trim_bar)
 
-    with patch(
-        "iPhoto.gui.coordinators.edit_coordinator.probe_video_rotation",
-        return_value=(0, 540, 960),
-    ):
-        width, count = EditCoordinator._estimate_video_trim_thumbnail_request(
-            coordinator,
-            Path("/fake/video.mp4"),
-        )
+    coordinator._video_display_size = QSizeF(540, 960)
+    width, count = coordinator._estimate_video_trim_thumbnail_request()
 
     assert width == 1000
     assert count == 45
 
 
-def test_probe_video_frame_step_ms_uses_metadata_frame_rate() -> None:
+def test_late_edit_frame_updates_portrait_timeline_only_for_bound_source() -> None:
     coordinator = EditCoordinator.__new__(EditCoordinator)
+    coordinator._session = Mock()
+    coordinator._ui = Mock()
+    area = coordinator._ui.video_area
+    coordinator._current_source = Path("/fake/video.mp4")
+    coordinator._video_display_size = QSizeF()
+    coordinator._video_thumbnail_generation = 3
+    coordinator._video_trim_diag = {3: {"requested_count": 10}}
+    coordinator._pending_video_duration_sec = 5.0
+    coordinator._queue_video_trim_thumbnails = Mock()
+    coordinator._ui.video_trim_bar.thumbnail_view_width.return_value = 1000
+    area.edit_timeline_info.return_value = (5.0, 59.94, QSizeF(540, 960))
+    area.current_source.return_value = Path("/fake/other.mov")
+    coordinator._handle_video_edit_frame(1)
+    area.edit_timeline_info.assert_not_called()
+    area.current_source.return_value = coordinator._current_source
+    coordinator._handle_video_edit_frame(2)
+    assert coordinator._video_frame_step_ms == 17
+    coordinator._queue_video_trim_thumbnails.assert_called_once_with(5.0)
 
-    with patch(
-        "iPhoto.gui.coordinators.edit_coordinator.read_video_meta",
-        return_value={"frame_rate": 59.94},
+
+@pytest.mark.parametrize("playing", [True, False])
+def test_late_edit_frame_refills_thumbnails_without_resetting_transport(qapp, playing) -> None:
+    from iPhoto.gui.ui.widgets.video_trim_bar import VideoTrimBar
+
+    coordinator = EditCoordinator.__new__(EditCoordinator)
+    bar = VideoTrimBar()
+    area = Mock()
+    coordinator._ui = SimpleNamespace(video_area=area, video_trim_bar=bar)
+    coordinator._session = Mock()
+    coordinator._current_source = Path("/fake/video.mp4")
+    coordinator._video_display_size = QSizeF()
+    coordinator._video_thumbnail_generation = 1
+    coordinator._video_trim_diag = {1: {"requested_count": 10}}
+    coordinator._pending_video_duration_sec = 5.0
+    coordinator._emit_video_trim_diag = Mock()
+    area.current_source.return_value = coordinator._current_source
+    area.edit_timeline_info.return_value = (5.0, 59.94, QSizeF(540, 960))
+    coordinator._handle_video_playback_state_changed(playing)
+    bar.set_trim_ratios(0.2, 0.8)
+    with (
+        patch.object(bar, "thumbnail_view_width", return_value=1000),
+        patch("iPhoto.gui.coordinators.edit_coordinator.QThreadPool.globalInstance") as pool,
     ):
-        step_ms = EditCoordinator._probe_video_frame_step_ms(
-            coordinator,
-            Path("/fake/video.mp4"),
-        )
-
-    assert step_ms == 17
+        coordinator._handle_video_edit_frame(2)
+    pool.return_value.start.assert_called_once()
+    assert coordinator._video_trim_diag[2]["requested_count"] == 45
+    assert bar.is_playing() is playing
+    assert bar.trim_ratios() == (0.2, 0.8)
 
 
 def test_start_video_edit_load_sets_trim_before_queueing_thumbnails() -> None:
@@ -552,8 +581,7 @@ def test_start_video_edit_load_sets_trim_before_queueing_thumbnails() -> None:
         set_values=Mock(),
     )
     coordinator._emit_video_trim_diag = Mock()
-    coordinator._probe_video_frame_step_ms = Mock(return_value=17)
-    coordinator._probe_video_duration_sec = Mock(return_value=5.0)
+    video_area.edit_timeline_info.return_value = (5.0, 59.94, QSizeF(540, 960))
     coordinator._resolve_session_adjustments = Mock(return_value={})
     coordinator._queue_video_trim_thumbnails = Mock(
         side_effect=lambda duration: order.append(("queue", duration))
@@ -563,7 +591,13 @@ def test_start_video_edit_load_sets_trim_before_queueing_thumbnails() -> None:
     coordinator._video_color_stats = None
     coordinator._pending_video_duration_sec = None
 
-    EditCoordinator._start_video_edit_load(coordinator, Path("/fake/video.mp4"))
+    with patch("iPhoto.utils.ffmpeg.probe_video_metadata") as probe, patch(
+        "iPhoto.io.metadata.probe_media"
+    ) as read_media:
+        EditCoordinator._start_video_edit_load(coordinator, Path("/fake/video.mp4"))
+    probe.assert_not_called()
+    read_media.assert_not_called()
+    assert coordinator._video_frame_step_ms == 17
 
     video_area.present_video.assert_called_once_with(
         Path("/fake/video.mp4"),

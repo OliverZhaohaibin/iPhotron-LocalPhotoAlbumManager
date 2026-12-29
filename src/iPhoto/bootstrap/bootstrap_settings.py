@@ -17,7 +17,11 @@ def bootstrap_settings_path() -> Path:
         and os.environ.get("IPHOTO_STARTUP_PROFILE", "").strip().lower()
         in {"1", "true", "yes", "on"}
     )
-    if benchmark_mode and benchmark_override:
+    media_benchmark = any(
+        os.environ.get(key, "").strip()
+        for key in ("IPHOTO_PREVIEW_BENCHMARK_PLAN", "IPHOTO_DETAIL_BENCHMARK_PLAN")
+    )
+    if (benchmark_mode or media_benchmark) and benchmark_override:
         return Path(benchmark_override).expanduser()
     if os.name == "nt":
         base = os.environ.get("APPDATA")

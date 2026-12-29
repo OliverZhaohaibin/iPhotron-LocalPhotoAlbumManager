@@ -18,6 +18,7 @@ from iPhoto.domain.recognition_edits import (
     RecognitionEditStatus,
 )
 from iPhoto.application.ports import LocationWriteJobRecord
+from iPhoto.errors import AssetNotFoundError
 from iPhoto.gui.coordinators import playback_coordinator as playback_coordinator_module
 from iPhoto.gui.coordinators.playback_coordinator import PlaybackCoordinator
 from iPhoto.gui.detail_pipeline import (
@@ -957,7 +958,9 @@ def test_twenty_rapid_rotations_accumulate_modulo_four_without_reload() -> None:
     assert coordinator._player_view.apply_committed_adjustments.call_count == 20
 
 
-def test_render_presentation_uses_viewmodel_video_state() -> None:
+@pytest.mark.parametrize("fast_open,ordinary", [(True, True), (True, False), (False, False)])
+def test_render_presentation_uses_viewmodel_video_state(monkeypatch, fast_open, ordinary) -> None:
+    monkeypatch.setattr(playback_coordinator_module, "fast_open_enabled", lambda _: fast_open)
     coordinator = PlaybackCoordinator.__new__(PlaybackCoordinator)
     video_area = Mock(begin_load=Mock(), play=Mock(), reset_zoom=Mock())
     coordinator._player_view = Mock(
@@ -977,12 +980,14 @@ def test_render_presentation_uses_viewmodel_video_state() -> None:
     coordinator._info_panel = None
     coordinator._clear_play_profile = Mock()
     coordinator._schedule_video_preparation = Mock()
+    coordinator._active_async_token = SimpleNamespace(source_revision=("mtime", 12, 4))
+    coordinator._normal_video_hints = {(Path("/fake/video.mp4"), ("mtime", 12, 4)): None} if ordinary else {}
 
     presentation = _make_presentation()
 
     PlaybackCoordinator._render_presentation(coordinator, presentation)
 
-    video_area.begin_load.assert_called_once_with(Path("/fake/video.mp4"), 1)
+    video_area.begin_load.assert_called_once_with(Path("/fake/video.mp4"), 1, defer_source=fast_open and not ordinary)
     coordinator._schedule_video_preparation.assert_called_once_with(presentation)
     coordinator._player_view.begin_video_transition.assert_called_once_with(
         1,
@@ -1087,7 +1092,7 @@ def test_render_presentation_stops_video_area_before_showing_still() -> None:
 
 def test_still_edit_enables_only_after_surface_is_presented() -> None:
     coordinator = PlaybackCoordinator.__new__(PlaybackCoordinator)
-    still = Path("/fake/photo.jpg")
+    still = Path("/fake/photo.jpg").absolute()
     presentation = _make_presentation(path=str(still), is_video=False)
     transaction = PlaybackCoordinator._transaction_for_presentation(presentation)
     lifecycle = DetailRenderCoordinator()
@@ -1114,7 +1119,7 @@ def test_still_edit_enables_only_after_surface_is_presented() -> None:
 
 def test_still_loading_failure_marks_transaction_terminal_and_disables_edit() -> None:
     coordinator = PlaybackCoordinator.__new__(PlaybackCoordinator)
-    still = Path("/fake/photo.jpg")
+    still = Path("/fake/photo.jpg").absolute()
     presentation = _make_presentation(path=str(still), is_video=False)
     transaction = PlaybackCoordinator._transaction_for_presentation(presentation)
     lifecycle = DetailRenderCoordinator()
@@ -1138,8 +1143,8 @@ def test_still_loading_failure_marks_transaction_terminal_and_disables_edit() ->
 
 def test_live_photo_fallback_reuses_the_asset_identity() -> None:
     coordinator = PlaybackCoordinator.__new__(PlaybackCoordinator)
-    still = Path("/fake/photo.heic")
-    motion = Path("/fake/photo.mov")
+    still = Path("/fake/photo.heic").absolute()
+    motion = Path("/fake/photo.mov").absolute()
     coordinator._detail_request_generation = 7
     coordinator._active_live_motion = motion
     coordinator._active_live_still = still
@@ -1214,8 +1219,8 @@ def test_live_photo_finish_rejects_previous_replay_of_same_motion() -> None:
 
 def test_live_photo_motion_preparation_failure_restores_pending_still() -> None:
     coordinator = PlaybackCoordinator.__new__(PlaybackCoordinator)
-    still = Path("/fake/photo.heic")
-    motion = Path("/fake/photo.mov")
+    still = Path("/fake/photo.heic").absolute()
+    motion = Path("/fake/photo.mov").absolute()
     transaction = DetailRenderTransaction(
         generation=7,
         asset_id="asset-1",
@@ -1297,7 +1302,13 @@ def test_live_photo_motion_preparation_failure_restores_pending_still() -> None:
     coordinator._prefetch_neighbor_stills.assert_called_once_with(0)
 
 
-def test_regular_video_preparation_failure_remains_terminal() -> None:
+@pytest.mark.parametrize(("error", "pending", "repair"), [
+    (RuntimeError("broken video metadata"), True, False),
+    (FileNotFoundError("missing sidecar"), True, False),
+    (AssetNotFoundError("missing video"), True, True),
+    (AssetNotFoundError("missing while Qt is loading"), False, True),
+])
+def test_regular_video_preparation_failure_remains_terminal(error, pending, repair) -> None:
     coordinator = PlaybackCoordinator.__new__(PlaybackCoordinator)
     video = Path("/fake/video.mov")
     transaction = DetailRenderTransaction(
@@ -1326,11 +1337,16 @@ def test_regular_video_preparation_failure_remains_terminal() -> None:
         show_placeholder=Mock(),
     )
 
-    PlaybackCoordinator._on_video_preparation_failed(
-        coordinator,
-        token,
-        RuntimeError("broken video metadata"),
-    )
+    area = coordinator._player_view.video_area
+    area.source_pending = pending
+    area.load_failure_reported = False
+    area.current_source.return_value = token.source_path
+    PlaybackCoordinator._on_video_preparation_failed(coordinator, token, error)
+    PlaybackCoordinator._on_video_preparation_failed(coordinator, token, error)
+    if repair:
+        area.mediaLoadFailed.emit.assert_called_once_with(token.source_path, str(error))
+    else:
+        area.mediaLoadFailed.emit.assert_not_called()
 
     assert coordinator._pending_video_token is None
     assert lifecycle.snapshot is not None
@@ -1458,8 +1474,8 @@ def test_live_photo_motion_to_still_runs_overlay_and_prefetch(
     has_pending_still: bool,
 ) -> None:
     coordinator = PlaybackCoordinator.__new__(PlaybackCoordinator)
-    still = Path("/fake/photo.heic")
-    motion = Path("/fake/photo.mov")
+    still = Path("/fake/photo.heic").absolute()
+    motion = Path("/fake/photo.mov").absolute()
     transaction = DetailRenderTransaction(
         generation=7,
         asset_id="asset-1",
@@ -1521,8 +1537,8 @@ def test_live_photo_second_replay_restores_overlay_without_reopening_transaction
     qapp,
 ) -> None:
     coordinator = PlaybackCoordinator.__new__(PlaybackCoordinator)
-    still = Path("/fake/photo.heic")
-    motion = Path("/fake/photo.mov")
+    still = Path("/fake/photo.heic").absolute()
+    motion = Path("/fake/photo.mov").absolute()
     transaction = DetailRenderTransaction(
         generation=7,
         asset_id="asset-1",
@@ -1600,8 +1616,8 @@ def test_live_photo_second_replay_restores_overlay_without_reopening_transaction
 
 def test_live_photo_replay_preparation_failure_restores_overlay() -> None:
     coordinator = PlaybackCoordinator.__new__(PlaybackCoordinator)
-    still = Path("/fake/photo.heic")
-    motion = Path("/fake/photo.mov")
+    still = Path("/fake/photo.heic").absolute()
+    motion = Path("/fake/photo.mov").absolute()
     transaction = DetailRenderTransaction(
         generation=7,
         asset_id="asset-1",
@@ -1713,7 +1729,7 @@ def test_old_video_preparation_result_is_rejected_after_rebind() -> None:
 
 
 def test_current_video_preparation_token_commits_result() -> None:
-    path = Path("/shared/video.mov")
+    path = Path("/shared/video.mov").absolute()
     identity = AssetSourceIdentity.create(path, size_bytes=10, source_mtime_ns=11)
     token = PlaybackAsyncToken.create(
         library_epoch=2,
@@ -1797,7 +1813,7 @@ def test_old_deferred_geocode_result_is_rejected_after_rebind() -> None:
 
 
 def test_current_deferred_geocode_token_updates_current_header() -> None:
-    path = Path("/shared/photo.jpg")
+    path = Path("/shared/photo.jpg").absolute()
     identity = AssetSourceIdentity.create(path, size_bytes=10, source_mtime_ns=11)
     token = PlaybackAsyncToken.create(
         library_epoch=2,
@@ -3690,3 +3706,48 @@ def test_handle_manual_face_error_removes_pending_info_panel_face() -> None:
     assert coordinator._pending_manual_face_annotations == {}
     coordinator._face_name_overlay.set_manual_face_busy.assert_called_once_with(False)
     coordinator._face_name_overlay.show_manual_error.assert_called_once_with("No face detected")
+
+
+def test_detail_fast_open_failure_retires_and_rechecks_in_same_transaction(tmp_path, monkeypatch):
+    from iPhoto.application.services.video_preparation_service import PreparedVideo
+    from iPhoto.domain.video_metadata import FileRevision, VideoMetadata, VideoOpenPolicy
+    from iPhoto.gui import video_open
+
+    path = tmp_path / "late.mov"
+    revision = FileRevision(123, 123, 456, 1, 2)
+    identity = AssetSourceIdentity.create(path)
+    token = PlaybackAsyncToken.create(library_epoch=1, asset_generation=3, asset_id="a", source_identity=identity)
+    prepared = PreparedVideo(
+        "a", path, path, 123, 123, VideoMetadata(0, 100, 100), {}, None, False, False,
+        source_revision=revision, open_policy=VideoOpenPolicy(3000, True),
+    )
+    coordinator = PlaybackCoordinator.__new__(PlaybackCoordinator)
+    coordinator._normal_video_hints = {}
+    coordinator._current_presentation = _make_presentation(path=str(path), asset_id="a", request_generation=9)
+    coordinator._detail_request_generation = 9
+    coordinator._active_async_token = coordinator._pending_video_token = token
+    coordinator._library_epoch = 1
+    coordinator._library_epoch_getter = lambda: 1
+    coordinator._active_live_motion = None
+    coordinator._detail_render_transaction = DetailRenderTransaction(9, "a", "video", identity)
+    coordinator._player_view = Mock()
+    coordinator._schedule_video_preparation = Mock()
+    area = coordinator._player_view.video_area
+    state = VideoPresentationState(9, {}, None, False, 0, 100, 100, False)
+    key = video_open.probe_key(path, revision)
+    try:
+        coordinator._on_video_preparation_ready(token, state, prepared)
+        area.open_pending_source.assert_called_once_with(9, prepared.open_policy)
+        coordinator._retry_fast_video(8, "stale")
+        area.stop.assert_not_called()
+        coordinator._retry_fast_video(9, "missing_track")
+        area.stop.assert_called_once()
+        area.begin_load.assert_called_once_with(path, 9, defer_source=True)
+        coordinator._schedule_video_preparation.assert_called_once_with(coordinator._current_presentation, retry=prepared)
+        assert key in video_open.probe_failures
+        coordinator._pending_video_token = token
+        coordinator._on_video_preparation_ready(token, state, prepared)
+        area.open_pending_source.assert_called_with(9, None)
+        assert area.commit_presentation.call_args.args[0].transaction is coordinator._detail_render_transaction
+    finally:
+        video_open.probe_failures.pop(key, None)

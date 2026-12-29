@@ -1624,11 +1624,7 @@ class AssetRepository:
     ) -> dict[Path, tuple[str, int]] | None:
         """Return only the requested identities and their ranks at a known order."""
 
-        by_rel = {
-            path.relative_to(self.library_root).as_posix()
-            if path.is_relative_to(self.library_root) else self._library_relative_path(path): path
-            for path in paths
-        }
+        by_rel = {self._library_relative_path(path): path for path in paths}
         with self._collection_snapshot() as (conn, _revision, cache):
             if cache.order_revision != order_revision:
                 return None
@@ -2213,22 +2209,27 @@ class AssetRepository:
                 thread=threading.current_thread().name,
             )
 
-    def find_live_partner(self, asset_id: str) -> Dict[str, Any] | None:
-        """Return the row for an asset's Live Photo partner, if indexed."""
+    def find_live_partner(self, asset_id: str, source_path: Path | None = None) -> Dict[str, Any] | None:
+        """Match both the indexed path and content ID when a specific copy is requested."""
 
+        source_filter = "source.id = ?"
+        params = [asset_id]
+        if source_path is not None:
+            source_filter += " AND source.rel = ?"
+            params.append(self._library_relative_path(source_path))
         conn = self._db_manager.get_connection()
         should_close = conn != self._db_manager._conn
         try:
             conn.row_factory = sqlite3.Row
             row = conn.execute(
-                """
+                f"""
                 SELECT partner.*
                 FROM assets AS source
                 JOIN assets AS partner ON partner.rel = source.live_partner_rel
-                WHERE source.id = ?
+                WHERE {source_filter}
                 LIMIT 1
                 """,
-                (asset_id,),
+                params,
             ).fetchone()
             return self._db_row_to_dict(row) if row is not None else None
         finally:
@@ -2549,13 +2550,16 @@ class AssetRepository:
         candidate = Path(path)
         if not candidate.is_absolute():
             return candidate.as_posix()
+        # The index identifies the directory entry. A symlink to a still in
+        # another album can have its own Live Photo partner and Gallery row.
+        if candidate.is_relative_to(self.library_root):
+            return candidate.relative_to(self.library_root).as_posix()
         try:
-            return candidate.resolve().relative_to(self.library_root.resolve()).as_posix()
+            # The library root itself may have been opened through an alias.
+            parent = candidate.parent.resolve().relative_to(self.library_root.resolve())
+            return (parent / candidate.name).as_posix()
         except (OSError, ValueError):
-            try:
-                return candidate.relative_to(self.library_root).as_posix()
-            except ValueError:
-                return candidate.as_posix()
+            return candidate.as_posix()
 
     # Helper methods delegating to standalone functions in row_mapper
     def _insert_rows(

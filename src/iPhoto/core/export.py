@@ -17,11 +17,12 @@ from ..errors import ExternalToolError
 from ..io import sidecar
 from ..media_classifier import VIDEO_EXTENSIONS
 from ..utils import image_loader
-from ..utils.ffmpeg import probe_media, probe_video_rotation
+from ..utils.ffmpeg import probe_media, probe_video_rotation, select_pyav_video_stream
 from .color_resolver import compute_color_statistics
 from .filters.facade import apply_adjustments
 from .geometry import apply_geometry_and_crop
 from .raw_processor import RAW_EXTENSIONS
+from .video_metadata import primary_video_stream
 
 _LOGGER = logging.getLogger(__name__)
 _OPTIONAL_MODULE_UNSET = object()
@@ -122,9 +123,9 @@ def render_video(
 
     try:
         with av_module.open(str(path)) as container:
-            if not container.streams.video:
+            stream = select_pyav_video_stream(container.streams.video)
+            if stream is None:
                 return False
-            stream = container.streams.video[0]
             fps = _probe_frame_rate(probe, stream)
             frame_iterator = _iter_export_frames(
                 container,
@@ -324,20 +325,19 @@ def probe_duration_seconds(metadata: dict) -> float | None:
             if tag_dur is not None and tag_dur > 0.0:
                 return tag_dur
     streams = metadata.get("streams", []) if isinstance(metadata, dict) else []
-    if not isinstance(streams, list):
+    try:
+        stream, _, _ = primary_video_stream(streams, require_geometry=False)
+    except ValueError:
         return None
-    for stream in streams:
-        if not isinstance(stream, dict) or stream.get("codec_type") != "video":
-            continue
-        # stream["duration"] is already expressed in seconds in ffprobe JSON.
-        stream_duration = _coerce_float(stream.get("duration"))
-        if stream_duration is not None and stream_duration > 0.0:
-            return stream_duration
-        # Fallback: duration_ts (timebase units) × time_base.
-        duration_ts = _coerce_float(stream.get("duration_ts"))
-        time_base = _parse_ratio(stream.get("time_base"))
-        if duration_ts is not None and time_base is not None and duration_ts > 0.0 and time_base > 0.0:
-            return duration_ts * time_base
+    # stream["duration"] is already expressed in seconds in ffprobe JSON.
+    stream_duration = _coerce_float(stream.get("duration"))
+    if stream_duration is not None and stream_duration > 0.0:
+        return stream_duration
+    # Fallback: duration_ts (timebase units) × time_base.
+    duration_ts = _coerce_float(stream.get("duration_ts"))
+    time_base = _parse_ratio(stream.get("time_base"))
+    if duration_ts is not None and time_base is not None and duration_ts > 0.0 and time_base > 0.0:
+        return duration_ts * time_base
     return None
 
 
@@ -365,6 +365,8 @@ def _probe_frame_rate(metadata: dict, stream) -> float:
     if isinstance(streams, list):
         for entry in streams:
             if not isinstance(entry, dict) or entry.get("codec_type") != "video":
+                continue
+            if entry.get("index") != stream.index:
                 continue
             for key in ("avg_frame_rate", "r_frame_rate"):
                 rate = _parse_ratio(entry.get(key))

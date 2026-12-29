@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -21,6 +20,7 @@ pytest.importorskip(
 
 from PySide6.QtWidgets import QApplication
 
+from iPhoto.application.use_cases.scan_library import ScanLibraryResult
 from iPhoto.gui.ui.tasks.import_worker import ImportWorker, ImportSignals
 
 
@@ -28,6 +28,7 @@ class FakeScanService:
     def __init__(self, *, fail_incremental: bool = False, fail_pair: bool = False) -> None:
         self.fail_incremental = fail_incremental
         self.fail_pair = fail_pair
+        self.cancelled = False
         self.specific: list[tuple[Path, list[Path]]] = []
         self.paired: list[Path] = []
         self.scanned: list[tuple[Path, bool]] = []
@@ -43,9 +44,9 @@ class FakeScanService:
         if self.fail_pair:
             raise RuntimeError("pair failed")
 
-    def scan_album(self, root: Path, *, persist_chunks: bool):
+    def scan_album(self, root: Path, *, persist_chunks: bool, is_cancelled):
         self.scanned.append((root, persist_chunks))
-        return SimpleNamespace(rows=[{"rel": "photo.jpg"}])
+        return ScanLibraryResult(rows=[{"rel": "photo.jpg"}], cancelled=self.cancelled)
 
     def finalize_scan(self, root: Path, rows: list[dict]) -> None:
         self.finalized.append((root, rows))
@@ -115,9 +116,11 @@ def test_import_worker_prefers_pair_over_rescan(qapp: QApplication, tmp_path: Pa
     assert success is True
 
 
+@pytest.mark.parametrize("cancelled", [False, True])
 def test_import_worker_falls_back_to_full_rescan_after_incremental_failure(
     qapp: QApplication,
     tmp_path: Path,
+    cancelled: bool,
 ) -> None:
     destination = tmp_path / "Album"
     destination.mkdir()
@@ -133,6 +136,7 @@ def test_import_worker_falls_back_to_full_rescan_after_incremental_failure(
     )
 
     scan_service = FakeScanService(fail_incremental=True)
+    scan_service.cancelled = cancelled
     lifecycle_service = FakeLifecycleService()
 
     def copier(src: Path, dst: Path) -> Path:
@@ -153,6 +157,10 @@ def test_import_worker_falls_back_to_full_rescan_after_incremental_failure(
     assert errors == ["Incremental scan failed: chunk failed"]
     assert scan_service.paired == []
     assert scan_service.scanned == [(destination, False)]
+    if cancelled:
+        assert not scan_service.finalized and not lifecycle_service.reconciled
+        assert finished[-1] == (destination, [destination / source.name], False)
+        return
     assert scan_service.finalized == [(destination, [{"rel": "photo.jpg"}])]
     assert lifecycle_service.reconciled == [(destination, [{"rel": "photo.jpg"}])]
     assert finished[-1] == (destination, [destination / source.name], True)

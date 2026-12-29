@@ -345,10 +345,24 @@ class DesktopCoordinatorRuntime(QObject):
         self._filmstrip_delegate = AssetGridDelegate(window.ui.filmstrip_view, filmstrip_mode=True)
         window.ui.filmstrip_view.setItemDelegate(self._filmstrip_delegate)
 
+        from iPhoto.gui.windows_video_preload import WindowsVideoPreload, preload_enabled
+
+        self._video_preload = None
+        if preload_enabled():
+            self._video_preload = WindowsVideoPreload(
+                self, session=self._active_session, epoch=self._context_library_epoch,
+                writing=self._playback._is_location_video_write_inflight,
+            )
+            self._video_preload.bind(window.ui.grid_view)
+            self._playback.set_video_preload(self._video_preload)
         self._preview_controller = PreviewController(
+            video_preload=self._video_preload,
             edit_service_getter=edit_service_getter,
             preview_window_provider=self._ensure_preview_window,
+            session_getter=self._active_session,
+            library_epoch_getter=self._context_library_epoch,
         )
+        self._preview_controller.previewUnavailable.connect(self._status_bar.show_message)
         self._preview_controller.bind_view(window.ui.grid_view)
 
         self._selection_controller = SelectionController(
@@ -522,9 +536,14 @@ class DesktopCoordinatorRuntime(QObject):
                 location_info.drain()
 
             # 1. Stop UI-owned workers and widgets before their QObject graph is destroyed.
+            preview = getattr(self, "_preview_controller", None)
+            if preview is not None:
+                preview.shutdown()
             self._navigation.shutdown()
             if self._playback:
                 self._playback.shutdown()
+            if getattr(self, "_video_preload", None) is not None:
+                self._video_preload.flush()
 
             recognition = getattr(self, "_recognition", None)
             if recognition is not None:
@@ -850,6 +869,7 @@ class DesktopCoordinatorRuntime(QObject):
             recognition_provider=self._ensure_recognition_coordinator,
             parent=self,
         )
+        self._location_info.write_queue.writeStarted.connect(self._preview_controller.drain_retired_player)
         return self._location_info
 
     def _ensure_recognition_coordinator(self):
@@ -911,6 +931,12 @@ class DesktopCoordinatorRuntime(QObject):
         session_changed = library_epoch != previous_epoch
         self._observed_library_epoch = library_epoch
         if session_changed:
+            if getattr(self, "_video_preload", None) is not None:
+                self._video_preload.cancel()
+            preview = getattr(self, "_preview_controller", None)
+            if preview is not None:
+                preview.cancel_preview()
+                preview.drain_retired_player()
             self._navigation.bind_identity_queries(None)
             recognition_extension = getattr(self, "_recognition_extension", None)
             if recognition_extension is not None:
@@ -1257,6 +1283,7 @@ class DesktopCoordinatorRuntime(QObject):
     def _on_asset_clicked(self, index: QModelIndex):
         if self._selection_controller and self._selection_controller.is_active():
             return
+        self._preview_controller.cancel_preview()
         self._gallery_vm.open_row(index.row())
 
     def _on_favorite_clicked(self, index: QModelIndex):
@@ -1420,17 +1447,18 @@ class DesktopCoordinatorRuntime(QObject):
         """Release preview/player handles before mutating files on disk."""
 
         self._preview_controller.close_preview(False)
+        self._preview_controller.drain_retired_player()
 
         current_path = self._detail_vm.current_asset_path()
-        if current_path is None:
-            return
-
-        current_key = self._normalise_path_key(current_path)
-        selected_keys = {
-            key for key in (self._normalise_path_key(path) for path in paths) if key is not None
-        }
-        if current_key is not None and current_key in selected_keys:
-            self._playback.reset_for_gallery()
+        if current_path is not None:
+            current_key = self._normalise_path_key(current_path)
+            selected_keys = {
+                key for key in (self._normalise_path_key(path) for path in paths) if key is not None
+            }
+            if current_key is not None and current_key in selected_keys:
+                self._playback.reset_for_gallery()
+        if getattr(self, "_video_preload", None) is not None:
+            self._video_preload.flush()
 
     def _normalise_path_key(self, path: Path) -> str | None:
         try:

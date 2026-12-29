@@ -31,7 +31,7 @@ def renderer(mock_gl_funcs):
 
         renderer = GLRenderer(mock_gl_funcs)
         renderer.initialize_resources()
-        return renderer
+        yield renderer
 
 
 def test_each_draw_establishes_fixed_function_state_without_binding_fbo(renderer, mock_gl_funcs):
@@ -237,6 +237,9 @@ def test_initialize_resources_creates_raw_vertex_array_objects(mock_gl_funcs):
         renderer.initialize_resources()
 
         assert renderer._dummy_vao is not None
+        assert renderer._overlay_vao is None
+        assert mock_gl_funcs.glGenVertexArrays.call_count == 1
+        renderer._shader_mgr.ensure_overlay()
         assert renderer._overlay_vao is not None
         assert mock_gl_funcs.glGenVertexArrays.call_count == 2
 
@@ -271,6 +274,7 @@ def test_raw_vertex_array_object_falls_back_when_qt_lacks_generator():
 def test_draw_crop_overlay_faded_hides_border_and_handles(renderer):
     """Faded crop overlay should draw only the four dark mask quads."""
 
+    renderer._shader_mgr.ensure_overlay()
     program = renderer._overlay_program
     program.bind.return_value = True
     colours: list[tuple[float, float, float, float]] = []
@@ -300,6 +304,7 @@ def test_draw_crop_overlay_faded_hides_border_and_handles(renderer):
 def test_draw_crop_overlay_unfaded_draws_border_and_handles(renderer):
     """Unfaded crop overlay should include orange border/handle draws."""
 
+    renderer._shader_mgr.ensure_overlay()
     program = renderer._overlay_program
     program.bind.return_value = True
     colours: list[tuple[float, float, float, float]] = []
@@ -330,6 +335,7 @@ def test_draw_crop_overlay_unfaded_draws_border_and_handles(renderer):
 def test_draw_crop_overlay_border_uses_filled_quads(renderer, mock_gl_funcs):
     """Crop border should render as filled quads so QRhi/OpenGL does not clip GL lines."""
 
+    renderer._shader_mgr.ensure_overlay()
     program = renderer._overlay_program
     program.bind.return_value = True
     mock_gl_funcs.glDrawArrays.reset_mock()
@@ -360,6 +366,7 @@ def test_draw_crop_overlay_uses_dummy_vao_when_overlay_vao_missing(
 ):
     """Raw GL crop overlay should keep drawing when the dedicated overlay VAO is unavailable."""
 
+    renderer._shader_mgr.ensure_overlay()
     program = renderer._overlay_program
     program.bind.return_value = True
     renderer._shader_mgr.overlay_vao = None

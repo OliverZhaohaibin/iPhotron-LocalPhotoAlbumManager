@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 pytest.importorskip("PySide6", reason="PySide6 is required for QRhi renderer tests")
 
-from PySide6.QtCore import QPointF, QSize
-from PySide6.QtGui import QColor, QImage
+from PySide6.QtCore import QByteArray, QPointF, QSize
+from PySide6.QtGui import QColor, QImage, QRhiTexture
+from PySide6.QtMultimedia import QVideoFrame, QVideoFrameFormat
 
+from iPhoto.gui.ui.widgets import rhi_image_renderer
 from iPhoto.gui.ui.widgets.rhi_image_renderer import RhiImageRenderer
 
 
@@ -138,6 +141,59 @@ class _FakeCommandBuffer:
         self.calls.append(("endPass", ()))
 
 
+@pytest.mark.parametrize("format_name", ["Format_NV12", "Format_P010"])
+def test_windows_preview_owns_both_planes_and_updates_bindings_once(monkeypatch, format_name):
+    monkeypatch.setattr(rhi_image_renderer, "sys", SimpleNamespace(platform="win32"))
+    renderer = RhiImageRenderer()
+    renderer._profile_scope = "long_press_preview"
+    renderer._rhi = _FakeTextureRhi()
+    renderer._rebuild_srb = Mock(return_value=True)
+    fmt = QVideoFrameFormat(QSize(8, 4), getattr(QVideoFrameFormat.PixelFormat, format_name))
+    frame = QVideoFrame(fmt)
+    assert frame.map(QVideoFrame.MapMode.WriteOnly)
+    expected = []
+    for plane, height in enumerate((4, 2)):
+        value = bytes([32 + plane]) * (frame.bytesPerLine(plane) * height)
+        frame.bits(plane)[:len(value)] = value
+        expected.append(value)
+    frame.unmap()
+
+    renderer.upload_video_frame(frame)
+    assert frame.map(QVideoFrame.MapMode.WriteOnly)
+    for plane, value in enumerate(expected):
+        frame.bits(plane)[:len(value)] = bytes(len(value))
+    frame.unmap()
+    assert isinstance(renderer._pending_video_planes["y_data"], QByteArray)
+    assert bytes(renderer._pending_video_planes["y_data"]) == expected[0]
+    assert bytes(renderer._pending_video_planes["uv_data"]) == expected[1]
+
+    updates = _FakeResourceUpdateBatch()
+    renderer._flush_pending_texture_uploads(updates)
+    renderer._rebuild_srb.assert_called_once_with()
+    assert [texture for texture, _ in updates.texture_uploads] == [renderer._tex_y, renderer._tex_uv]
+    assert renderer._pending_video_planes is None
+
+
+def test_failed_uv_allocation_keeps_the_bound_plane_pair():
+    renderer = RhiImageRenderer()
+    renderer._tex_y = old_y = _FakeTexture(QSize(2, 2))
+    renderer._tex_uv = old_uv = _FakeTexture(QSize(1, 1))
+    renderer._tex_y_fmt = QRhiTexture.Format.R8
+    renderer._tex_uv_fmt = QRhiTexture.Format.RG8
+    created_y = _FakeTexture(QSize(8, 4))
+    renderer._create_texture = Mock(side_effect=[created_y, RuntimeError("could not allocate UV")])
+    renderer._rebuild_srb = Mock()
+    with pytest.raises(RuntimeError, match="could not allocate UV"):
+        renderer._allocate_video_plane_pair((
+            ("_tex_y", "_tex_y_fmt", QSize(8, 4), QRhiTexture.Format.R16, None),
+            ("_tex_uv", "_tex_uv_fmt", QSize(4, 2), QRhiTexture.Format.RG16, None),
+        ))
+    assert (renderer._tex_y, renderer._tex_uv) == (old_y, old_uv)
+    assert not old_y.destroyed and not old_uv.destroyed
+    assert created_y.destroyed
+    renderer._rebuild_srb.assert_not_called()
+
+
 def test_warming_a_resident_rhi_texture_refreshes_its_lru_position() -> None:
     renderer = RhiImageRenderer()
     renderer._still_textures["stale"] = (object(), 1)
@@ -179,6 +235,28 @@ def test_rhi_tracks_mipmap_availability_per_texture_source() -> None:
     renderer._still_textures.clear()
     renderer.upload_texture(_image())
     assert renderer._texture_uses_mipmaps is True
+
+
+@pytest.mark.parametrize("planar", [False, True])
+def test_preview_close_releases_media_and_preserves_bindable_placeholders(planar):
+    renderer = RhiImageRenderer()
+    rgba_placeholder = renderer._placeholder_texture = _FakeTexture(QSize(2, 2))
+    y_placeholder = renderer._placeholder_y_texture = _FakeTexture(QSize(2, 2))
+    uv_placeholder = renderer._placeholder_uv_texture = _FakeTexture(QSize(1, 1))
+    # A previous RGBA frame can still own storage when the last frame used planes.
+    rgba = renderer._tex_rgba = _FakeTexture()
+    y = renderer._tex_y = _FakeTexture() if planar else y_placeholder
+    uv = renderer._tex_uv = _FakeTexture() if planar else uv_placeholder
+
+    renderer.delete_texture()  # The viewer clears its frame before closing the source.
+    renderer.release_video_textures()
+    renderer.release_video_textures()
+
+    assert rgba.destroyed
+    assert y.destroyed is planar
+    assert uv.destroyed is planar
+    assert not any(texture.destroyed for texture in (rgba_placeholder, y_placeholder, uv_placeholder))
+    assert renderer._tex_rgba is renderer._tex_y is renderer._tex_uv is None
 
 
 def test_rhi_create_failure_never_replaces_active_still_texture() -> None:

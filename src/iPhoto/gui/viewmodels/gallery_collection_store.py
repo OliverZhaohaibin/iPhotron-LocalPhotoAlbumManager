@@ -95,7 +95,7 @@ class GalleryAssetQuerySurface(Protocol):
     def find_row_by_path(self, query: AssetQuery, path: Path) -> Optional[int]:
         """Return a row index for *path* inside *query*."""
 
-    def find_live_partner(self, asset_id: str) -> Optional[dict]:
+    def find_live_partner(self, asset_id: str, source_path: Path) -> Optional[dict]:
         """Return a live partner row for *asset_id*."""
 
 
@@ -468,14 +468,14 @@ class GalleryCollectionStore:
             "pending_moves": len(self._pending_moves),
         }
 
-    def live_partner_for(self, asset_id: str, root: Optional[Path] = None) -> Optional[AssetDTO]:
+    def live_partner_for(self, asset_id: str, source_path: Path) -> Optional[AssetDTO]:
         find_live_partner = getattr(self._asset_query_service, "find_live_partner", None)
         if not callable(find_live_partner):
             return None
-        row = find_live_partner(asset_id)
+        row = find_live_partner(asset_id, source_path)
         if not isinstance(row, dict):
             return None
-        active_root = root or self._library_root
+        active_root = self._library_root
         if active_root is None:
             return None
         rel = row.get("rel")

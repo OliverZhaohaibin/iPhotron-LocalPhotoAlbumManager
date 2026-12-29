@@ -9,6 +9,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
 
+from iPhoto.domain.video_metadata import VideoOpenPolicy
+
 DETAIL_DECODE_LEVELS = (1024, 2048, 3072, 4096)
 
 DetailMediaKind = Literal["image", "video", "live_motion"]
@@ -140,6 +142,7 @@ class DetailRenderTransaction:
     viewport_physical_size: tuple[int, int] = (0, 0)
     device_pixel_ratio: float = 1.0
     reason: DetailTransactionReason = "click"
+    workflow: str = "detail"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "generation", _non_negative_int(self.generation))
@@ -173,6 +176,7 @@ class DetailRenderTransaction:
             viewport_physical_size=viewport_physical_size,
             device_pixel_ratio=device_pixel_ratio,
             reason=self.reason,
+            workflow=self.workflow,
         )
 
 
@@ -379,6 +383,7 @@ class VideoPresentationState:
     raw_height: int
     linux_180_hint: bool
     transaction: DetailRenderTransaction | None = None
+    open_policy: VideoOpenPolicy | None = None
 
     @property
     def generation(self) -> int:

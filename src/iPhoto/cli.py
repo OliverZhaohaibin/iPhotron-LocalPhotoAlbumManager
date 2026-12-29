@@ -82,6 +82,8 @@ def scan(album_dir: Path = typer.Argument(Path.cwd(), exists=True)) -> None:
     try:
         scan_service = _require_scan_service(session)
         result = scan_service.scan_album(album_dir, persist_chunks=False)
+        if result.cancelled:
+            raise typer.Abort()
         scan_service.finalize_scan(album_dir, result.rows)
         _require_lifecycle_service(session).reconcile_missing_scan_rows(
             album_dir,

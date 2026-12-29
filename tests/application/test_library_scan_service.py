@@ -1,17 +1,20 @@
 from __future__ import annotations
 
-import sqlite3
 import json
+import sqlite3
 import time
-from unittest.mock import patch
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
 import iPhoto.bootstrap.library_scan_service as scan_service_module
 from iPhoto.bootstrap.library_scan_service import LibraryScanService
+from iPhoto.bootstrap.library_session import create_headless_library_session
 from iPhoto.cache.index_store import get_global_repository, reset_global_repository
 from iPhoto.config import RECENTLY_DELETED_DIR_NAME
 from iPhoto.utils.hashutils import compute_file_id
@@ -524,6 +527,60 @@ def test_scan_scope_complete_uses_latest_scan_job_status(tmp_path: Path) -> None
     assert service.is_scan_scope_complete(album_root) is False
 
 
+@pytest.mark.parametrize("shutdown", [True, False], ids=["session-shutdown", "caller-cancel"])
+def test_interrupted_rescan_keeps_unseen_rows_and_live_pairs(
+    tmp_path: Path, shutdown: bool,
+) -> None:
+    root = tmp_path.resolve()
+    session = create_headless_library_session(root)
+    scans, repo = session.scans, session.assets
+    rows = [
+        {"rel": "first.jpg", "id": "first"},
+        {"rel": "live.jpg", "id": "still", "is_favorite": True, "live_partner_rel": "live.mov"},
+        {"rel": "live.mov", "id": "motion", "live_role": 1, "live_partner_rel": "live.jpg"},
+    ]
+    for row in rows:
+        (root / row["rel"]).touch()
+    repo.write_rows(rows)
+    rels = [row["rel"] for row in rows]
+    before = repo.get_rows_by_rels(rels)
+    started, resume, cancelled = Event(), Event(), Event()
+
+    def scan(*_args, **_kwargs):
+        yield rows[0]
+        started.set()
+        assert resume.wait(5)
+        yield from rows[1:]
+
+    try:
+        with (
+            patch.object(scans._scanner, "scan", scan),
+            patch.object(scans, "pair_album") as pair,
+            patch.object(scans, "sync_manifest_favorites") as sync,
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            result = pool.submit(
+                scans.rescan_album, root,
+                is_cancelled=cancelled.is_set, sync_manifest_favorites=True,
+            )
+            try:
+                assert started.wait(5)
+                if shutdown:
+                    session.shutdown()
+                else:
+                    cancelled.set()
+            finally:
+                resume.set()
+            assert result.result(timeout=5) == []
+            assert repo.get_rows_by_rels(rels) == before
+            job = repo.latest_scan_job(root=root.as_posix(), scope="library")
+            assert job["status"] == "cancelled"
+            pair.assert_not_called()
+            sync.assert_not_called()
+    finally:
+        session.shutdown()
+
+
 def test_scan_scope_complete_waits_for_finalize_success(tmp_path: Path) -> None:
     library_root = tmp_path / "library"
     library_root.mkdir()
@@ -793,8 +850,9 @@ def test_prepare_album_open_autoscan_uses_shared_scan_and_finalize(tmp_path: Pat
     assert [row["rel"] for row in store.read_all(filter_hidden=False)] == ["a.jpg"]
 
 
-def test_prepare_album_open_autoscan_prunes_stale_hidden_rows(
-    tmp_path: Path,
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_prepare_album_open_only_prunes_stale_hidden_rows_after_complete_autoscan(
+    tmp_path: Path, cancelled: bool,
 ) -> None:
     library_root = tmp_path / "library"
     album_root = library_root / "album"
@@ -811,6 +869,11 @@ def test_prepare_album_open_autoscan_prunes_stale_hidden_rows(
         ]
     )
     service = LibraryScanService(library_root, scanner=_Scanner([]))
+    if cancelled:
+        from iPhoto.application.services.foreground_activity import ForegroundActivity
+
+        service.foreground_activity = ForegroundActivity()
+        service.foreground_activity.close()
 
     result = service.prepare_album_open(
         album_root,
@@ -818,6 +881,10 @@ def test_prepare_album_open_autoscan_prunes_stale_hidden_rows(
         hydrate_index=False,
     )
 
+    if cancelled:
+        assert not result.scanned and result.rows is None
+        assert "album/deleted.mov" in store.get_rows_by_rels(["album/deleted.mov"])
+        return
     assert result.scanned is True
     assert result.rows == []
     assert list(store.read_all(filter_hidden=False)) == []

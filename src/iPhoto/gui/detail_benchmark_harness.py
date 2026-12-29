@@ -1,4 +1,4 @@
-"""Opt-in packaged Detail benchmark driver using production Gallery actions."""
+"""Opt-in Detail benchmark driver using production Gallery actions."""
 
 from __future__ import annotations
 
@@ -25,6 +25,9 @@ class _BenchmarkItem:
     cache_group: str = "preserve"
     scenario: str = "open"
     switch_paths: tuple[Path, ...] = ()
+    hover_ms: int = 0
+    press_ms: int = 65
+    desktop_probe: dict | None = None
 
 
 class PackagedDetailBenchmarkHarness(QObject):
@@ -41,6 +44,7 @@ class PackagedDetailBenchmarkHarness(QObject):
         self._active_final_transaction: tuple[Path, int] | None = None
         self._attempts = 0
         self._completed = 0
+        self._desktop = None
         self._failed = 0
         self._interval_ms = 50
         self._timeout_ms = 30_000
@@ -54,6 +58,7 @@ class PackagedDetailBenchmarkHarness(QObject):
     def start(self) -> None:
         try:
             plan = json.loads(self._plan_path.read_text(encoding="utf-8"))
+            self._desktop_exe = plan.get("desktop_timestamp_exe")
             library_root = Path(plan["library_root"]).expanduser().absolute()
             repetitions = max(1, int(plan.get("repetitions", 30)))
             self._interval_ms = max(0, int(plan.get("interval_ms", 50)))
@@ -64,6 +69,9 @@ class PackagedDetailBenchmarkHarness(QObject):
                     category=str(item.get("category") or "unknown"),
                     cache_group=str(item.get("cache_group") or "preserve").lower(),
                     scenario=str(item.get("scenario") or "open").lower(),
+                    hover_ms=max(0, int(item.get("hover_ms", 0))),
+                    press_ms=max(1, int(item.get("press_ms", 65))),
+                    desktop_probe=item.get("desktop_probe"),
                     switch_paths=tuple(
                         (library_root / str(relative)).absolute()
                         for relative in item.get("switch_paths", ())
@@ -78,12 +86,16 @@ class PackagedDetailBenchmarkHarness(QObject):
             return
 
         self._library_root = library_root
+        if plan.get("mute_output"):
+            # Keep audio decoding and track selection active in unattended runs.
+            self._runtime._playback._player_view.video_area.set_muted(True)
         self._sample_manifest = [
             {
                 "category": sample.category,
                 "suffix": sample.path.suffix.lower(),
                 "cache_group": sample.cache_group,
                 "scenario": sample.scenario,
+                "hover_ms": sample.hover_ms,
             }
             for sample in samples
         ]
@@ -129,11 +141,9 @@ class PackagedDetailBenchmarkHarness(QObject):
                 self._finish("complete", exit_code=0)
             return
         item = self._queue.pop(0)
-        indexed_rows = [
-            self._runtime._gallery_store.row_for_path(path)
-            for path in (item.path, *item.switch_paths)
-        ]
-        if any(row is None or int(row) < 0 for row in indexed_rows):
+        # A scan can publish SQL positions before the visible Gallery window
+        # reflects that revision. Only issue a click on the intended asset.
+        if any(self._ready_row(path) is None for path in (item.path, *item.switch_paths)):
             self._attempts += 1
             if self._attempts > 300:
                 self._finish(f"asset_not_indexed:{item.path.name}", exit_code=2)
@@ -150,6 +160,9 @@ class PackagedDetailBenchmarkHarness(QObject):
             self._finish(f"cache_prepare_failed:{exc}", exit_code=2)
             return
         self._timeout.start(self._timeout_ms)
+        if item.scenario == "gallery-click":
+            self._gallery_click(item)
+            return
         self._open_benchmark_path(
             item.path,
             item.category,
@@ -162,6 +175,81 @@ class PackagedDetailBenchmarkHarness(QObject):
                 self._open_benchmark_path(path, item.category, is_final=is_final),
             )
 
+    def _gallery_click(self, item: _BenchmarkItem) -> None:
+        """Include speculative preview cancellation in real mouse-release latency."""
+        from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+        from PySide6.QtGui import QCursor, QMouseEvent
+        from PySide6.QtTest import QTest
+        from .preview_benchmark_harness import process_counters
+        from .ui.models.roles import Roles
+
+        grid = self._runtime._window.ui.grid_view
+        row = self._ready_row(item.path)
+        if row is None:
+            self._finish("click_row_unavailable", exit_code=2)
+            return
+        index = grid.model().index(row, 0)
+        grid.scrollTo(index)
+        viewport = grid.viewport()
+        if sys.platform == "win32" and item.desktop_probe and self._desktop_exe:
+            from .preview_benchmark_harness import _DesktopScanline
+
+            self._desktop = _DesktopScanline(
+                self._desktop_exe, tuple(item.desktop_probe["region"]),
+                self._metadata_path.parent / f"dxgi-{self._completed:04d}.log",
+            )
+        # Re-enter the tile even on repetitions of the same sample.
+        QCursor.setPos(viewport.mapToGlobal(QPoint(-10, -10)))
+        self._app.sync()
+        point = grid.visualRect(index).center()
+        self._before_hover = process_counters()
+        QCursor.setPos(viewport.mapToGlobal(point))
+        self._app.sync()
+        if item.hover_ms:
+            self._app.sendEvent(viewport, QMouseEvent(
+                QEvent.Type.MouseMove, QPointF(point), QPointF(viewport.mapToGlobal(point)),
+                Qt.NoButton, Qt.NoButton, Qt.NoModifier,
+            ))
+
+        def press():
+            target = grid.indexAt(point)
+            if not target.isValid() or Path(target.data(Roles.ABS) or "") != item.path:
+                self._finish("click_target_changed", exit_code=2)
+                return
+            started = time.perf_counter()
+            QTest.mousePress(viewport, Qt.LeftButton, Qt.NoModifier, point, 0)
+            QTimer.singleShot(item.press_ms, lambda: release(started))
+
+        def release(pressed):
+            before = self._runtime._detail_vm._request_generation
+            released = time.perf_counter()
+            self._released_ms = released * 1000
+            QTest.mouseRelease(viewport, Qt.LeftButton, Qt.NoModifier, point, 0)
+            generation = int(self._runtime._detail_vm._request_generation)
+            if generation == before:
+                self._finish("click_not_routed", exit_code=2)
+                return
+            self._active_final_transaction = (item.path, generation)
+            emit_detail_event(
+                "benchmark_sample_started", generation=generation, category=item.category,
+                hover_ms=item.hover_ms, press_at_ms=pressed * 1000, release_at_ms=released * 1000,
+                release_handler_ms=(time.perf_counter() - released) * 1000,
+            )
+
+        # Drain cursor-warp/leave events before pressing, as in the preview driver.
+        QTimer.singleShot(item.hover_ms or 20, press)
+
+    def _ready_row(self, path: Path) -> int | None:
+        store = self._runtime._gallery_store
+        row = store.row_for_path(path)
+        if row is None or row < 0:
+            return None
+        asset = store.asset_at(row)
+        if asset is None:
+            store.ensure_row_loaded(row)
+            asset = store.asset_at(row)
+        return row if asset is not None and asset.abs_path == path else None
+
     def _open_benchmark_path(
         self,
         path: Path,
@@ -169,7 +257,7 @@ class PackagedDetailBenchmarkHarness(QObject):
         *,
         is_final: bool,
     ) -> None:
-        row = self._runtime._gallery_store.row_for_path(path)
+        row = self._ready_row(path)
         if row is None or int(row) < 0:
             self._finish(f"asset_not_indexed:{path.name}", exit_code=2)
             return
@@ -186,21 +274,32 @@ class PackagedDetailBenchmarkHarness(QObject):
     def _prepare_cache_group(self, item: _BenchmarkItem) -> None:
         player = self._runtime._playback._player_view
         if item.cache_group == "cold":
-            player.clear_frame_cache()
-            root = player._decode_backend.store.root
-            library_root = self._library_root
-            if (
-                root is not None
-                and library_root is not None
-                and root.is_relative_to(library_root)
-                and root.exists()
-            ):
-                shutil.rmtree(root)
+            from iPhoto.utils import ffmpeg
+
+            ffmpeg._probe_video_rotation_info_cached.cache_clear()
+            ffmpeg._probe_video_header_cached.cache_clear()
+            ffmpeg.clear_indexed_video_facts()
+            # A remembered ordinary layout lets Qt open before the worker checks it.
+            self._runtime._playback._normal_video_hints.clear()
+            # A video metadata miss must not remove the open still-cache index
+            # (including its live lock file) in the benchmark process.
+            asset = self._runtime._gallery_store.find_dto_by_path(item.path)
+            if asset is None or not asset.is_video:
+                player.clear_frame_cache()
+                root = player._decode_backend.store.root
+                library_root = self._library_root
+                if (
+                    root is not None
+                    and library_root is not None
+                    and root.is_relative_to(library_root)
+                    and root.exists()
+                ):
+                    shutil.rmtree(root)
         elif item.cache_group == "disk":
             player.clear_frame_cache()
         elif item.cache_group == "memory":
             player.image_viewer.clear_still_residency()
-        elif item.cache_group not in {"gpu", "preserve"}:
+        elif item.cache_group not in {"gpu", "preserve", "hot"}:
             raise OSError(f"unknown cache group: {item.cache_group}")
         if item.scenario == "sidecar-only":
             sidecar = item.path.with_suffix(".ipo")
@@ -212,7 +311,15 @@ class PackagedDetailBenchmarkHarness(QObject):
         if not self._is_active_final_transaction(snapshot):
             return
         self._timeout.stop()
+        if self._active.scenario == "gallery-click":
+            from .preview_benchmark_harness import counter_delta
+
+            self._presented_ms = time.perf_counter() * 1000
+            emit_detail_event("benchmark_video_cost", generation=self._active_final_transaction[1],
+                              **counter_delta(self._before_hover))
         delay = self._run_post_present_scenario(self._active)
+        if getattr(self, "_desktop", None) is not None:
+            delay = 250  # Keep the first presentation on screen for DXGI.
         QTimer.singleShot(delay, self._complete_active)
 
     def _is_active_final_transaction(self, snapshot: object) -> bool:
@@ -229,7 +336,7 @@ class PackagedDetailBenchmarkHarness(QObject):
             return False
         try:
             return (
-                Path(source).expanduser().absolute() == expected[0]
+                Path(source).expanduser().absolute() == expected[0].absolute()
                 and int(generation) == expected[1]
             )
         except (TypeError, ValueError):
@@ -237,7 +344,7 @@ class PackagedDetailBenchmarkHarness(QObject):
 
     def _run_post_present_scenario(self, item: _BenchmarkItem) -> int:
         scenario = item.scenario
-        if scenario in {"open", "sidecar-only", "rapid-switch"}:
+        if scenario in {"open", "gallery-open", "gallery-click", "sidecar-only", "rapid-switch"}:
             return 0
         if scenario == "fullscreen":
             self._runtime._window.enter_fullscreen()
@@ -270,10 +377,31 @@ class PackagedDetailBenchmarkHarness(QObject):
         )
         return 0
 
+    def _finish_desktop(self) -> None:
+        from .preview_benchmark_harness import match_desktop_video
+
+        probe, self._desktop = self._desktop, None
+        frames = probe.between(self._released_ms, time.perf_counter() * 1000)
+        probe.close()
+        generation = self._active_final_transaction[1]
+        signature = self._active.desktop_probe.get("video_rgb")
+        if signature is None:
+            samples = [(round(stamp - self._presented_ms, 3), count, rgb)
+                       for stamp, count, rgb in frames if abs(stamp - self._presented_ms) < 120]
+            emit_detail_event("desktop_calibration", generation=generation, samples=samples)
+            return
+        status, stamp = match_desktop_video(frames, signature, reveal_ms=self._presented_ms)
+        emit_detail_event("desktop_validation", generation=generation, status=status)
+        if stamp is not None:
+            emit_detail_event("desktop_video_visible", generation=generation,
+                              present_ms=stamp, clock="dxgi_last_present")
+
     def _complete_active(self) -> None:
         item = self._active
         if item is None:
             return
+        if getattr(self, "_desktop", None) is not None:
+            self._finish_desktop()
         emit_detail_event(
             "benchmark_scenario_finished",
             generation=int(self._runtime._detail_vm._request_generation),
@@ -283,12 +411,18 @@ class PackagedDetailBenchmarkHarness(QObject):
         self._completed += 1
         self._active = None
         self._active_final_transaction = None
+        if item.scenario in {"gallery-open", "gallery-click"}:
+            # Keep the cost of returning to Gallery separate from a fresh click.
+            self._runtime._detail_vm.back_to_gallery()
         QTimer.singleShot(self._interval_ms, self._dispatch_next)
 
     def _on_failed(self, snapshot: object) -> None:
         if not self._is_active_final_transaction(snapshot):
             return
         self._timeout.stop()
+        if getattr(self, "_desktop", None) is not None:
+            self._desktop.close()
+            self._desktop = None
         self._failed += 1
         self._active = None
         self._active_final_transaction = None
@@ -300,6 +434,9 @@ class PackagedDetailBenchmarkHarness(QObject):
         return
 
     def _finish(self, result: str, *, exit_code: int) -> None:
+        if getattr(self, "_desktop", None) is not None:
+            self._desktop.close()
+            self._desktop = None
         backend = "unknown"
         device = "unknown"
         try:

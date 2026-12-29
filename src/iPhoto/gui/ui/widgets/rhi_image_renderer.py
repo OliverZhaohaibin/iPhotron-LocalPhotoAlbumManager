@@ -9,15 +9,21 @@ QSB so Metal/OpenGL/HLSL targets share one calculation path.
 
 from __future__ import annotations
 
+from iPhoto.gui.detail_profile import detail_profile_enabled, render_stage, profiled_render_stage, record_first_render_event
+from iPhoto.gui.preview_frame import copy_video_plane
+
 import logging
 import math
 import struct
+import sys
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Mapping
 
 import numpy as np
-from PySide6.QtCore import QPointF, QSize
+from iPhoto.gui.shader_data import shader_bytes
+
+from PySide6.QtCore import QByteArray, QPointF, QSize
 from PySide6.QtGui import (
     QColor,
     QImage,
@@ -47,6 +53,7 @@ from ....core.selective_color_resolver import NUM_RANGES, SAT_GATE_HI, SAT_GATE_
 from ....gui.detail_profile import emit_detail_event
 
 from .perspective_math import build_perspective_matrix
+from .video_frame_orientation import converted_frame_has_rotation
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -89,7 +96,7 @@ _RANGE_FULL = 1
 
 
 def _load_shader(path: Path) -> QShader:
-    shader = QShader.fromSerialized(path.read_bytes())
+    shader = QShader.fromSerialized(shader_bytes(path))
     if not shader.isValid():
         raise RuntimeError(f"Failed to load shader: {path}")
     return shader
@@ -200,10 +207,11 @@ class RhiImageRenderer:
         self.destroy_resources()
         self._rhi = rhi
 
-        vert_shader = _load_shader(_IMAGE_VERT_QSB)
-        frag_shader = _load_shader(_IMAGE_FRAG_QSB)
-        overlay_vert_shader = _load_shader(_OVERLAY_VERT_QSB)
-        overlay_frag_shader = _load_shader(_OVERLAY_FRAG_QSB)
+        with render_stage(self, "shader_source_deserialize"):
+            vert_shader = _load_shader(_IMAGE_VERT_QSB)
+            frag_shader = _load_shader(_IMAGE_FRAG_QSB)
+            overlay_vert_shader = _load_shader(_OVERLAY_VERT_QSB)
+            overlay_frag_shader = _load_shader(_OVERLAY_FRAG_QSB)
 
         vertices = [
             -1.0, -1.0, 0.0, 1.0,
@@ -263,8 +271,9 @@ class RhiImageRenderer:
         self._pipeline.setShaderResourceBindings(self._srb)
         self._pipeline.setRenderPassDescriptor(render_pass_descriptor)
         self._pipeline.setVertexInputLayout(self._main_vertex_layout())
-        if self._pipeline.create() is False:
-            raise RuntimeError("Failed to create QRhi image pipeline")
+        with render_stage(self, "qrhi_pipeline_create"):
+            if self._pipeline.create() is False:
+                raise RuntimeError("Failed to create QRhi image pipeline")
 
         self._overlay_pipeline = rhi.newGraphicsPipeline()
         self._overlay_srb = rhi.newShaderResourceBindings()
@@ -477,18 +486,22 @@ class RhiImageRenderer:
         fmt = frame.surfaceFormat()
         pixel_fmt, color_space, transfer, color_range = _classify_video_frame_format(fmt)
         if pixel_fmt not in (_VIDEO_FMT_NV12, _VIDEO_FMT_P010):
-            image = frame.toImage()
+            with render_stage(self, "video_pixel_conversion"):
+                image = frame.toImage()
             if image.isNull():
                 raise ValueError("Unsupported QVideoFrame could not be converted to QImage")
-            self._last_video_upload_pre_rotated = self._is_prerotated_fallback(frame, image)
+            self._last_video_upload_pre_rotated = converted_frame_has_rotation(fmt, image)
             self.upload_texture(image)
             return self._texture_width, self._texture_height
 
-        if not frame.map(QVideoFrame.MapMode.ReadOnly):
-            image = frame.toImage()
+        with render_stage(self, "video_frame_map"):
+            mapped = frame.map(QVideoFrame.MapMode.ReadOnly)
+        if not mapped:
+            with render_stage(self, "video_pixel_conversion"):
+                image = frame.toImage()
             if image.isNull():
                 raise RuntimeError("Failed to map QVideoFrame for reading")
-            self._last_video_upload_pre_rotated = self._is_prerotated_fallback(frame, image)
+            self._last_video_upload_pre_rotated = converted_frame_has_rotation(fmt, image)
             self.upload_texture(image)
             return self._texture_width, self._texture_height
 
@@ -506,10 +519,17 @@ class RhiImageRenderer:
                 raise ValueError("Video frame has invalid plane stride")
             y_size = y_stride * height
             uv_size = uv_stride * uv_height
-            y_data = bytes(frame.bits(0)[:y_size])
-            uv_data = bytes(frame.bits(1)[:uv_size])
+            if sys.platform == "win32" and getattr(self, "_profile_scope", None) == "long_press_preview":
+                profile = self if detail_profile_enabled() else None
+                y_data = copy_video_plane(frame.bits(0), y_size, profile=profile)
+                uv_data = copy_video_plane(frame.bits(1), uv_size, profile=profile)
+            else:
+                with render_stage(self, "video_python_bytes_copy", bytes_copied=y_size + uv_size):
+                    y_data = bytes(frame.bits(0)[:y_size])
+                    uv_data = bytes(frame.bits(1)[:uv_size])
         finally:
-            frame.unmap()
+            with render_stage(self, "video_frame_unmap"):
+                frame.unmap()
 
         self._pending_video_planes = {
             "width": width,
@@ -538,7 +558,14 @@ class RhiImageRenderer:
         return self._last_video_upload_pre_rotated
 
     def delete_texture(self) -> None:
+        rgba = self._tex_rgba
+        if rgba is self._placeholder_texture or any(
+            texture is rgba for texture, _size in self._still_textures.values()
+        ):
+            rgba = None
         self.clear_still_residency()
+        if rgba is not None:
+            rgba.destroy()
         self._pending_rgba_image = None
         self._pending_video_planes = None
         self._has_rgba_texture = False
@@ -550,6 +577,21 @@ class RhiImageRenderer:
         self._video_colorspace = _CS_BT709
         self._video_transfer = _TF_SDR
         self._video_range = _RANGE_LIMITED
+
+    def release_video_textures(self) -> None:
+        """Release a closed preview's media allocations, preserving shaders/LUTs."""
+        planes = (
+            (self._tex_y, self._placeholder_y_texture),
+            (self._tex_uv, self._placeholder_uv_texture),
+        )
+        self._tex_y = self._tex_uv = None
+        self._tex_y_fmt = self._tex_uv_fmt = None
+        # Rebind to the placeholders before retiring the video planes.
+        self.delete_texture()
+        self._tex_rgba = None
+        for texture, placeholder in planes:
+            if texture is not None and texture is not placeholder:
+                texture.destroy()
 
     def upload_curve_lut(self, lut_data: np.ndarray) -> None:
         if lut_data is None or lut_data.shape != (256, 3):
@@ -587,6 +629,7 @@ class RhiImageRenderer:
     # ------------------------------------------------------------------
     # Rendering
     # ------------------------------------------------------------------
+    @profiled_render_stage("gpu_draw")
     def render(
         self,
         *,
@@ -616,7 +659,9 @@ class RhiImageRenderer:
             return
 
         ru = self._rhi.nextResourceUpdateBatch()
-        self._flush_pending_texture_uploads(ru)
+        had_upload = self._pending_video_planes is not None or self._pending_rgba_image is not None
+        with render_stage(self, "texture_upload_commands"):
+            self._flush_pending_texture_uploads(ru)
         self._update_uniforms(
             ru,
             view_width=view_width,
@@ -650,6 +695,8 @@ class RhiImageRenderer:
                 else:
                     overlay_vertex_count = 0
         cb.resourceUpdate(ru)
+        if had_upload:
+            record_first_render_event(self, "first_gpu_upload")
 
         cb.beginPass(render_target, clear_color, QRhiDepthStencilClearValue())
         try:
@@ -685,19 +732,6 @@ class RhiImageRenderer:
     # ------------------------------------------------------------------
     # Internals
     # ------------------------------------------------------------------
-    @staticmethod
-    def _is_prerotated_fallback(frame: "QVideoFrame", image: QImage) -> bool:
-        try:
-            fmt = frame.surfaceFormat()
-        except (AttributeError, RuntimeError, TypeError):
-            return False
-        return (
-            int(fmt.frameWidth()) > 0
-            and int(fmt.frameHeight()) > 0
-            and image.width() == int(fmt.frameHeight())
-            and image.height() == int(fmt.frameWidth())
-        )
-
     def _create_texture(
         self,
         fmt: QRhiTexture.Format,
@@ -777,9 +811,9 @@ class RhiImageRenderer:
         ])
         return input_layout
 
-    def _rebuild_srb(self) -> None:
+    def _rebuild_srb(self) -> bool | None:
         if self._rhi is None or self._srb is None or self._ubuf is None or self._sampler is None:
-            return
+            return None
         self._srb.setBindings([
             QRhiShaderResourceBinding.uniformBuffer(
                 0,
@@ -817,7 +851,51 @@ class RhiImageRenderer:
                 self._sampler,
             ),
         ])
-        self._srb.create()
+        return self._srb.create()
+
+    def _allocate_video_plane_pair(self, specifications) -> None:
+        previous_bindings = {}
+        next_bindings = {}
+        staged_textures = []
+        retired_textures = []
+        try:
+            for attr, fmt_attr, size, fmt, placeholder in specifications:
+                old = getattr(self, attr)
+                old_format = getattr(self, fmt_attr)
+                has_plane = old is not None and old is not placeholder
+                if has_plane and old.pixelSize() == size and old_format == fmt:
+                    continue
+                with render_stage(self, "video_plane_texture_allocate"):
+                    replacement = self._create_texture(fmt, size, mipmapped=True)
+                staged_textures.append(replacement)
+                if has_plane:
+                    retired_textures.append(old)
+                previous_bindings.update({attr: old, fmt_attr: old_format})
+                next_bindings.update({attr: replacement, fmt_attr: fmt})
+        except Exception:
+            for replacement in staged_textures:
+                replacement.destroy()
+            raise
+
+        if not next_bindings:
+            return
+        for attr, value in next_bindings.items():
+            setattr(self, attr, value)
+        try:
+            with render_stage(self, "video_srb_rebuild"):
+                if self._rebuild_srb() is False:
+                    raise RuntimeError("QRhi could not bind the new video planes")
+        except Exception:
+            for attr, value in previous_bindings.items():
+                setattr(self, attr, value)
+            try:
+                self._rebuild_srb()
+            finally:
+                for replacement in staged_textures:
+                    replacement.destroy()
+            raise
+        for texture in retired_textures:
+            texture.destroy()
 
     def _flush_pending_texture_uploads(self, ru) -> None:
         if self._rhi is None:
@@ -856,28 +934,38 @@ class RhiImageRenderer:
             uv_fmt = QRhiTexture.Format.RG8 if pixel_fmt == _VIDEO_FMT_NV12 else QRhiTexture.Format.RG16
             y_size = QSize(int(planes["width"]), int(planes["height"]))
             uv_size = QSize(int(planes["uv_width"]), int(planes["uv_height"]))
-            if self._tex_y is self._placeholder_y_texture or self._tex_y is None or self._tex_y.pixelSize() != y_size or self._tex_y_fmt != y_fmt:
-                if self._tex_y is not None and self._tex_y is not self._placeholder_y_texture:
-                    self._tex_y.destroy()
-                self._tex_y = self._create_texture(y_fmt, y_size, mipmapped=True)
-                self._tex_y_fmt = y_fmt
-                self._rebuild_srb()
-            if self._tex_uv is self._placeholder_uv_texture or self._tex_uv is None or self._tex_uv.pixelSize() != uv_size or self._tex_uv_fmt != uv_fmt:
-                if self._tex_uv is not None and self._tex_uv is not self._placeholder_uv_texture:
-                    self._tex_uv.destroy()
-                self._tex_uv = self._create_texture(uv_fmt, uv_size, mipmapped=True)
-                self._tex_uv_fmt = uv_fmt
-                self._rebuild_srb()
-            y_sub = QRhiTextureSubresourceUploadDescription(planes["y_data"])
-            y_sub.setDataStride(int(planes["y_stride"]))
-            ru.uploadTexture(self._tex_y, QRhiTextureUploadDescription(QRhiTextureUploadEntry(0, 0, y_sub)))
-            uv_sub = QRhiTextureSubresourceUploadDescription(planes["uv_data"])
-            uv_sub.setDataStride(int(planes["uv_stride"]))
-            ru.uploadTexture(self._tex_uv, QRhiTextureUploadDescription(QRhiTextureUploadEntry(0, 0, uv_sub)))
+            specifications = (
+                ("_tex_y", "_tex_y_fmt", y_size, y_fmt, self._placeholder_y_texture),
+                ("_tex_uv", "_tex_uv_fmt", uv_size, uv_fmt, self._placeholder_uv_texture),
+            )
+            if sys.platform == "win32" and getattr(self, "_profile_scope", None) == "long_press_preview":
+                self._allocate_video_plane_pair(specifications)
+            else:
+                for attr, fmt_attr, size, fmt, placeholder in specifications:
+                    old = getattr(self, attr)
+                    if old is not None and old is not placeholder and old.pixelSize() == size and getattr(self, fmt_attr) == fmt:
+                        continue
+                    if old is not None and old is not placeholder:
+                        old.destroy()
+                    with render_stage(self, "video_plane_texture_allocate"):
+                        setattr(self, attr, self._create_texture(fmt, size, mipmapped=True))
+                    setattr(self, fmt_attr, fmt)
+                    with render_stage(self, "video_srb_rebuild"):
+                        self._rebuild_srb()
+            for texture, plane in ((self._tex_y, "y"), (self._tex_uv, "uv")):
+                data = planes[plane + "_data"]
+                if isinstance(data, bytes):
+                    with render_stage(self, "video_qbytearray_copy", bytes_copied=len(data)):
+                        data = QByteArray(data)
+                with render_stage(self, "video_upload_commands", upload_bytes=len(data)):
+                    subresource = QRhiTextureSubresourceUploadDescription(data)
+                    subresource.setDataStride(int(planes[plane + "_stride"]))
+                    ru.uploadTexture(texture, QRhiTextureUploadDescription(QRhiTextureUploadEntry(0, 0, subresource)))
             if hasattr(ru, "generateMips"):
                 for texture in (self._tex_y, self._tex_uv):
                     try:
-                        ru.generateMips(texture)
+                        with render_stage(self, "video_mipmap_commands"):
+                            ru.generateMips(texture)
                     except Exception:
                         _LOGGER.debug("QRhi mip generation failed for video plane", exc_info=True)
             self._pending_video_planes = None

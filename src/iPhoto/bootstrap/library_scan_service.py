@@ -10,7 +10,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -90,6 +90,7 @@ class LibraryScanService:
         repository_factory: Callable[[Path], AssetRepositoryPort] | None = None,
     ) -> None:
         self.library_root = Path(library_root)
+        self.foreground_activity = None
         self._scanner = scanner or FilesystemMediaScanner(
             thumbnail_cache_dir=self._thumbnail_cache_dir(),
         )
@@ -163,6 +164,8 @@ class LibraryScanService:
 
             if asset_count == 0 and autoscan:
                 result = self.scan_album(scan_root, persist_chunks=False)
+                if result.cancelled:
+                    return AlbumOpenPreparation(asset_count=asset_count)
                 rows = self.finalize_scan_result(
                     scan_root,
                     result.rows,
@@ -210,8 +213,10 @@ class LibraryScanService:
             path_generation = self._album_path_generation
 
         def scan_cancelled() -> bool:
-            return path_generation != self._album_path_generation or (
-                is_cancelled is not None and is_cancelled()
+            return (
+                (self.foreground_activity is not None and self.foreground_activity.closed)
+                or path_generation != self._album_path_generation
+                or (is_cancelled is not None and is_cancelled())
             )
 
         scan_started_ms = _monotonic_ms()
@@ -292,6 +297,8 @@ class LibraryScanService:
                     existing_index=existing_index,
                     progress_callback=progress_callback,
                     is_cancelled=scan_cancelled,
+                    background_admission=(self.foreground_activity.wait_for_background
+                                          if self.foreground_activity is not None else None),
                     row_transform=self._library_relative_transform(scan_root),
                     scan_batch_callback=scan_batch_callback,
                     prepare_persisted_rows=self._restore_recognition_statuses,
@@ -321,15 +328,13 @@ class LibraryScanService:
             raise
 
         visible_publish_started_ms = _monotonic_ms()
+        if not result.cancelled and scan_cancelled():
+            result = replace(result, cancelled=True)
         if callable(update_scan_job_stage):
             update_scan_job_stage(
                 scan_job_id,
                 stage=ScanStage.VISIBLE_PUBLISH.value,
-                status=(
-                    "cancelled"
-                    if scan_cancelled()
-                    else "scanned"
-                ),
+                status="cancelled" if result.cancelled else "scanned",
                 processed_count=len(result.rows),
                 visible_count=sum(1 for row in result.rows if _row_is_ready_visible(row)),
                 failed_count=result.failed_count,
@@ -379,6 +384,8 @@ class LibraryScanService:
             is_cancelled=is_cancelled,
             persist_chunks=False,
         )
+        if result.cancelled:
+            return []
         rows = self.finalize_scan_result(
             root,
             result.rows,

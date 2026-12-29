@@ -754,13 +754,13 @@ class LibraryAssetQueryService:
             return None
         return find_row_by_path(collection_query, path)
 
-    def find_live_partner(self, asset_id: str) -> dict[str, Any] | None:
-        """Return an asset's Live Photo partner row."""
+    def find_live_partner(self, asset_id: str, source_path: Path) -> dict[str, Any] | None:
+        """Resolve the partner for this still, including duplicate content IDs."""
 
         find_live_partner = getattr(self._repository(), "find_live_partner", None)
         if not callable(find_live_partner):
             return None
-        return find_live_partner(asset_id)
+        return find_live_partner(asset_id, source_path)
 
     def read_geotagged_rows(self) -> Iterator[dict[str, Any]]:
         """Yield library-relative rows that contain GPS metadata."""

@@ -2445,4 +2445,11 @@ Select a tile directory to switch back to the legacy backend.</source>
             <translation>保留固定</translation>
         </message>
     </context>
+    <context>
+        <name>PreviewWindow</name>
+        <message>
+            <source>Video preview is unavailable.</source>
+            <translation>视频预览不可用。</translation>
+        </message>
+    </context>
 </TS>

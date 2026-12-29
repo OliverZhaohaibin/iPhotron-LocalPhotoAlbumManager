@@ -16,6 +16,8 @@ Implementation is split across helper modules:
 
 from __future__ import annotations
 
+from iPhoto.gui.detail_profile import profiled_render_stage
+
 import logging
 import math
 import sys
@@ -54,6 +56,8 @@ class GLRenderer:
 
         self._shader_mgr = ShaderManager(gl_funcs, parent=parent)
         self._tex_mgr = TextureManager()
+        if getattr(parent, "_profile_scope", None) == "long_press_preview":
+            self._tex_mgr._profile_scope = "long_press_preview"
         # UniformState shares the same dict instance populated by ShaderManager
         self._uniform = UniformState(gl_funcs, self._shader_mgr.uniform_locations)
         self._dummy_vao_disabled = False
@@ -125,6 +129,7 @@ class GLRenderer:
     # ------------------------------------------------------------------
     # Resource management
     # ------------------------------------------------------------------
+    @profiled_render_stage("gl_resources")
     def initialize_resources(self) -> None:
         """Compile the shader program and set up immutable GL state."""
 
@@ -181,6 +186,10 @@ class GLRenderer:
     def upload_video_frame(self, frame) -> tuple[int, int]:
         """Upload a decoded video frame directly as shader-readable textures."""
 
+        if self._tex_mgr._profile_scope == "long_press_preview":
+            self._tex_mgr._profile_request_generation = self._parent._profile_request_generation
+            self._tex_mgr._profile_frame = getattr(self._parent, "_profile_frame", {})
+            self._tex_mgr.poll_gpu_timings()
         return self._tex_mgr.upload_video_frame(frame)
 
     def last_video_upload_pre_rotated(self) -> bool:
@@ -261,6 +270,7 @@ class GLRenderer:
                            gl.GL_CULL_FACE, gl.GL_SCISSOR_TEST):
             gf.glDisable(capability)
 
+    @profiled_render_stage("gpu_draw")
     def render(
         self,
         *,
@@ -559,7 +569,12 @@ class GLRenderer:
             self._set_uniform1i("uTextureOriginTopLeft", 0)
 
             _drain_gl_errors("before glDrawArrays")
-            gf.glDrawArrays(gl.GL_TRIANGLES, 0, 3)
+            if has_video_texture:
+                self._tex_mgr.poll_gpu_timings()
+                with self._tex_mgr.measure_gpu("video_draw_gpu"):
+                    gf.glDrawArrays(gl.GL_TRIANGLES, 0, 3)
+            else:
+                gf.glDrawArrays(gl.GL_TRIANGLES, 0, 3)
             _drain_gl_errors("from glDrawArrays")
         finally:
             if dummy_vao_bound and self._dummy_vao is not None:
@@ -576,9 +591,6 @@ class GLRenderer:
         faded: bool = False,
     ) -> None:
         """Render the semi-transparent crop mask and interactive handles."""
-
-        if self._overlay_program is None or self._overlay_vbo == 0:
-            return
 
         try:
             vw = float(view_width)
@@ -610,6 +622,7 @@ class GLRenderer:
         if right <= left or bottom <= top:
             return
 
+        self._shader_mgr.ensure_overlay()
         program = self._overlay_program
         vao = self._overlay_vao
         gf = self._gl_funcs

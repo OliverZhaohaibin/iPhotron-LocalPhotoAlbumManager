@@ -135,19 +135,16 @@ class ImportWorker(QRunnable):
         if imported and not self._is_cancelled:
             try:
                 if self._had_incremental_error:
-                    self._full_rescan()
+                    rescan_success = self._full_rescan()
                 else:
                     self.scan_service.pair_album(self._destination)
+                    rescan_success = True
             except Exception as exc:  # pragma: no cover - defensive fallback
                 self._signals.error.emit(str(exc))
                 try:
-                    self._full_rescan()
+                    rescan_success = self._full_rescan()
                 except Exception as fallback_exc:  # pragma: no cover - defensive fallback
                     self._signals.error.emit(str(fallback_exc))
-                else:
-                    rescan_success = True
-            else:
-                rescan_success = True
 
         self._signals.finished.emit(self._destination, imported, rescan_success)
 
@@ -162,12 +159,17 @@ class ImportWorker(QRunnable):
             self._had_incremental_error = True
             self._signals.error.emit(f"Incremental scan failed: {exc}")
 
-    def _full_rescan(self) -> None:
+    def _full_rescan(self) -> bool:
         """Rebuild the destination index scope through the session scan service."""
 
-        result = self.scan_service.scan_album(self._destination, persist_chunks=False)
+        result = self.scan_service.scan_album(
+            self._destination, persist_chunks=False, is_cancelled=lambda: self._is_cancelled,
+        )
+        if result.cancelled or self._is_cancelled:
+            return False
         self.scan_service.finalize_scan(self._destination, result.rows)
         self.asset_lifecycle_service.reconcile_missing_scan_rows(
             self._destination,
             result.rows,
         )
+        return True

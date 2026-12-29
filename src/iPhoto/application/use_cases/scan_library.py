@@ -37,14 +37,18 @@ class ScanLibraryRequest:
     recursive: bool = True
     commit_guard: Callable[[], AbstractContextManager[bool]] | None = None
     prepare_persisted_rows: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None
+    background_admission: Callable[[Callable[[], bool]], bool] | None = None
 
 
 @dataclass(frozen=True)
 class ScanLibraryResult:
+    """Cancelled rows describe progress only and cannot be used to prune a scope."""
+
     rows: list[dict[str, Any]]
     failed_count: int = 0
     scan_job_id: str | None = None
     scan_started_at_ms: int | None = None
+    cancelled: bool = False
 
 
 class ScanLibraryUseCase:
@@ -68,15 +72,37 @@ class ScanLibraryUseCase:
         last_chunk_flush = scan_started
         scope_options = {} if request.recursive else {"recursive": False}
 
-        for scanned_row in self._scanner.scan(
+        source_rows = self._scanner.scan(
             request.root,
             request.include,
             request.exclude,
             existing_index=request.existing_index,
             progress_callback=request.progress_callback,
             **scope_options,
-        ):
-            if request.is_cancelled is not None and request.is_cancelled():
+        )
+
+        exhausted = False
+        cancelled = request.is_cancelled or (lambda: False)
+
+        def admitted_rows():
+            nonlocal exhausted
+            iterator = iter(source_rows)
+            try:
+                while not cancelled():
+                    if request.background_admission is not None and not request.background_admission(cancelled):
+                        break
+                    try:
+                        yield next(iterator)
+                    except StopIteration:
+                        exhausted = True
+                        break
+            finally:
+                close = getattr(iterator, "close", None)
+                if callable(close):
+                    close()
+
+        for scanned_row in admitted_rows():
+            if cancelled():
                 break
 
             row = dict(scanned_row)
@@ -105,11 +131,9 @@ class ScanLibraryUseCase:
                     chunk = []
                     last_chunk_flush = _monotonic_ms()
 
-        if (
-            request.persist_chunks
-            and chunk
-            and not (request.is_cancelled is not None and request.is_cancelled())
-        ):
+        # Admission can end the iterator even without a caller cancellation flag.
+        interrupted = not exhausted or cancelled()
+        if request.persist_chunks and chunk and not interrupted:
             failed_count += self._merge_chunk(
                 chunk,
                 request,
@@ -121,6 +145,7 @@ class ScanLibraryUseCase:
             failed_count=failed_count,
             scan_job_id=request.scan_job_id,
             scan_started_at_ms=request.scan_started_at_ms,
+            cancelled=interrupted,
         )
 
     def _merge_chunk(

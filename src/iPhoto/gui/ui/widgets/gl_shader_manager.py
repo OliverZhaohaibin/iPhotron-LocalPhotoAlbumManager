@@ -3,12 +3,21 @@
 
 from __future__ import annotations
 
+from iPhoto.gui.detail_profile import profiled_render_stage, render_stage
+
 import logging
 from ctypes import c_uint
-from pathlib import Path
 from typing import Optional
 
 from OpenGL import GL as gl
+from iPhoto.gui.shader_data import (
+    ADJUSTED_OPENGL_SHADER_FILES,
+    program_shader_source,
+    shader_bytes,
+    shader_resource_path,
+)
+from iPhoto.gui.preview_policy import cached_programs_enabled
+
 from PySide6.QtCore import QObject
 from PySide6.QtOpenGL import (
     QOpenGLShader,
@@ -158,9 +167,9 @@ _UNIFORM_NAMES = (
 def _load_shader_source(filename: str) -> str:
     """Return the GLSL source stored alongside this module."""
 
-    shader_path = Path(__file__).resolve().with_name(filename)
+    shader_path = shader_resource_path(filename)
     try:
-        return shader_path.read_text(encoding="utf-8")
+        return shader_bytes(shader_path).decode("utf-8")
     except OSError as exc:
         raise RuntimeError(f"Failed to load shader '{filename}': {exc}") from exc
 
@@ -183,60 +192,78 @@ class ShaderManager:
         self.overlay_vao: Optional[_RawVertexArrayObject] = None
         self.overlay_vbo: int = 0
 
+    @profiled_render_stage("shader_programs")
     def initialize(self) -> None:
         """Compile shaders, create VAOs, and cache uniform locations."""
 
         self.destroy()
 
-        program = QOpenGLShaderProgram(self._parent)
-        vert_source = _load_shader_source("gl_image_viewer.vert")
-        frag_source = _load_shader_source("gl_image_viewer.frag")
-        if not program.addShaderFromSourceCode(QOpenGLShader.Vertex, vert_source):
-            message = program.log()
-            _LOGGER.error("Vertex shader compilation failed: %s", message)
-            raise RuntimeError("Unable to compile vertex shader")
-        if not program.addShaderFromSourceCode(QOpenGLShader.Fragment, frag_source):
-            message = program.log()
-            _LOGGER.error("Fragment shader compilation failed: %s", message)
-            raise RuntimeError("Unable to compile fragment shader")
-        if not program.link():
-            message = program.log()
-            _LOGGER.error("Shader program link failed: %s", message)
-            raise RuntimeError("Unable to link shader program")
+        with render_stage(self._parent, "shader_source"):
+            vert_source, frag_source = map(_load_shader_source, ADJUSTED_OPENGL_SHADER_FILES)
+        program = self._create_program(vert_source, frag_source, "main")
 
         self.program = program
         gf = self._gl_funcs
 
-        vao = _RawVertexArrayObject(gf)
-        vao.create()
-        self.dummy_vao = vao if vao.isCreated() else None
+        with render_stage(self._parent, "vao_resources"):
+            vao = _RawVertexArrayObject(gf)
+            vao.create()
+            self.dummy_vao = vao if vao.isCreated() else None
 
-        gf.glDisable(gl.GL_DEPTH_TEST)
-        gf.glDisable(gl.GL_CULL_FACE)
-        gf.glDisable(gl.GL_BLEND)
+            gf.glDisable(gl.GL_DEPTH_TEST)
+            gf.glDisable(gl.GL_CULL_FACE)
+            gf.glDisable(gl.GL_BLEND)
 
-        program.bind()
+        with render_stage(self._parent, "main_program_first_bind"):
+            program.bind()
         try:
-            for name in _UNIFORM_NAMES:
-                self.uniform_locations[name] = program.uniformLocation(name)
+            with render_stage(self._parent, "uniform_locations"):
+                for name in _UNIFORM_NAMES:
+                    self.uniform_locations[name] = program.uniformLocation(name)
         finally:
             program.release()
 
-        # Overlay program
-        overlay_prog = QOpenGLShaderProgram(self._parent)
-        if not overlay_prog.addShaderFromSourceCode(
-            QOpenGLShader.Vertex, _OVERLAY_VERTEX_SHADER
-        ):
-            raise RuntimeError("Unable to compile overlay vertex shader")
-        if not overlay_prog.addShaderFromSourceCode(
-            QOpenGLShader.Fragment, _OVERLAY_FRAGMENT_SHADER
-        ):
-            raise RuntimeError("Unable to compile overlay fragment shader")
-        if not overlay_prog.link():
-            raise RuntimeError("Unable to link overlay shader program")
-        self.overlay_program = overlay_prog
+        if not cached_programs_enabled():
+            self.ensure_overlay()
 
-        overlay_vao = _RawVertexArrayObject(gf)
+    def _create_program(self, vertex: str, fragment: str, label: str):
+        # Qt owns binary validation and ordinary compilation on a cache miss.
+        # A failed cacheable link gets one fresh, fully diagnosed source retry.
+        cacheable = cached_programs_enabled()
+        for use_cache in ((True, False) if cacheable else (False,)):
+            program = QOpenGLShaderProgram(self._parent)
+            success = True
+            for kind, name, source in ((QOpenGLShader.Vertex, "vertex", vertex),
+                                       (QOpenGLShader.Fragment, "fragment", fragment)):
+                stage = f"{label}_{name}_shader_" + ("register" if use_cache else "compile")
+                with render_stage(self._parent, stage):
+                    add = (program.addCacheableShaderFromSourceCode if use_cache
+                           else program.addShaderFromSourceCode)
+                    if not add(kind, program_shader_source(source)):
+                        _LOGGER.error("%s %s shader failed (cacheable=%s): %s",
+                                      label, name, use_cache, program.log())
+                        success = False
+                        break
+            if success:
+                with render_stage(self._parent, label + "_program_link"):
+                    success = program.link()
+                if not success:
+                    _LOGGER.error("%s shader program link failed (cacheable=%s): %s",
+                                  label, use_cache, program.log())
+            if success:
+                return program
+            program.removeAllShaders()
+            program.deleteLater()
+        raise RuntimeError(f"Unable to compile/link {label} shader program")
+
+    @profiled_render_stage("overlay_program_resources")
+    def ensure_overlay(self) -> None:
+        """Allocate crop-only resources on their first draw in the owning context."""
+        if self.overlay_program is not None:
+            return
+        self.overlay_program = self._create_program(
+            _OVERLAY_VERTEX_SHADER, _OVERLAY_FRAGMENT_SHADER, "overlay")
+        overlay_vao = _RawVertexArrayObject(self._gl_funcs)
         overlay_vao.create()
         self.overlay_vao = overlay_vao if overlay_vao.isCreated() else None
         buffer_id = gl.glGenBuffers(1)
@@ -252,6 +279,7 @@ class ShaderManager:
             self.dummy_vao = None
         if self.program is not None:
             self.program.removeAllShaders()
+            self.program.deleteLater()
             self.program = None
         self.uniform_locations.clear()
         if self.overlay_vao is not None:
@@ -259,6 +287,7 @@ class ShaderManager:
             self.overlay_vao = None
         if self.overlay_program is not None:
             self.overlay_program.removeAllShaders()
+            self.overlay_program.deleteLater()
             self.overlay_program = None
         if self.overlay_vbo:
             gl.glDeleteBuffers(1, (c_uint * 1)(int(self.overlay_vbo)))

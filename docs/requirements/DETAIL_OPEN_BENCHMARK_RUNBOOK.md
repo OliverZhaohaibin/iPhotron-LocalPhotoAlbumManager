@@ -4,6 +4,58 @@
 
 ## 采集
 
+### 源码运行与原始视频对照
+
+在原生桌面使用项目解释器运行源码。临时图库、设置及着色器目录与日常图库隔离。
+同一素材在 manifest 中依次放入 `cold` 和 `hot`，category 包含 `video` 和对应的缓存组。
+冷组在每次采样前清除应用内视频探测、布局缓存和常规打开策略提示，让播放器重新等待策略判定。
+热组可复用元数据和常规打开策略提示。两组都重新打开原文件，并保留快速探测失败记录。
+设置 `scenario: gallery-open` 可在每次呈现后通过 Detail 返回图库，再发起下一次点击。
+默认的 `open` 场景连续切换，计时包含上一个视频的播放器释放开销。
+可在 manifest 顶层指定 `"mute_output": true`，此时只静音输出设备，音轨依然参与解码。
+
+```bash
+.venv/bin/python tools/run_detail_packaged_benchmark.py --source-tree . \
+  --library /absolute/test/corpus --manifest /absolute/test/manifest.json \
+  --output-dir benchmark-output/detail/source-candidate --repetitions 30 \
+  --baseline-summary benchmark-output/detail/source-baseline/summary.json
+```
+
+使用 `video_open_policy`、`video_preparation_ready`、`video_source_set`、
+`media_loaded`、`first_valid_frame_decoded`、`video_first_frame_staged` 和
+`video_first_frame_presented` 区分策略判定、探测、解码和首次提交。
+默认探测与快速打开都应在每次加载的首个有效帧通过筛选后记录一次
+`first_valid_frame_decoded`。确认两组均有 `loaded_to_decoded` 和 `decoded_to_presented` 样本。
+检查帧的起止时间与剪辑区间是否重叠，要求 `invalid_video_starts` 为零，并统计 `video_fast_open_retry`。
+对照组可通过 `IPHOTO_VIDEO_FAST_OPEN=0` 关闭自动加速。
+源码运行保留 `packaged=false`，完成数、绝对门槛和相对改善分开报告。
+即使所有交互完成，未达到延迟门槛时工具也会返回 2。
+
+### Windows 图库点击与播放器接管
+
+保留原来的 `open` 和 `gallery-open` 作为 `open_row()` 对照。要测量按下准备、松开取消和
+Playback 接管，在两组使用相同的采集器和 `gallery-click` 样本。只切换
+`IPHOTO_WINDOWS_VIDEO_PRELOAD`，对照组设为 `0`，候选组设为 `1`。保持快速探测开启。
+
+```json
+{"path":"late.mov","category":"video-heavy-500-hot","scenario":"gallery-click",
+ "cache_group":"hot","hover_ms":500,"press_ms":65}
+```
+
+采集器移动光标并向实际 Gallery viewport 发送 Qt 按下和释放事件。无停留时先留出
+20 ms 排空光标移动事件。分别采集 0、250、500 ms 停留与 cold、hot 组合，每组至少 30 次。
+`release_to_presented` 包含取消预览的开销，`release_to_click` 隔离松开至路由的耗时。
+`click_to_video_first_frame` 继续用于仓库原有门槛。`video_preload_adopted` 带有真实
+源打开时间及已收到的加载完成时间，提前打开时 `click_to_source` 可为负值。
+`benchmark_video_cost` 记录悬停前至呈现的进程 CPU 时间和 Windows 逻辑读取量。
+汇总中的 `diagnostics.video_open` 列出实际打开和接管事件次数、CPU 毫秒数与读取字节数的分位数。
+预览和 Detail 的 generation 分开统计，检查短按的重复打开时应同时查看两类源事件。
+
+桌面采集使用单独的 `--desktop-timestamp-exe` 运行。按
+[长按协议](LONG_PRESS_PREVIEW_BENCHMARK_RUNBOOK.md) 在 Detail 视频内部另行校准
+`desktop_probe`，校准时省略 `video_rgb`。采集器在 GPU 提交后保留窗口 250 ms。
+只有验证通过的 DXGI 时间戳进入 `release_to_desktop_video_visible`。保存失败的状态和批次。
+
 ### 自动 packaged harness（Phase 5）
 
 先复制示例 manifest，并为每个平台补齐专用 JPEG/PNG/HEIC/RAW、MP4/MOV/MKV、H.264/H.265、4K/HDR

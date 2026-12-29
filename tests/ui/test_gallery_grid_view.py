@@ -218,6 +218,58 @@ def test_gallery_viewport_renders_an_opaque_background(qapp_instance):
     view.close()
 
 
+@pytest.mark.parametrize(
+    ("hint", "offset", "media_role", "scroll_during_hold"),
+    [
+        (GalleryGridView.ScrollHint.PositionAtTop, 40, Roles.IS_VIDEO, False),
+        (GalleryGridView.ScrollHint.PositionAtBottom, -40, Roles.IS_LIVE, True),
+    ],
+)
+def test_long_press_keeps_a_clipped_gallery_tile_in_place(
+    qapp_instance, hint, offset, media_role, scroll_during_hold
+):
+    view = GalleryGridView()
+    view.resize(290, 420)
+    view.setItemDelegate(AssetGridDelegate(view))
+    model = QStandardItemModel(view)
+    for row in range(8):
+        item = QStandardItem(f"Asset {row}")
+        item.setData(True, media_role)
+        model.appendRow(item)
+    view.setModel(model)
+    view.show()
+    qapp_instance.processEvents()
+
+    index = model.index(3, 0)
+    view.scrollTo(index, hint)
+    scroll = view.verticalScrollBar()
+    scroll.setValue(scroll.value() + offset)
+    start = scroll.value()
+    tile = view.visualRect(index)
+    visible_tile = tile.intersected(view.viewport().rect())
+    assert 0 < visible_tile.height() < tile.height()
+    position = visible_tile.center()
+    previewed = QSignalSpy(view.requestPreview)
+    cancelled = QSignalSpy(view.previewCancelled)
+    released = QSignalSpy(view.previewReleased)
+
+    QTest.mousePress(view.viewport(), Qt.MouseButton.LeftButton, pos=position)
+    try:
+        QTest.qWait(QApplication.doubleClickInterval() + 200)
+        assert previewed.count() == 1
+        assert scroll.value() == start
+        assert cancelled.count() == 0
+
+        if scroll_during_hold:
+            scroll.setValue(start + 24)
+            assert scroll.value() == start + 24
+            assert cancelled.count() == 1
+    finally:
+        QTest.mouseRelease(view.viewport(), Qt.MouseButton.LeftButton, pos=position)
+
+    assert released.count() == int(not scroll_during_hold)
+
+
 def test_delegate_assigned_after_show_uses_responsive_tile_size(qapp_instance, monkeypatch):
     patch_delegate_icons(monkeypatch)
 

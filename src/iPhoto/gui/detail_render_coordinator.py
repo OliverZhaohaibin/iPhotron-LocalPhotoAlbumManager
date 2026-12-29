@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Literal
 
@@ -100,6 +100,27 @@ class DetailRenderCoordinator(QObject):
         self.stateChanged.emit(self._snapshot)
         return True
 
+    def refine_prepared_transaction(self, transaction: DetailRenderTransaction) -> bool:
+        """Install worker-verified source facts without creating another terminal."""
+        snapshot = self._snapshot
+        if (
+            snapshot is None or snapshot.state in _TERMINAL_STATES
+            or snapshot.transaction.generation != transaction.generation
+            or snapshot.transaction.asset_id != transaction.asset_id
+            or snapshot.transaction.media_kind != transaction.media_kind
+        ):
+            return False
+        self._snapshot = replace(snapshot, transaction=transaction)
+        return True
+
+    def _emit(self, stage: str, *, generation: int, **details) -> None:
+        snapshot = self._snapshot
+        workflow = snapshot.transaction.workflow if snapshot is not None else "detail"
+        if workflow != "detail":
+            stage = "preview_" + stage
+            details["workflow"] = workflow
+        emit_detail_event(stage, generation=generation, **details)
+
     def mark_surface_presented(
         self,
         generation: int,
@@ -132,7 +153,7 @@ class DetailRenderCoordinator(QObject):
             message=snapshot.message,
             presented_surfaces=(*snapshot.presented_surfaces, surface_kind),
         )
-        emit_detail_event(
+        self._emit(
             "surface_presented",
             generation=int(generation),
             media_type=snapshot.transaction.media_kind,
@@ -150,7 +171,7 @@ class DetailRenderCoordinator(QObject):
         if not self._can_transition(generation, {DetailRenderState.CREATED}):
             return False
         transaction = self._snapshot.transaction  # type: ignore[union-attr]
-        emit_detail_event(
+        self._emit(
             "route_visible",
             generation=transaction.generation,
             row=int(row),
@@ -179,13 +200,13 @@ class DetailRenderCoordinator(QObject):
         ):
             return False
         transaction = self._snapshot.transaction  # type: ignore[union-attr]
-        emit_detail_event(
+        self._emit(
             "presented",
             generation=transaction.generation,
             media_type=transaction.media_kind,
         )
         if transaction.media_kind in {"video", "live_motion"}:
-            emit_detail_event(
+            self._emit(
                 "video_first_frame_presented",
                 generation=transaction.generation,
                 media_type=transaction.media_kind,
@@ -196,7 +217,7 @@ class DetailRenderCoordinator(QObject):
     def mark_failed(self, generation: int, message: str) -> bool:
         if not self.is_current(generation):
             return False
-        emit_detail_event("failed", generation=int(generation), message=str(message))
+        self._emit("failed", generation=int(generation), message=str(message))
         self._transition(DetailRenderState.FAILED, message=str(message))
         return True
 
@@ -241,7 +262,7 @@ class DetailRenderCoordinator(QObject):
             DetailRenderState.CANCELLED: self.cancelled,
         }.get(state)
         if state == DetailRenderState.CANCELLED:
-            emit_detail_event("cancelled", generation=snapshot.transaction.generation)
+            self._emit("cancelled", generation=snapshot.transaction.generation)
         self.stateChanged.emit(self._snapshot)
         if emit is not None:
             emit.emit(self._snapshot)

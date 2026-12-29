@@ -190,6 +190,8 @@ LibrarySession
   maps
   map_interactions
   edit
+  media_preparation
+  foreground_activity
   locations
   shutdown()
 ```
@@ -934,6 +936,197 @@ backend support. OpenGL Maps retain the `QOpenGLWindow + createWindowContainer()
 surface where required to avoid transparent-window composition issues; native
 OsmAnd widget/helper selection stays in runtime adapters and widget factories.
 
+Long-press video and Live Photo preview uses a separate player/window and the
+same video presentation transaction values as Detail. Gallery snapshots only
+cached row data; session `media_preparation` resolves motion pairing, versioned
+container facts and the still-associated edit sidecar on workers. Source cache
+keys include file size, mtime/ctime and device/inode identity. Edit versions never invalidate neutral source facts.
+Live Photo lookups match the still's library-relative path and asset ID together
+so identical stills in separate albums retain their own motion partners.
+All preparation routes recheck the full source identity, current motion pairing
+and edit sidecar revision after the edit read and before delivery.
+Probing, PyAV frame extraction and edited video export prefer the default
+playable video track and skip attached cover art.
+The opening animation uses cached video dimensions and rotation when available.
+Square Gallery thumbnails supply the placeholder pixels independently of its size.
+The first eligible decoder frame confirms the popup's display size.
+When ffprobe cannot inspect the source, bundled PyAV can read the track and its
+display matrix from the first decoded frame on the same worker. Preview still
+requires verified orientation. Detail retains its Qt-frame fallback if both
+probes fail.
+Windows scan workers can publish facts from their existing FFprobe result into a
+bounded process-local cache. The normal preview probe consumes these facts only
+after matching the canonical path and full file identity. Older index rows still
+provide layout hints and receive on-demand metadata preparation. The scan does
+not publish new media payloads or widen Gallery projections.
+
+The preview chooses GPU first, with native-video rendering for simple media and
+adjusted rendering where edits require it. macOS retains its single adjusted
+surface and rebuilds an independent popup shell for profile transitions. Each
+popup prepares final QRhi parents before its own native show; MainWindow's
+pre-show contract is unchanged. Mouse press creates the preview transaction and
+starts a worker residency check. Network volumes, recall entries and dataless
+files defer probing and player creation until the gesture is confirmed.
+Confirmed previews and Detail use ordinary probing for these sources. Both
+the original path and its resolved target must qualify for local fast opening.
+Cancellation drops deferred work. On native Windows OpenGL, a resolved local
+file identity can open the same hidden Qt Multimedia session while the worker
+continues probing and loading edits. Live Photo resolves the motion asset through
+the session and keeps the still's edit sidecar. Both `LoadedMedia` and prepared
+state must arrive before a worker rechecks the file, pairing and sidecar versions.
+The widget commits state after this recheck and positions a trimmed source once.
+A verified natural zero start can omit the initial seek. Frames wholly outside
+the trim range are rejected, and the first eligible frame pauses speculative playback.
+Confirmation promotes that same source/sink generation rather than
+loading it again. The retained frame stays paused through the thumbnail animation
+and resumes when the GPU handoff reveals it. Raster compatibility waits until
+the animation ends to start its playback. Speculative cancellation retires
+delivery immediately. On a short click, a stopped Qt player still loading its
+source keeps its sink until loading finishes or fails. The controller admits
+no further speculative player while this pair drains. A confirmed hold can
+still start normally. Library changes, file mutations and shutdown drain the
+pair synchronously. Confirmed
+release retains the existing 150 ms close delay. Cached source-revision changes,
+invalidation of the pressed row, model resets, library epochs and session
+replacement retire the request.
+
+For local standalone MOV/MP4 on macOS and Windows with Qt FFmpeg, preview and
+Detail share the session's original-video opening policy. A worker walks at most
+256 ISO BMFF box headers and seeks over media data, including for a tail index.
+A first audio chunk more than 64 KiB beyond the video start and beyond its first
+sample qualifies for further validation. The versioned header cache keeps this
+decision separate from full stream probes. Indexed facts or an FFprobe header
+must establish a single self-describing SDR AVC/HEVC track, PCM/AAC audio,
+orientation, a zero origin and consistent movie and track durations.
+Ordinary files, ambiguous layouts, Live Photo and Linux retain normal probing.
+The older Windows front-index AVC experiment remains opt-in and independent.
+
+Detail suppresses both surfaces immediately. A worker can overlap normal Qt
+opening with metadata preparation. The coordinator retains up to 128 ordinary
+open hints for its library. A matching Gallery revision may start Qt with
+default options immediately. Only the worker's full identity check can authorize
+reduced probing. For a verified late audio layout, the same
+player receives a 64 KiB probe budget before opening the original file URL.
+This is a stream-analysis budget, not a byte limit on individual packets.
+The budget never changes the render format, edit sidecar or trim. Muted
+previews disable audio after track verification. Detail keeps the audio track
+and prerolls paused until the first eligible frame so a retry cannot replay audio.
+On a load, track or timeline failure, or one second without an eligible frame,
+retire the source, recheck file and edit versions on a worker and retry once
+with normal options in the same transaction. Cancellation invalidates retries.
+Both players share a 128-entry process-local failure history keyed by full
+file identity, Qt version and backend. `IPHOTO_VIDEO_FAST_OPEN=0` disables the
+automatic route for diagnostics. No derivative media or persistent index is created.
+
+On Windows, `IPHOTO_WINDOWS_VIDEO_PRELOAD=1` opts into a single speculative
+source owned by the desktop coordinator. It requires Qt FFmpeg, OpenGL, the
+early-source path and the ordinary preview decoder. The default is off until
+the [Windows handoff measurements](finished/performance/WINDOWS_VIDEO_PRELOAD.md)
+pass the release gates. Setting the switch to `0` preserves automatic fast open.
+
+The Gallery viewport starts a 200 ms dwell timer on a stationary tile. Photo
+prefetch retains its independent 150 ms timer. A worker calls
+`VideoPreparationPort.resolve_fast_source` with the in-memory video descriptor.
+It checks the fixed drive and directory-entry residency before file access,
+then verifies full file identity around the shared layout and track probe.
+Offline and recall entries, remote drives and Live Photos cannot create a
+speculative player. A press reuses the pending check or starts one immediately.
+Preview and Playback workers share the existing versioned probe lease.
+
+Only a qualifying result creates a stopped Qt player and sink. Hover owns no
+audio output, preview window, decoder playback or texture upload. Idle sources
+expire after two seconds. Gallery reserves a normal click before cancelling
+preview preparation. The matching Detail transaction or confirmed hold can
+consume the pair once. VideoArea keeps its own audio output, surfaces and
+generation checks. It handles an already loaded source immediately and checks
+tracks, timeline and the current original and sidecar versions before seeking,
+decoding or accepting frames. The existing first-frame watchdog starts at
+handoff. A cancelled loading pair loses presentation rights immediately. It
+occupies the slot until Qt finishes loading or fails, preventing overlapping
+hover players. File mutations and shutdown synchronously drain outstanding
+handles. No QRhi widget is reparented.
+
+While the left button is held, Windows hover changes from the preview tools
+keep the confirmed gesture active. Dragging off the tile still cancels it.
+During a video or Live Photo press, Gallery keeps the tile in place when Qt
+requests delayed alignment. Moving the viewport with the scrollbar or wheel
+cancels the preview.
+
+Confirmation shows the cached thumbnail with a 120 ms target for its opening
+animation. Windows uses a lightweight thumbnail tool and a stable-size GPU tool.
+Linux shows its separate GPU tool after the thumbnail animation finishes.
+macOS uses one popup shell with its QRhi children hidden during the thumbnail
+animation. If metadata is late, macOS retires any previously bound hidden shell
+before showing a fresh, unbound shell, so later metadata does not replace a
+visible native host. macOS still uses only the adjusted child and isolates raw
+and edited profiles. A speculative shell without an activated GPU surface may
+rebind its prepared profile; once activated its native profile remains isolated.
+Neither animation reparents QRhi widgets or resizes an
+active GPU surface each tick. Video handoff waits for animation completion and
+matching content submission. Thumbnail paint is never a video presentation.
+
+On Windows the thumbnail starts at the pressed tile using the tool's logical
+geometry. The native tool opens at zero opacity. The current thumbnail paint
+queues the reveal for the next event-loop turn so Qt can flush its backing store.
+The animation clock starts at that reveal and limits the progress of a delayed
+tick. Each tick waits for the preceding paint and invalidates the combined old
+and new shadow bounds. The shadow cache reuses native-resolution corners when
+the display scale and size allow it.
+Late media preparation may prime the decoder during the animation. The thumbnail
+keeps its layout through the motion, and a cold GPU tool starts after it ends.
+The Windows OpenGL warm handoff can keep one exposed tool at zero
+opacity for up to two seconds after a completed release. Media sources, sink
+frames and source-sized textures are released immediately at close. The layered
+window permits input through it while parked. A matching request primes the
+decoder without uploading during the press. After confirmation it may submit
+the retained frame during the animation if the same native window, renderer,
+screen, DPR and target size are still usable. Geometry or resource changes and
+cancellation retire the parked window. Both handoff paths wait for the full
+reveal barrier and the end of the animation.
+
+The opt-in Windows OpenGL preview decoder runs in a dedicated Qt thread for
+unedited standalone SDR video at 4K or higher. That thread owns the player and
+sink and copies NV12 at source size and timestamps. A bounded handoff keeps the
+first frame until reveal and coalesces later frames. The widget thread submits
+the owned planes through the existing video renderer. Cancellation invalidates
+delivery immediately. Native window reuse and the next decoder load wait for
+source retirement. An incompatible frame or a failed copy returns to the
+ordinary original-source player after retirement. The threaded path is disabled
+by default pending the native frame cadence and GUI latency gates in the runbook.
+
+The Windows GPU tool also opens at zero window opacity. Current-generation
+content submission arms a reveal only in the next event-loop turn; a further
+active-surface composition must complete before opacity becomes one. Request,
+popup and surface identities and transition epochs reject stale callbacks,
+including resource-loss recovery. Transparent rounded surfaces retain
+`WA_AlwaysStackOnTop`; ordinary QWidget covers do not replace the reveal gate.
+The thumbnail layer remains available while that gate is pending and shares the
+same final geometry, DPR, rounded shape and static shadow parameters.
+Raster compatibility is lazy, file-URL-only and restricted to presentations it
+can preserve. GPU failure never silently drops edits or changes the global QRhi
+API. Close invalidates delivery, drops frame/sink references, clears the source,
+and releases source-sized preview textures while retaining reusable pipelines.
+
+A library-owned foreground lease is acquired only on confirmation and pauses admission of new far speculation and
+background scan/recognition batches. Visible/guard thumbnail leases and running
+transactions remain independent. Release does not activate recognition or bypass
+its People-view/viewport/quiet gate. Preview shadow blur is rasterized once per size/DPR/style version on both
+GPU and raster routes; video paints only blit the cached shadow. Shader bytes
+are warmed on the preparation worker, while QShader/GPU construction remains
+on the widget thread. Raw OpenGL main/overlay programs use Qt cacheable shader
+registration with diagnosed source-compilation fallback; crop-only GL resources
+are lazy. Qt program binaries use QStandardPaths (separate from managed driver,
+Qt3D and QSG RHI paths). Benchmark children use Qt test paths and per-suite
+source namespaces; production does not change global standard-path settings.
+After the Windows OpenGL Gallery is ready and input settles, a one-shot helper
+uses its own offscreen context to populate Qt's adjusted preview program cache.
+The separate process isolates cold driver linking from Python GUI callbacks.
+The renderer loads through Qt's regular cache validation and can compile through
+its existing path whenever the cache is absent. Preview tracing uses its own
+workflow prefix on the existing async writer. Use the
+[long-press benchmark runbook](requirements/LONG_PRESS_PREVIEW_BENCHMARK_RUNBOOK.md)
+for isolated collection, baseline comparison and native validation gaps.
+
 Non-RAW platform selection is ImageIO on macOS, WIC on Windows, and Qt on Linux,
 with Qt fallback inside the same worker lane. WIC/COM declarations must use
 fixed-width Windows ABI types. RAW uses rawpy and its embedded, half-size, then
@@ -958,6 +1151,9 @@ available pane width and shows the Filmstrip according to the user's setting.
 Crop controls scroll in short windows. The wheel scrolls the panel over an
 unfocused perspective slider and adjusts the slider once it has focus.
 
+Video Edit reads timeline geometry, frame rate and full duration from the
+matching Detail player before reloading. Late player data can refine the
+timeline. File probes and trim thumbnail decoding stay on workers.
 Video Edit returns through a source-bound `MediaRestoreRequest`. A refresh of
 indexed Gallery metadata during restore must retain the restore's duration
 hint for the same video. Playback re-resolves sidecar adjustments and trim
@@ -1029,7 +1225,10 @@ sequenceDiagram
    thumbnail key. The batch prompts a fresh query for the relevant Gallery
    windows. `scan_jobs` and `scan_events` record progress, commit counts, and
    timing.
-4. **Finalize the scope.** Desktop finalization reconciles missing rows within
+4. **Finalize the scope.** A cancelled scan sets `ScanLibraryResult.cancelled`,
+   including when session shutdown interrupts background admission. Committed
+   batches remain available. Callers skip reconciliation, pairing, and favorite
+   synchronization for partial results. Desktop finalization reconciles missing rows within
    the requested scope. It protects newer writes from other jobs, preserves
    Recently Deleted restore metadata, and leaves missing watched albums for
    relocation reconciliation. Live Photo roles and the derived `links.json`

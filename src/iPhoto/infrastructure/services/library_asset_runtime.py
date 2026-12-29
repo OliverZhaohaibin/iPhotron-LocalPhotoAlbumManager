@@ -54,6 +54,10 @@ class LibraryAssetRuntime:
         if callable(setter):
             setter(edit_service)
 
+    def bind_foreground_activity(self, activity) -> None:
+        """Keep admission binding behind the same runtime-owned cache boundary."""
+        self._thumbnail_service.bind_foreground_activity(activity)
+
     def bind_thumbnail_state_service(self, service) -> None:
         """Bind conditional artifact publication to the active library index."""
 
